@@ -1,0 +1,211 @@
+//! `parlia_*` JSON-RPC namespace compatible with `go-bsc` and `reth-bsc`:
+//! - `parlia_getSnapshot`, `parlia_getSnapshotAtHash`
+//! - `parlia_getValidators`, `parlia_getValidatorsAtHash`
+//! - `parlia_getSigners`, `parlia_getSignersAtHash`
+//! - `parlia_getJustifiedNumberAndHash`
+//! - `parlia_getFinalizedNumberAndHash`
+
+use std::str::FromStr;
+
+use ethereum_types::H256;
+use ethrex_rpc::{RpcErr, utils::RpcRequest};
+use serde_json::{Value, json};
+
+use crate::{
+    consensus::parlia::{Snapshot, SnapshotProvider},
+    shared::BscNodeContext,
+};
+
+pub fn handle_parlia_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value, RpcErr> {
+    match req.method.as_str() {
+        "parlia_getSnapshot" => {
+            let hash = resolve_block_param_hash(req, 0, ctx)?;
+            let snap = load_snapshot(hash, ctx)?;
+            Ok(snapshot_to_rpc_json(&snap))
+        }
+        "parlia_getSnapshotAtHash" => {
+            let hash = parse_hash_param(req, 0)?;
+            let snap = load_snapshot(hash, ctx)?;
+            Ok(snapshot_to_rpc_json(&snap))
+        }
+        "parlia_getValidators" | "parlia_getSigners" => {
+            let hash = resolve_block_param_hash(req, 0, ctx)?;
+            let snap = load_snapshot(hash, ctx)?;
+            Ok(validators_to_rpc_json(&snap))
+        }
+        "parlia_getValidatorsAtHash" | "parlia_getSignersAtHash" => {
+            let hash = parse_hash_param(req, 0)?;
+            let snap = load_snapshot(hash, ctx)?;
+            Ok(validators_to_rpc_json(&snap))
+        }
+        "parlia_getJustifiedNumberAndHash" => {
+            let hash = resolve_optional_block_param_hash(req, 0, ctx)?;
+            let snap = load_snapshot(hash, ctx)?;
+            let (num, j_hash) = if snap.vote_data.target_hash.is_zero() {
+                (0, ctx.chain_spec.genesis_hash())
+            } else {
+                (snap.vote_data.target_number, snap.vote_data.target_hash)
+            };
+            Ok(json!({
+                "blockNumber": format!("0x{num:x}"),
+                "blockHash": format!("{j_hash:#x}"),
+            }))
+        }
+        "parlia_getFinalizedNumberAndHash" => {
+            let hash = resolve_optional_block_param_hash(req, 0, ctx)?;
+            let snap = load_snapshot(hash, ctx)?;
+            let (num, f_hash) = if snap.vote_data.source_hash.is_zero() {
+                (0, ctx.chain_spec.genesis_hash())
+            } else {
+                (snap.vote_data.source_number, snap.vote_data.source_hash)
+            };
+            Ok(json!({
+                "blockNumber": format!("0x{num:x}"),
+                "blockHash": format!("{f_hash:#x}"),
+            }))
+        }
+        other => Err(RpcErr::MethodNotFound(other.to_string())),
+    }
+}
+
+fn load_snapshot(hash: H256, ctx: &BscNodeContext) -> Result<Snapshot, RpcErr> {
+    ctx.snapshot_provider
+        .snapshot(hash)
+        .map_err(|e| RpcErr::Internal(e.to_string()))?
+        .ok_or_else(|| RpcErr::Internal(format!("Parlia snapshot not found for {hash:#x}")))
+}
+
+fn snapshot_to_rpc_json(snap: &Snapshot) -> Value {
+    serde_json::to_value(snap).unwrap_or(Value::Null)
+}
+
+fn validators_to_rpc_json(snap: &Snapshot) -> Value {
+    let addrs: Vec<String> = snap.validators.iter().map(|a| format!("{a:#x}")).collect();
+    json!(addrs)
+}
+
+pub(crate) fn parse_hash_param(req: &RpcRequest, index: usize) -> Result<H256, RpcErr> {
+    let raw = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get(index))
+        .ok_or_else(|| RpcErr::MissingParam(format!("param[{index}] blockHash")))?;
+    let s: String =
+        serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    H256::from_str(s.trim_start_matches("0x"))
+        .or_else(|_| H256::from_str(&s))
+        .map_err(|e| RpcErr::BadParams(format!("invalid H256 {s}: {e}")))
+}
+
+pub(crate) fn resolve_optional_block_param_hash(
+    req: &RpcRequest,
+    index: usize,
+    ctx: &BscNodeContext,
+) -> Result<H256, RpcErr> {
+    if req.params.as_ref().is_none_or(|p| p.len() <= index) {
+        return latest_canonical_hash(ctx);
+    }
+    resolve_block_param_hash(req, index, ctx)
+}
+
+pub(crate) fn resolve_block_param_hash(
+    req: &RpcRequest,
+    index: usize,
+    ctx: &BscNodeContext,
+) -> Result<H256, RpcErr> {
+    let Some(raw) = req.params.as_ref().and_then(|p| p.get(index)) else {
+        return latest_canonical_hash(ctx);
+    };
+    let val: Value =
+        serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+
+    match val {
+        Value::Null => latest_canonical_hash(ctx),
+        Value::Number(n) => {
+            let num = n
+                .as_u64()
+                .ok_or_else(|| RpcErr::BadParams("invalid block number".into()))?;
+            canonical_hash_at_number(num, ctx)
+        }
+        Value::String(tag) => resolve_tag_or_hex(&tag, ctx),
+        Value::Object(obj) => {
+            if let Some(Value::String(bh)) = obj.get("blockHash") {
+                H256::from_str(bh.trim_start_matches("0x"))
+                    .map_err(|e| RpcErr::BadParams(e.to_string()))
+            } else if let Some(Value::String(bn)) = obj.get("blockNumber") {
+                resolve_tag_or_hex(bn, ctx)
+            } else {
+                Err(RpcErr::BadParams("invalid EIP-1898 block specifier".into()))
+            }
+        }
+        _ => Err(RpcErr::BadParams("unsupported block parameter".into())),
+    }
+}
+
+fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+    match tag {
+        "latest" | "pending" => latest_canonical_hash(ctx),
+        "earliest" => Ok(ctx.chain_spec.genesis_hash()),
+        "safe" => {
+            let head = latest_canonical_hash(ctx)?;
+            let j = ctx
+                .snapshot_provider
+                .snapshot(head)
+                .ok()
+                .flatten()
+                .map(|s| s.vote_data.target_hash)
+                .unwrap_or_default();
+            Ok(if j.is_zero() {
+                ctx.chain_spec.genesis_hash()
+            } else {
+                j
+            })
+        }
+        "finalized" => {
+            let head = latest_canonical_hash(ctx)?;
+            let f = ctx
+                .snapshot_provider
+                .snapshot(head)
+                .ok()
+                .flatten()
+                .map(|s| s.vote_data.source_hash)
+                .unwrap_or_default();
+            Ok(if f.is_zero() {
+                ctx.chain_spec.genesis_hash()
+            } else {
+                f
+            })
+        }
+        hex_str if hex_str.starts_with("0x") && hex_str.len() == 66 => {
+            H256::from_str(&hex_str[2..]).map_err(|e| RpcErr::BadParams(e.to_string()))
+        }
+        hex_or_dec => {
+            let num = if let Some(stripped) = hex_or_dec.strip_prefix("0x") {
+                u64::from_str_radix(stripped, 16)
+                    .map_err(|e| RpcErr::BadParams(format!("invalid hex block number: {e}")))?
+            } else {
+                hex_or_dec
+                    .parse::<u64>()
+                    .map_err(|e| RpcErr::BadParams(format!("invalid block number: {e}")))?
+            };
+            canonical_hash_at_number(num, ctx)
+        }
+    }
+}
+
+pub(crate) fn latest_canonical_hash(ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+    let latest = ctx
+        .store
+        .get_latest_block_number()
+        .map_err(|e| RpcErr::Internal(e.to_string()))?;
+    canonical_hash_at_number(latest, ctx)
+}
+
+pub(crate) fn canonical_hash_at_number(num: u64, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+    let hdr = ctx
+        .store
+        .get_block_header(num)
+        .map_err(|e| RpcErr::Internal(e.to_string()))?
+        .ok_or_else(|| RpcErr::Internal(format!("block #{num} not found")))?;
+    Ok(hdr.hash())
+}

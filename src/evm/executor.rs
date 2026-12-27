@@ -1,0 +1,1374 @@
+//! BNB Smart Chain 3-phase block executor (`BscBlockExecutor`) and [`ethrex_blockchain::ChainExtension`]
+//! adapter (`BscChainExtension`), supporting both FullNode/SnapSync `Import` verification and local
+//! PoSA validator `Mining` assembly on top of `ethrex-levm`.
+
+use std::{collections::HashMap, str::FromStr, sync::Arc};
+
+use bytes::Bytes;
+use ethereum_types::{Address, H160, H256, U256};
+use ethrex_blockchain::{ChainExtension, error::InvalidBlockError};
+use ethrex_common::{
+    constants::EMPTY_KECCAK_HASH,
+    types::{
+        Block, BlockHeader, Code, EIP1559Transaction, Fork, LegacyTransaction, Receipt,
+        Transaction, TxKind,
+    },
+};
+use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_levm::{
+    EVMConfig, Environment,
+    errors::{ExecutionReport, TxResult},
+};
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_storage::Store;
+use ethrex_vm::{
+    BlockExecutionResult, Evm, EvmError, GeneralizedDatabase,
+    backends::{VMType, levm::LEVM},
+    system_contracts::{HISTORY_STORAGE_ADDRESS, SYSTEM_ADDRESS as ETH_EIP2935_SYSTEM_ADDRESS},
+};
+use secp256k1::{Message, SECP256K1, SecretKey};
+use sha3::{Digest, Keccak256};
+
+use crate::{
+    chainspec::BscChainSpec,
+    consensus::{
+        eip4844::calc_blob_fee,
+        parlia::{
+            DIFF_INTURN, FINALITY_REWARD_INTERVAL, HeaderVerifier, Parlia, SYSTEM_GAS_RESERVE,
+            SYSTEM_TX_GAS_LIMIT, Snapshot, SnapshotProvider, VoteAddress, VoteAttestation,
+            util::{calculate_millisecond_timestamp, is_breathe_block},
+        },
+        payment_lane::{
+            GETTER_GAS_LIMIT, LaneError, LaneLiveState, LaneParentState, LaneState,
+            PAYMENT_LANE_CONTRACT,
+        },
+    },
+    hardforks::BscHardforks,
+    system_contracts::{
+        MAX_SYSTEM_REWARD, SLASH_CONTRACT, SYSTEM_ADDRESS, SYSTEM_REWARD_CONTRACT, SystemContract,
+        feynman_fork::{ValidatorElectionInfo, get_top_validators_by_voting_power},
+        get_upgrade_system_contracts, is_system_transaction,
+    },
+};
+
+use super::{blacklist, patch::HertzPatchManager, precompiles::BscCustomPrecompiles};
+
+/// Additional finality reward ratio per extra vote beyond 2/3 quorum (`COLLECT_ADDITIONAL_VOTES_REWARD_RATIO = 100`).
+const COLLECT_ADDITIONAL_VOTES_REWARD_RATIO: usize = 100;
+/// Pre-Kepler `SystemRewardContract` share shift (`1 / 16` = `>> 4`).
+const SYSTEM_REWARD_SHIFT: u32 = 4;
+
+/// BEP-702 CAS20 sentinel addresses seeded with `[0xEF]` at Jenner transition.
+pub const CAS20_ACTIVATION_REGISTRY: Address = H160([
+    0x70, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+]);
+pub const CAS20_POLICY_REGISTRY: Address = H160([
+    0x70, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
+]);
+pub const CAS20_MARKER_BYTECODE: [u8; 1] = [0xEF];
+
+/// Canonical EIP-2935 history storage runtime bytecode (deployed at Pascal/Prague transition).
+const EIP2935_HISTORY_STORAGE_CODE_HEX: &str =
+    "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
+
+/// Execution mode for [`BscBlockExecutor`].
+pub enum BscExecutionMode<'a> {
+    /// Validate and execute an incoming peer/sync block against its trailing system transactions.
+    Import,
+    /// Assemble a new PoSA block locally, signing generated system transactions with `signer_key`
+    /// and optionally skipping mempool txs that fail admission rather than aborting the block.
+    Mining {
+        signer_key: &'a SecretKey,
+        signer_address: Address,
+    },
+}
+
+/// Output of [`BscBlockExecutor::execute_for_mining`].
+#[derive(Debug)]
+pub struct AssembledBlockOutcome {
+    pub included_txs: Vec<Transaction>,
+    pub receipts: Vec<Receipt>,
+    pub gas_used: u64,
+    pub blob_gas_used: u64,
+}
+
+/// Computes the EIP-155 legacy signing hash used by `go-bsc` (`p.signer.Hash`) to match system
+/// transaction templates against signed system transactions in an imported block.
+pub fn system_tx_signing_hash(tx: &Transaction, chain_id: u64) -> H256 {
+    match tx {
+        Transaction::LegacyTransaction(legacy) => {
+            let mut buf = Vec::with_capacity(256);
+            ethrex_rlp::structs::Encoder::new(&mut buf)
+                .encode_field(&legacy.nonce)
+                .encode_field(&legacy.gas_price)
+                .encode_field(&legacy.gas)
+                .encode_field(&legacy.to)
+                .encode_field(&legacy.value)
+                .encode_field(&legacy.data)
+                .encode_field(&chain_id)
+                .encode_field(&0u8)
+                .encode_field(&0u8)
+                .finish();
+            H256::from_slice(&Keccak256::digest(&buf))
+        }
+        Transaction::EIP1559Transaction(tx1559) => {
+            let mut payload = Vec::with_capacity(256);
+            payload.push(0x02);
+            ethrex_rlp::structs::Encoder::new(&mut payload)
+                .encode_field(&tx1559.chain_id)
+                .encode_field(&tx1559.nonce)
+                .encode_field(&tx1559.max_priority_fee_per_gas)
+                .encode_field(&tx1559.max_fee_per_gas)
+                .encode_field(&tx1559.gas_limit)
+                .encode_field(&tx1559.to)
+                .encode_field(&tx1559.value)
+                .encode_field(&tx1559.data)
+                .encode_field(&tx1559.access_list)
+                .finish();
+            H256::from_slice(&Keccak256::digest(&payload))
+        }
+        other => other.hash(&NativeCrypto),
+    }
+}
+
+/// Signs an unsigned legacy system transaction template with `secret_key` using EIP-155 `v = rec_id + 35 + 2 * chain_id`.
+pub fn sign_legacy_system_tx(
+    mut legacy: LegacyTransaction,
+    nonce: u64,
+    chain_id: u64,
+    secret_key: &SecretKey,
+) -> Transaction {
+    legacy.nonce = nonce;
+    let unsigned = Transaction::LegacyTransaction(legacy.clone());
+    let sighash = system_tx_signing_hash(&unsigned, chain_id);
+    let msg = Message::from_digest(*sighash.as_fixed_bytes());
+    let sig = SECP256K1.sign_ecdsa_recoverable(&msg, secret_key);
+    let (rec_id, compact) = sig.serialize_compact();
+    let v = (i32::from(rec_id) as u64) + 35 + chain_id * 2;
+    legacy.v = U256::from(v);
+    legacy.r = U256::from_big_endian(&compact[..32]);
+    legacy.s = U256::from_big_endian(&compact[32..64]);
+    Transaction::LegacyTransaction(legacy)
+}
+
+/// Converts opcode `0x44` (`DIFFICULTY` / `PREVRANDAO`) value for BSC (`header.difficulty` as 32B big-endian).
+#[inline]
+pub fn bsc_opcode_44_prev_randao(difficulty: U256) -> H256 {
+    H256::from(difficulty.to_big_endian())
+}
+
+/// Builds the block-level `EVMConfig` and optional `base_blob_fee_per_gas` for `header` on `spec`.
+pub fn evm_config_for_bsc_header(
+    spec: &BscChainSpec,
+    header: &BlockHeader,
+) -> (EVMConfig, Option<U256>) {
+    let fork: Fork = spec
+        .genesis
+        .config
+        .fork_at(header.number, header.timestamp);
+    let blob_schedule = spec
+        .blob_params_at(header.number, header.timestamp)
+        .unwrap_or(spec.genesis.config.blob_schedule.cancun);
+    let evm_cfg = EVMConfig::new(fork, blob_schedule);
+    let base_blob_fee = if spec.is_cancun_active_at_timestamp(header.number, header.timestamp) {
+        let excess = header.excess_blob_gas.unwrap_or(0);
+        Some(U256::from(calc_blob_fee(blob_schedule, excess)))
+    } else {
+        None
+    };
+    (evm_cfg, base_blob_fee)
+}
+
+/// Stateless/per-block BSC execution engine driving `LEVM` over `GeneralizedDatabase`.
+pub struct BscBlockExecutor {
+    chain_spec: Arc<BscChainSpec>,
+    parlia: Parlia,
+    header_verifier: Arc<HeaderVerifier>,
+    snapshot_provider: Arc<dyn SnapshotProvider>,
+    store: Store,
+    system_contracts: SystemContract,
+}
+
+impl std::fmt::Debug for BscBlockExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BscBlockExecutor")
+            .field("chain_id", &self.chain_spec.chain_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BscBlockExecutor {
+    pub fn new(
+        chain_spec: Arc<BscChainSpec>,
+        header_verifier: Arc<HeaderVerifier>,
+        snapshot_provider: Arc<dyn SnapshotProvider>,
+        store: Store,
+    ) -> Self {
+        let parlia = Parlia::new(chain_spec.clone());
+        let system_contracts = SystemContract::new(chain_spec.clone());
+        Self {
+            chain_spec,
+            parlia,
+            header_verifier,
+            snapshot_provider,
+            store,
+            system_contracts,
+        }
+    }
+
+    pub fn chain_spec(&self) -> &Arc<BscChainSpec> {
+        &self.chain_spec
+    }
+
+    pub fn snapshot_provider(&self) -> &Arc<dyn SnapshotProvider> {
+        &self.snapshot_provider
+    }
+
+    pub fn header_verifier(&self) -> &Arc<HeaderVerifier> {
+        &self.header_verifier
+    }
+
+    /// Queries active `(validators, vote_addresses)` on `parent_header`'s post-state (used by
+    /// PoSA miner when preparing an epoch boundary header `number % epoch == 0`).
+    pub fn query_validators_at_parent(
+        &self,
+        parent_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<(Vec<Address>, Vec<VoteAddress>), EvmError> {
+        let is_luban = self
+            .chain_spec
+            .is_luban_active_at_block(parent_header.number + 1);
+        let (to, data) = if is_luban {
+            self.system_contracts.get_current_validators()
+        } else {
+            self.system_contracts
+                .get_current_validators_before_luban(parent_header.number + 1)
+        };
+        let out = self.read_only_system_view_call(parent_header, db, to, data, crypto)?;
+        if is_luban {
+            self.system_contracts
+                .unpack_data_into_validator_set(&out)
+                .ok_or_else(|| EvmError::Custom("failed to unpack getMiningValidators()".into()))
+        } else {
+            let vals = self
+                .system_contracts
+                .unpack_data_into_validator_set_before_luban(&out)
+                .ok_or_else(|| EvmError::Custom("failed to unpack getValidators()".into()))?;
+            let count = vals.len();
+            Ok((vals, vec![VoteAddress::ZERO; count]))
+        }
+    }
+
+    /// Queries `turnLength` on `parent_header`'s post-state (used by PoSA miner at Bohr+ epoch blocks).
+    pub fn query_turn_length_at_parent(
+        &self,
+        child_header_env: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<u8, EvmError> {
+        if !self
+            .chain_spec
+            .is_bohr_active_at_timestamp(child_header_env.number, child_header_env.timestamp)
+        {
+            return Ok(1);
+        }
+        let (to, data) = self.system_contracts.get_turn_length();
+        let out = self.read_only_system_view_call(child_header_env, db, to, data, crypto)?;
+        let tl = self
+            .system_contracts
+            .unpack_data_into_turn_length(&out)
+            .ok_or_else(|| EvmError::Custom("failed to unpack getTurnLength()".into()))?;
+        Ok(tl.low_u64() as u8)
+    }
+
+    /// Executes a read-only system view call against parent `db.store` using an isolated
+    /// `GeneralizedDatabase` so the live block execution cache is never touched or polluted.
+    fn read_only_system_view_call(
+        &self,
+        env_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        to: Address,
+        data: Bytes,
+        crypto: &dyn Crypto,
+    ) -> Result<Bytes, EvmError> {
+        let mut view_db = GeneralizedDatabase::new(Arc::clone(&db.store));
+        view_db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
+            &self.chain_spec,
+            env_header.number,
+            env_header.timestamp,
+            calculate_millisecond_timestamp(env_header),
+        )));
+
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::zero(),
+            gas: env_header.gas_limit.max(GETTER_GAS_LIMIT),
+            to: TxKind::Call(to),
+            value: U256::zero(),
+            data,
+            ..Default::default()
+        });
+        let (evm_cfg, base_blob_fee) = evm_config_for_bsc_header(&self.chain_spec, env_header);
+        let mut env = LEVM::setup_tx_env(
+            &tx,
+            Address::zero(),
+            env_header,
+            evm_cfg,
+            self.chain_spec.chain_id,
+            VMType::L1,
+            base_blob_fee,
+        )?;
+        env.is_bsc_system_tx = true;
+        env.disable_nonce_check = true;
+        env.disable_balance_check = true;
+        env.disable_gas_allowance_check = true;
+        env.prev_randao = Some(bsc_opcode_44_prev_randao(env_header.difficulty));
+
+        let report = LEVM::execute_tx_with_env(&tx, env, &mut view_db, VMType::L1, crypto, None)?;
+
+        if !report.is_success() || report.output.is_empty() {
+            return Err(EvmError::Custom(format!(
+                "BSC read-only system view call to {to:?} failed or returned empty data"
+            )));
+        }
+        Ok(report.output)
+    }
+
+    /// Replaces runtime bytecode at `address` inside `db` (preserving existing balance, nonce, and storage).
+    fn install_contract_bytecode(
+        db: &mut GeneralizedDatabase,
+        address: Address,
+        bytecode: Bytes,
+        set_nonce_to_one: bool,
+        crypto: &dyn Crypto,
+    ) -> Result<(), EvmError> {
+        let code = Code::from_bytecode(bytecode, crypto);
+        let code_hash = code.hash;
+        if let Some(recorder) = db.bal_recorder_mut() {
+            recorder.record_code_change(address, code.code_bytes());
+            if set_nonce_to_one {
+                recorder.record_nonce_change(address, 1);
+            }
+        }
+        let acc = db.get_account_mut(address).map_err(EvmError::from)?;
+        acc.info.code_hash = code_hash;
+        if set_nonce_to_one {
+            acc.info.nonce = 1;
+            acc.info.balance = U256::zero();
+        }
+        db.codes.entry(code_hash).or_insert(code);
+        Ok(())
+    }
+
+    /// Applies pre-Feynman (at block start) or post-Feynman (at block end) built-in system contract
+    /// bytecode upgrades, Prague `HISTORY_STORAGE_ADDRESS` deployment, and Jenner CAS20 registry sentinels.
+    fn apply_builtin_contract_upgrades(
+        &self,
+        header: &BlockHeader,
+        parent_header: &BlockHeader,
+        at_block_begin: bool,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<(), EvmError> {
+        let is_feynman_on_parent = self
+            .chain_spec
+            .is_feynman_active_at_timestamp(header.number, parent_header.timestamp);
+
+        if at_block_begin {
+            if !is_feynman_on_parent {
+                self.upgrade_scheduled_contracts(header, parent_header, db, crypto)?;
+            }
+
+            if self.chain_spec.is_pascal_transition_at_timestamp(
+                header.number,
+                header.timestamp,
+                parent_header.timestamp,
+            ) {
+                let raw = hex::decode(EIP2935_HISTORY_STORAGE_CODE_HEX)
+                    .expect("valid EIP-2935 bytecode hex");
+                Self::install_contract_bytecode(
+                    db,
+                    HISTORY_STORAGE_ADDRESS.address,
+                    Bytes::from(raw),
+                    true,
+                    crypto,
+                )?;
+            }
+
+            if self.chain_spec.is_jenner_transition_at_timestamp(
+                header.number,
+                header.timestamp,
+                parent_header.timestamp,
+            ) {
+                for reg in [CAS20_ACTIVATION_REGISTRY, CAS20_POLICY_REGISTRY] {
+                    let existing_hash = db.get_account(reg).map_err(EvmError::from)?.info.code_hash;
+                    if existing_hash.is_zero() || existing_hash == *EMPTY_KECCAK_HASH {
+                        Self::install_contract_bytecode(
+                            db,
+                            reg,
+                            Bytes::from_static(&CAS20_MARKER_BYTECODE),
+                            false,
+                            crypto,
+                        )?;
+                    }
+                }
+            }
+        } else if is_feynman_on_parent {
+            self.upgrade_scheduled_contracts(header, parent_header, db, crypto)?;
+        }
+
+        Ok(())
+    }
+
+    fn upgrade_scheduled_contracts(
+        &self,
+        header: &BlockHeader,
+        parent_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<(), EvmError> {
+        let upgrades = get_upgrade_system_contracts(
+            &self.chain_spec,
+            header.number,
+            header.timestamp,
+            parent_header.timestamp,
+        )
+        .map_err(|e| EvmError::Custom(format!("get_upgrade_system_contracts failed: {e}")))?;
+
+        for (addr, maybe_code) in upgrades {
+            if let Some(code) = maybe_code {
+                Self::install_contract_bytecode(db, addr, code, false, crypto)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes an imported BSC block (`ExecutionMode::Import`), validating all Parlia pre/post
+    /// consensus rules and updating the snapshot & cumulative TD caches.
+    pub fn execute_imported_block(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<BlockExecutionResult, EvmError> {
+        let outcome = self.execute_inner(
+            &block.header,
+            &block.body.transactions,
+            parent_header,
+            BscExecutionMode::Import,
+            db,
+            crypto,
+        )?;
+        Ok(BlockExecutionResult {
+            receipts: outcome.receipts,
+            requests: Vec::new(),
+            block_gas_used: outcome.gas_used,
+            burned_fees: None,
+            tx_gas_breakdowns: Vec::new(),
+            precomputed_receipts_root_and_bloom: None,
+        })
+    }
+
+    /// Executes candidate transactions in `Mining` mode, signing generated Parlia system
+    /// transactions and returning the complete transaction list (user txs + signed system txs),
+    /// receipts, `gas_used`, and `blob_gas_used`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_for_mining(
+        &self,
+        unsealed_header: &BlockHeader,
+        candidate_txs: &[Transaction],
+        parent_header: &BlockHeader,
+        signer_key: &SecretKey,
+        signer_address: Address,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<AssembledBlockOutcome, EvmError> {
+        self.execute_inner(
+            unsealed_header,
+            candidate_txs,
+            parent_header,
+            BscExecutionMode::Mining {
+                signer_key,
+                signer_address,
+            },
+            db,
+            crypto,
+        )
+    }
+
+    fn execute_inner(
+        &self,
+        header: &BlockHeader,
+        transactions: &[Transaction],
+        parent_header: &BlockHeader,
+        mode: BscExecutionMode<'_>,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<AssembledBlockOutcome, EvmError> {
+        let is_import = matches!(mode, BscExecutionMode::Import);
+        if !is_import {
+            // Enable `BackupHook` during local PoSA block assembly so skipped invalid mempool
+            // transactions or reverted `slash()` calls can roll back cleanly if needed.
+            db.keep_tx_backup = true;
+        }
+
+        // Install fork-gated BSC custom precompiles (`0x64..0x69`, `0x70`, Haber `0x100`).
+        db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
+            &self.chain_spec,
+            header.number,
+            header.timestamp,
+            calculate_millisecond_timestamp(header),
+        )));
+
+        let parent_hash = parent_header.hash();
+        let parent_snap = self
+            .snapshot_provider
+            .snapshot(parent_hash)
+            .map_err(|e| EvmError::Custom(format!("parent snapshot error: {e}")))?
+            .ok_or_else(|| {
+                EvmError::Custom(format!("missing parent Parlia snapshot for {parent_hash:?}"))
+            })?;
+
+        let child_snap = if is_import {
+            let (_att, snap) = self
+                .header_verifier
+                .verify_header_and_apply_snapshot(
+                    header,
+                    parent_header,
+                    &parent_snap,
+                    self.snapshot_provider.as_ref(),
+                    false,
+                )
+                .map_err(|e| EvmError::Custom(format!("Parlia header verification failed: {e}")))?;
+            snap
+        } else {
+            let mut preview = parent_snap.clone();
+            preview.epoch_num = crate::consensus::parlia::snapshot::next_epoch_length(
+                parent_snap.epoch_num,
+                header.number,
+                self.chain_spec
+                    .is_lorentz_active_at_timestamp(header.number, header.timestamp),
+                self.chain_spec
+                    .is_maxwell_active_at_timestamp(header.number, header.timestamp),
+            );
+            preview
+        };
+
+        // 1. Pre-execution reads on untouched parent post-state:
+        //    - Epoch boundary `getMiningValidators()` & `getTurnLength()` (verified in post-check)
+        //    - BEP-703 PaymentLane `0x2007` metadata (when parent is Jenner-active)
+        //    - Feynman+ breathe-block `StakeHub` election info
+        let expected_epoch_validators = if is_import
+            && header.number > 0
+            && header.number.is_multiple_of(child_snap.epoch_num)
+        {
+            Some(self.query_validators_at_parent(parent_header, db, crypto)?)
+        } else {
+            None
+        };
+        let expected_turn_length = if is_import
+            && header.number > 0
+            && header.number.is_multiple_of(child_snap.epoch_num)
+            && self
+                .chain_spec
+                .is_bohr_active_at_timestamp(header.number, header.timestamp)
+        {
+            Some(self.query_turn_length_at_parent(header, db, crypto)?)
+        } else {
+            None
+        };
+
+        let mut lane = if self
+            .chain_spec
+            .is_jenner_active_at_timestamp(parent_header.number, parent_header.timestamp)
+        {
+            struct ParentGetter<'a, 'b> {
+                exec: &'a BscBlockExecutor,
+                parent: &'a BlockHeader,
+                db: &'b mut GeneralizedDatabase,
+                crypto: &'a dyn Crypto,
+            }
+            impl LaneParentState for ParentGetter<'_, '_> {
+                fn call_payment_lane_getter(&mut self, calldata: Bytes) -> Result<Bytes, LaneError> {
+                    self.exec
+                        .read_only_system_view_call(
+                            self.parent,
+                            self.db,
+                            PAYMENT_LANE_CONTRACT,
+                            calldata,
+                            self.crypto,
+                        )
+                        .map_err(|e| LaneError::CallFailed(e.to_string()))
+                }
+            }
+            let mut getter = ParentGetter {
+                exec: self,
+                parent: parent_header,
+                db,
+                crypto,
+            };
+            LaneState::resolve(&mut getter, parent_hash, header.gas_limit)
+                .map_err(|e| EvmError::Custom(format!("BEP-703 resolve failed: {e}")))?
+        } else {
+            LaneState::off()
+        };
+
+        let is_feynman_breathe = self
+            .chain_spec
+            .is_feynman_active_at_timestamp(header.number, header.timestamp)
+            && is_breathe_block(parent_header.timestamp, header.timestamp)
+            && !self.chain_spec.is_feynman_transition_at_timestamp(
+                header.number,
+                header.timestamp,
+                parent_header.timestamp,
+            );
+        let breathe_election_inputs = if is_feynman_breathe {
+            let (to_max, data_max) = self.system_contracts.get_max_elected_validators();
+            let raw_max = self.read_only_system_view_call(header, db, to_max, data_max, crypto)?;
+            let max_elected = self
+                .system_contracts
+                .unpack_data_into_max_elected_validators(&raw_max)
+                .ok_or_else(|| EvmError::Custom("unpack maxElectedValidators failed".into()))?;
+
+            let (to_info, data_info) = self.system_contracts.get_validator_election_info();
+            let raw_info =
+                self.read_only_system_view_call(header, db, to_info, data_info, crypto)?;
+            let (addrs, powers, vote_raws, _total) = self
+                .system_contracts
+                .unpack_data_into_validator_election_info(&raw_info)
+                .ok_or_else(|| EvmError::Custom("unpack getValidatorElectionInfo failed".into()))?;
+            let mut election_info = Vec::with_capacity(addrs.len());
+            for ((address, voting_power), vote_address) in
+                addrs.into_iter().zip(powers).zip(vote_raws)
+            {
+                election_info.push(ValidatorElectionInfo {
+                    address,
+                    voting_power,
+                    vote_address,
+                });
+            }
+            Some((max_elected, election_info))
+        } else {
+            None
+        };
+
+        // 2. Apply block-begin system contract upgrades, Prague EIP-2935 deploy/ring-buffer write,
+        //    and Jenner CAS20 registry sentinels.
+        self.apply_builtin_contract_upgrades(header, parent_header, true, db, crypto)?;
+
+        if self
+            .chain_spec
+            .is_pascal_active_at_timestamp(header.number, header.timestamp)
+        {
+            LEVM::process_block_hash_history(header, db, VMType::L1, crypto)?;
+        }
+
+        // 3. Execute user transactions (queuing trailing system txs in `Import` mode).
+        let (evm_cfg, base_blob_fee) = evm_config_for_bsc_header(&self.chain_spec, header);
+        let is_cancun = self
+            .chain_spec
+            .is_cancun_active_at_timestamp(header.number, header.timestamp);
+        let is_nano = self.chain_spec.is_nano_active_at_block(header.number);
+        let is_pasteur = self
+            .chain_spec
+            .is_pasteur_active_at_timestamp(header.number, header.timestamp);
+        let hertz_patcher = HertzPatchManager::new(
+            self.chain_spec.chain_id,
+            self.chain_spec.is_hertz_fix_active_at_block(header.number),
+        );
+
+        let mut cumulative_gas_used = 0u64;
+        let mut total_blob_gas_used = 0u64;
+        let mut receipts: Vec<Receipt> = Vec::with_capacity(transactions.len() + 4);
+        let mut pending_system_txs: Vec<Transaction> = Vec::new();
+        let mut included_txs: Vec<Transaction> = Vec::with_capacity(transactions.len() + 4);
+
+        for tx in transactions {
+            let sender = tx
+                .sender(crypto)
+                .map_err(|e| EvmError::Transaction(format!("sender recovery failed: {e}")))?;
+
+            let is_sys = is_system_transaction(tx, sender, header.coinbase);
+            if is_sys {
+                if is_import {
+                    pending_system_txs.push(tx.clone());
+                }
+                continue;
+            }
+
+            if is_import && !pending_system_txs.is_empty() && is_cancun {
+                return Err(EvmError::Custom(
+                    "invalid BSC block: normal user tx appears after system tx (Cancun+)".into(),
+                ));
+            }
+
+            if is_nano && let Err(e) = blacklist::check_tx_basic_blacklist(sender, tx.to()) {
+                if is_import {
+                    return Err(EvmError::Transaction(e.to_string()));
+                }
+                continue;
+            }
+
+            struct LiveCodeReader<'a>(&'a mut GeneralizedDatabase);
+            impl LaneLiveState for LiveCodeReader<'_> {
+                fn lane_code_is_empty(&mut self, addr: Address) -> Result<bool, LaneError> {
+                    let h = self
+                        .0
+                        .get_account(addr)
+                        .map_err(|e| LaneError::LiveStateRead {
+                            address: addr,
+                            reason: e.to_string(),
+                        })?
+                        .info
+                        .code_hash;
+                    Ok(h.is_zero() || h == *EMPTY_KECCAK_HASH)
+                }
+            }
+            let lane_type = lane
+                .classify(&mut LiveCodeReader(db), false, tx)
+                .map_err(|e| EvmError::Custom(format!("BEP-703 classify failed: {e}")))?;
+
+            let tx_gas_limit = tx.gas_limit();
+            if is_import {
+                if tx_gas_limit > header.gas_limit.saturating_sub(cumulative_gas_used) {
+                    return Err(EvmError::Transaction(format!(
+                        "tx gas_limit {tx_gas_limit} exceeds remaining block gas {}",
+                        header.gas_limit.saturating_sub(cumulative_gas_used)
+                    )));
+                }
+                hertz_patcher.patch_before_tx(tx.hash(crypto), db);
+            } else {
+                let producer_budget = header
+                    .gas_limit
+                    .saturating_sub(SYSTEM_GAS_RESERVE)
+                    .saturating_sub(cumulative_gas_used);
+                if tx_gas_limit > producer_budget || !lane.admits(producer_budget, lane_type, tx_gas_limit)
+                {
+                    continue;
+                }
+            }
+
+            let mut env: Environment = match LEVM::setup_tx_env(
+                tx,
+                sender,
+                header,
+                evm_cfg,
+                self.chain_spec.chain_id,
+                VMType::L1,
+                base_blob_fee,
+            ) {
+                Ok(env) => env,
+                Err(err) if !is_import => {
+                    tracing::debug!("[miner] skipping tx {:?}: {err}", tx.hash(crypto));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            env.fee_sink_override = Some(SYSTEM_ADDRESS);
+            env.prev_randao = Some(bsc_opcode_44_prev_randao(header.difficulty));
+            env.prohibit_coinbase_execution = is_pasteur;
+            env.eip7702_skip_authority = is_nano.then_some(blacklist::is_blacklisted);
+
+            let report: ExecutionReport =
+                match LEVM::execute_tx_with_env(tx, env, db, VMType::L1, crypto, None) {
+                    Ok(rep) => rep,
+                    Err(err) if !is_import => {
+                        let _ = db.undo_last_transaction();
+                        tracing::debug!("[miner] skipping invalid tx {:?}: {err}", tx.hash(crypto));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+
+            cumulative_gas_used = cumulative_gas_used.saturating_add(report.gas_used);
+            lane.record_used(lane_type, report.gas_used);
+            if is_cancun {
+                total_blob_gas_used = total_blob_gas_used
+                    .saturating_add((tx.blob_versioned_hashes().len() as u64) * 131_072);
+            }
+
+            let succeeded = matches!(report.result, TxResult::Success);
+            receipts.push(Receipt::new(
+                tx.tx_type(),
+                succeeded,
+                cumulative_gas_used,
+                report.logs,
+            ));
+            if !is_import {
+                included_txs.push(tx.clone());
+            }
+        }
+
+        // 4. Post-execution: Feynman+ contract upgrades, Feynman/Genesis contract init, epoch
+        //    header verification, out-of-turn slash, fee distribution, Plato finality rewards,
+        //    and Feynman+ breathe-block validator election.
+        self.apply_builtin_contract_upgrades(header, parent_header, false, db, crypto)?;
+
+        let mut sys_ctx = SystemTxExecCtx {
+            chain_spec: &self.chain_spec,
+            header,
+            evm_cfg,
+            base_blob_fee,
+            mode: &mode,
+            pending_system_txs: &mut pending_system_txs,
+            included_txs: &mut included_txs,
+            receipts: &mut receipts,
+            cumulative_gas_used: &mut cumulative_gas_used,
+            db,
+            crypto,
+        };
+
+        if self.chain_spec.is_feynman_transition_at_timestamp(
+            header.number,
+            header.timestamp,
+            parent_header.timestamp,
+        ) {
+            for tmpl in self.system_contracts.feynman_contracts_txs() {
+                sys_ctx.transact_system_tx(tmpl, header.coinbase)?;
+            }
+        }
+
+        if header.number == 1 {
+            for tmpl in self.system_contracts.genesis_contracts_txs() {
+                sys_ctx.transact_system_tx(tmpl, header.coinbase)?;
+            }
+        }
+
+        if is_import {
+            self.verify_epoch_header_post_check(
+                header,
+                child_snap.epoch_num,
+                expected_epoch_validators,
+                expected_turn_length,
+            )?;
+        }
+
+        // Out-of-turn validator slash (`SlashIndicator.slash(spoiled)`).
+        if header.difficulty != DIFF_INTURN {
+            let spoiled = parent_snap.inturn_validator_for(header.number);
+            let signed_recently = if self.chain_spec.is_plato_active_at_block(header.number) {
+                parent_snap.sign_recently_at(spoiled, header.number)
+            } else {
+                let cutoff = header
+                    .number
+                    .saturating_sub(parent_snap.miner_history_check_len() + 1);
+                parent_snap
+                    .recent_proposers
+                    .iter()
+                    .any(|(&blk, &v)| blk > cutoff && v == spoiled)
+            };
+            if !signed_recently {
+                let slash_tmpl = self.system_contracts.slash(spoiled);
+                sys_ctx.transact_system_tx(slash_tmpl, header.coinbase)?;
+            }
+        }
+
+        // Distribute collected transaction fees from `SYSTEM_ADDRESS` -> `SystemReward` (pre-Kepler)
+        // + `BSCValidatorSet.deposit(coinbase)`.
+        self.distribute_incoming(header, &mut sys_ctx)?;
+
+        // Plato+ Fast Finality reward distribution every 200 blocks.
+        if self.chain_spec.is_plato_active_at_block(header.number)
+            && header.number > 0
+            && header.number.is_multiple_of(FINALITY_REWARD_INTERVAL)
+        {
+            self.distribute_finality_reward(header, &mut sys_ctx)?;
+        }
+
+        // Feynman+ UTC0 breathe-block `BSCValidatorSet.updateValidatorSetV2`.
+        if let Some((max_elected, election_info)) = breathe_election_inputs {
+            self.update_validator_set_v2(header.coinbase, max_elected, election_info, &mut sys_ctx)?;
+        }
+
+        if is_import && !pending_system_txs.is_empty() {
+            return Err(EvmError::Custom(format!(
+                "invalid BSC block {}: {} unconsumed trailing system txs",
+                header.number,
+                pending_system_txs.len()
+            )));
+        }
+
+        lane.verify(cumulative_gas_used)
+            .map_err(|e| EvmError::Custom(format!("BEP-703 verification failed: {e}")))?;
+
+        // Persist Parlia snapshot and cumulative Total Difficulty when importing a sealed block.
+        if is_import {
+            let block_hash = header.hash();
+            self.snapshot_provider.insert(child_snap);
+            let parent_td = self
+                .store
+                .get_block_total_difficulty(parent_hash)
+                .ok()
+                .flatten()
+                .unwrap_or(parent_header.difficulty);
+            let _ = self
+                .store
+                .set_block_total_difficulty(block_hash, parent_td + header.difficulty);
+        }
+
+        Ok(AssembledBlockOutcome {
+            included_txs,
+            receipts,
+            gas_used: cumulative_gas_used,
+            blob_gas_used: total_blob_gas_used,
+        })
+    }
+
+    fn verify_epoch_header_post_check(
+        &self,
+        header: &BlockHeader,
+        epoch_length: u64,
+        expected_validators: Option<(Vec<Address>, Vec<VoteAddress>)>,
+        expected_turn_length: Option<u8>,
+    ) -> Result<(), EvmError> {
+        if header.number == 0 || !header.number.is_multiple_of(epoch_length) {
+            return Ok(());
+        }
+        let Some((vals, votes)) = expected_validators else {
+            return Err(EvmError::Custom("missing expected epoch validators".into()));
+        };
+        let is_luban = self.chain_spec.is_luban_active_at_block(header.number);
+        let is_luban_transition = self.chain_spec.is_luban_transition_at_block(header.number);
+
+        let mut pairs: Vec<(Address, VoteAddress)> = vals
+            .into_iter()
+            .zip(votes)
+            .map(|(a, va)| {
+                (
+                    a,
+                    if is_luban_transition {
+                        VoteAddress::ZERO
+                    } else {
+                        va
+                    },
+                )
+            })
+            .collect();
+        pairs.sort_by_key(|(a, _)| *a);
+
+        let mut expected_bytes = Vec::with_capacity(pairs.len() * 68);
+        for (addr, va) in &pairs {
+            expected_bytes.extend_from_slice(addr.as_bytes());
+            if is_luban {
+                expected_bytes.extend_from_slice(va.as_slice());
+            }
+        }
+        let actual_bytes = self
+            .parlia
+            .get_validator_bytes_from_header(header, epoch_length)
+            .map_err(|e| EvmError::Custom(format!("parse epoch validators failed: {e}")))?
+            .ok_or_else(|| EvmError::Custom("missing validator bytes in epoch header".into()))?;
+        if expected_bytes.as_slice() != actual_bytes {
+            return Err(EvmError::Custom(format!(
+                "epoch validator bytes mismatch at block {}",
+                header.number
+            )));
+        }
+
+        if self
+            .chain_spec
+            .is_bohr_active_at_timestamp(header.number, header.timestamp)
+        {
+            let hdr_tl = self
+                .parlia
+                .get_turn_length_from_header(header, epoch_length)
+                .map_err(|e| EvmError::Custom(format!("parse epoch turn_length failed: {e}")))?;
+            if hdr_tl != expected_turn_length || hdr_tl.is_none() {
+                return Err(EvmError::Custom(format!(
+                    "epoch turn_length mismatch at block {}: header={hdr_tl:?} expected={expected_turn_length:?}",
+                    header.number
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn distribute_incoming(
+        &self,
+        header: &BlockHeader,
+        sys_ctx: &mut SystemTxExecCtx<'_, '_>,
+    ) -> Result<(), EvmError> {
+        let block_reward_u256 = sys_ctx
+            .db
+            .get_account(SYSTEM_ADDRESS)
+            .map_err(EvmError::from)?
+            .info
+            .balance;
+        if block_reward_u256.is_zero() {
+            return Ok(());
+        }
+        let mut block_reward = block_reward_u256.low_u128();
+
+        // Zero `SYSTEM_ADDRESS` balance and credit `header.coinbase` before issuing `deposit` tx.
+        sys_ctx
+            .db
+            .get_account_mut(SYSTEM_ADDRESS)
+            .map_err(EvmError::from)?
+            .info
+            .balance = U256::zero();
+        let coinbase_acc = sys_ctx
+            .db
+            .get_account_mut(header.coinbase)
+            .map_err(EvmError::from)?;
+        coinbase_acc.info.balance = coinbase_acc
+            .info
+            .balance
+            .saturating_add(U256::from(block_reward));
+
+        if !self
+            .chain_spec
+            .is_kepler_active_at_timestamp(header.number, header.timestamp)
+        {
+            let sys_reward_bal = sys_ctx
+                .db
+                .get_account(SYSTEM_REWARD_CONTRACT)
+                .map_err(EvmError::from)?
+                .info
+                .balance;
+            if sys_reward_bal < U256::from(MAX_SYSTEM_REWARD) {
+                let to_sys = block_reward >> SYSTEM_REWARD_SHIFT;
+                if to_sys > 0 {
+                    let tmpl = self.system_contracts.distribute_to_system(U256::from(to_sys));
+                    sys_ctx.transact_system_tx(tmpl, header.coinbase)?;
+                }
+                block_reward -= to_sys;
+            }
+        }
+
+        let tmpl = self
+            .system_contracts
+            .distribute_to_validator(header.coinbase, U256::from(block_reward));
+        sys_ctx.transact_system_tx(tmpl, header.coinbase)
+    }
+
+    fn distribute_finality_reward(
+        &self,
+        header: &BlockHeader,
+        sys_ctx: &mut SystemTxExecCtx<'_, '_>,
+    ) -> Result<(), EvmError> {
+        let mut accumulated_weights: HashMap<Address, U256> = HashMap::new();
+        let start = header.number.saturating_sub(FINALITY_REWARD_INTERVAL).max(1);
+        let mut cursor = header.parent_hash;
+
+        for _ in (start..header.number).rev() {
+            let Some(anc_hdr) = self.snapshot_provider.header_by_hash(cursor) else {
+                return Err(EvmError::Custom(format!(
+                    "missing ancestor header {cursor:?} for finality reward distribution"
+                )));
+            };
+            let anc_parent_snap = self
+                .snapshot_provider
+                .snapshot(anc_hdr.parent_hash)
+                .map_err(|e| EvmError::Custom(e.to_string()))?
+                .ok_or_else(|| {
+                    EvmError::Custom(format!(
+                        "missing snapshot for {:?} during finality reward",
+                        anc_hdr.parent_hash
+                    ))
+                })?;
+
+            if let Some(att) = self
+                .parlia
+                .get_vote_attestation_from_header(&anc_hdr, anc_parent_snap.epoch_num)
+                .map_err(|e| EvmError::Custom(e.to_string()))?
+            {
+                self.accumulate_attestation_weights(&att, &anc_hdr, &mut accumulated_weights)?;
+            }
+            cursor = anc_hdr.parent_hash;
+        }
+
+        let mut validators: Vec<Address> = accumulated_weights.keys().copied().collect();
+        validators.sort();
+        let weights: Vec<U256> = validators.iter().map(|v| accumulated_weights[v]).collect();
+        let tmpl = self
+            .system_contracts
+            .distribute_finality_reward(validators, weights);
+        sys_ctx.transact_system_tx(tmpl, header.coinbase)
+    }
+
+    fn accumulate_attestation_weights(
+        &self,
+        att: &VoteAttestation,
+        attesting_header: &BlockHeader,
+        accumulated_weights: &mut HashMap<Address, U256>,
+    ) -> Result<(), EvmError> {
+        let justified_hdr = self
+            .snapshot_provider
+            .header_by_hash(att.data.target_hash)
+            .ok_or_else(|| {
+                EvmError::Custom(format!(
+                    "missing justified header {:?} for finality reward",
+                    att.data.target_hash
+                ))
+            })?;
+        let target_parent_snap = self
+            .snapshot_provider
+            .snapshot(justified_hdr.parent_hash)
+            .map_err(|e| EvmError::Custom(e.to_string()))?
+            .ok_or_else(|| {
+                EvmError::Custom(format!(
+                    "missing snapshot {:?} for finality reward",
+                    justified_hdr.parent_hash
+                ))
+            })?;
+
+        let validators = &target_parent_snap.validators;
+        let voted_bits = att.vote_address_set.count_ones() as usize;
+        if voted_bits > validators.len() {
+            return Err(EvmError::Custom(format!(
+                "attestation vote count {voted_bits} exceeds validator count {}",
+                validators.len()
+            )));
+        }
+
+        let mut valid_vote_count = 0usize;
+        for (idx, val) in validators.iter().copied().enumerate() {
+            if (att.vote_address_set & (1u64 << idx)) != 0 {
+                *accumulated_weights.entry(val).or_insert_with(U256::zero) += U256::one();
+                valid_vote_count += 1;
+            }
+        }
+
+        let quorum = (validators.len() * 2).div_ceil(3);
+        if valid_vote_count > quorum {
+            let bonus = ((valid_vote_count - quorum) * COLLECT_ADDITIONAL_VOTES_REWARD_RATIO) / 100;
+            *accumulated_weights
+                .entry(attesting_header.coinbase)
+                .or_insert_with(U256::zero) += U256::from(bonus);
+        }
+        Ok(())
+    }
+
+    fn update_validator_set_v2(
+        &self,
+        coinbase: Address,
+        max_elected: U256,
+        election_info: Vec<ValidatorElectionInfo>,
+        sys_ctx: &mut SystemTxExecCtx<'_, '_>,
+    ) -> Result<(), EvmError> {
+        let elected = get_top_validators_by_voting_power(election_info, max_elected);
+        let tmpl = self.system_contracts.update_validator_set_v2(
+            elected.validators,
+            elected.voting_powers,
+            elected.vote_addrs,
+        );
+        sys_ctx.transact_system_tx(tmpl, coinbase)
+    }
+}
+
+struct SystemTxExecCtx<'a, 'b> {
+    chain_spec: &'a BscChainSpec,
+    header: &'a BlockHeader,
+    evm_cfg: EVMConfig,
+    base_blob_fee: Option<U256>,
+    mode: &'a BscExecutionMode<'a>,
+    pending_system_txs: &'b mut Vec<Transaction>,
+    included_txs: &'b mut Vec<Transaction>,
+    receipts: &'b mut Vec<Receipt>,
+    cumulative_gas_used: &'b mut u64,
+    db: &'b mut GeneralizedDatabase,
+    crypto: &'a dyn Crypto,
+}
+
+impl SystemTxExecCtx<'_, '_> {
+    fn transact_system_tx(
+        &mut self,
+        template_tx: Transaction,
+        sender: Address,
+    ) -> Result<(), EvmError> {
+        let Transaction::LegacyTransaction(mut template_legacy) = template_tx else {
+            return Err(EvmError::Custom(
+                "BSC system transaction template must be LegacyTransaction".into(),
+            ));
+        };
+        let sender_nonce = self
+            .db
+            .get_account(sender)
+            .map_err(EvmError::from)?
+            .info
+            .nonce;
+        template_legacy.nonce = sender_nonce;
+        template_legacy.gas = SYSTEM_TX_GAS_LIMIT;
+        template_legacy.gas_price = U256::zero();
+
+        let is_slash = template_legacy.to == TxKind::Call(SLASH_CONTRACT);
+        let unsigned_tx = Transaction::LegacyTransaction(template_legacy.clone());
+        let expected_sighash = system_tx_signing_hash(&unsigned_tx, self.chain_spec.chain_id);
+
+        let actual_tx = match self.mode {
+            BscExecutionMode::Import => {
+                let matches_next = self.pending_system_txs.first().is_some_and(|next| {
+                    system_tx_signing_hash(next, self.chain_spec.chain_id) == expected_sighash
+                });
+                if !matches_next {
+                    if is_slash
+                        && self
+                            .pending_system_txs
+                            .first()
+                            .is_none_or(|next| next.to() != TxKind::Call(SLASH_CONTRACT))
+                    {
+                        tracing::debug!(
+                            "[bsc_executor] out-of-turn slash tx omitted at block {}",
+                            self.header.number
+                        );
+                        return Ok(());
+                    }
+                    return Err(EvmError::Custom(format!(
+                        "system tx mismatch at block {} targeting {:?}",
+                        self.header.number, template_legacy.to
+                    )));
+                }
+                self.pending_system_txs.remove(0)
+            }
+            BscExecutionMode::Mining {
+                signer_key,
+                signer_address,
+            } => {
+                debug_assert_eq!(*signer_address, sender);
+                sign_legacy_system_tx(
+                    template_legacy.clone(),
+                    sender_nonce,
+                    self.chain_spec.chain_id,
+                    signer_key,
+                )
+            }
+        };
+
+        // Construct normalized execution tx with `gas_limit = SYSTEM_TX_GAS_LIMIT` (`i64::MAX / 2`)
+        // and `gas_price = 0` (even if the validator encoded an EIP-1559 0-tip system tx on wire).
+        let exec_tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: sender_nonce,
+            gas_price: U256::zero(),
+            gas: SYSTEM_TX_GAS_LIMIT,
+            to: template_legacy.to.clone(),
+            value: template_legacy.value,
+            data: template_legacy.data.clone(),
+            ..Default::default()
+        });
+
+        let mut env = LEVM::setup_tx_env(
+            &exec_tx,
+            sender,
+            self.header,
+            self.evm_cfg,
+            self.chain_spec.chain_id,
+            VMType::L1,
+            self.base_blob_fee,
+        )?;
+        env.is_bsc_system_tx = true;
+        env.prev_randao = Some(bsc_opcode_44_prev_randao(self.header.difficulty));
+        env.prohibit_coinbase_execution = false;
+
+        let report =
+            LEVM::execute_tx_with_env(&exec_tx, env, self.db, VMType::L1, self.crypto, None)?;
+        let succeeded = matches!(report.result, TxResult::Success);
+
+        if !succeeded {
+            if is_slash {
+                if matches!(self.mode, BscExecutionMode::Mining { .. }) {
+                    // Omitted when mining if `slash()` reverted (matching go-bsc `slashSpoiledValidator`).
+                    self.db.undo_last_transaction().map_err(EvmError::from)?;
+                    return Ok(());
+                }
+            } else {
+                return Err(EvmError::Custom(format!(
+                    "mandatory BSC system tx to {:?} failed at block {}",
+                    template_legacy.to, self.header.number
+                )));
+            }
+        }
+
+        *self.cumulative_gas_used = self.cumulative_gas_used.saturating_add(report.gas_used);
+        self.receipts.push(Receipt::new(
+            actual_tx.tx_type(),
+            succeeded,
+            *self.cumulative_gas_used,
+            report.logs,
+        ));
+        if matches!(self.mode, BscExecutionMode::Mining { .. }) {
+            self.included_txs.push(actual_tx);
+        }
+        Ok(())
+    }
+}
+
+/// [`ethrex_blockchain::ChainExtension`] implementation wiring Parlia validation, BSC precompiles,
+/// and 3-phase system contract execution into `ethrex_blockchain::Blockchain`.
+#[derive(Debug, Clone)]
+pub struct BscChainExtension {
+    executor: Arc<BscBlockExecutor>,
+}
+
+impl BscChainExtension {
+    pub fn new(executor: Arc<BscBlockExecutor>) -> Self {
+        Self { executor }
+    }
+
+    pub fn executor(&self) -> &Arc<BscBlockExecutor> {
+        &self.executor
+    }
+}
+
+impl ChainExtension for BscChainExtension {
+    fn validate_block_pre_execution(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        _chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Result<(), InvalidBlockError> {
+        let verifier = self.executor.header_verifier();
+        verifier
+            .validate_header_fields(&block.header, parent_header, false)
+            .map_err(|e| InvalidBlockError::InvalidTransaction(e.to_string()))?;
+        verifier
+            .validate_block_body_bsc(block)
+            .map_err(|e| InvalidBlockError::InvalidTransaction(e.to_string()))?;
+        Ok(())
+    }
+
+    fn execute_block(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<BlockExecutionResult, EvmError> {
+        self.executor
+            .execute_imported_block(block, parent_header, db, crypto)
+    }
+
+    fn skip_standard_requests_hash_validation(&self) -> bool {
+        // BEP-675 allows builders/validators on BSC Pascal+ to place custom commitments in
+        // `header.requests_hash`; `HeaderVerifier::validate_header_fields` enforces presence/absence.
+        true
+    }
+
+    fn configure_evm(&self, evm: &mut Evm, store: &Store) {
+        let latest_num = store.get_latest_block_number().unwrap_or(0);
+        let (ts, ms) = store
+            .get_block_header(latest_num)
+            .ok()
+            .flatten()
+            .map(|h| (h.timestamp, calculate_millisecond_timestamp(&h)))
+            .unwrap_or((self.executor.chain_spec().genesis.timestamp, 0));
+        evm.db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
+            self.executor.chain_spec(),
+            latest_num,
+            ts,
+            ms,
+        )));
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_imports_used() {
+    let _ = Address::from_str("0x0000000000000000000000000000000000000000");
+    let _ = ETH_EIP2935_SYSTEM_ADDRESS;
+    let _ = Snapshot::default();
+    let _ = EIP1559Transaction::default();
+    let _ = NativeCrypto;
+    let mut b = Vec::new();
+    0u8.encode(&mut b);
+}
