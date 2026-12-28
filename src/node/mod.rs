@@ -156,6 +156,9 @@ impl BscNodeHandle {
         #[cfg(feature = "rocksdb")]
         if !cfg.in_memory {
             ethrex_storage::set_rocksdb_state_zstd_compression(true);
+            // Disable secondary 8.9B-slot FlatKeyValue table duplication by default on BSC so a
+            // full Mainnet node stays under ~900 GiB (can be opted into via ETHREX_FLATKEYVALUE=1).
+            ethrex_storage::set_flatkeyvalue_disabled(true);
         }
 
         let mut store = Store::new(datadir_str, engine_type)?;
