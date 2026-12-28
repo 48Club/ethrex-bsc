@@ -1,8 +1,8 @@
 //! `bsc/1` and `bsc/2` RLPx subprotocol wire packets:
 //! - `0x00` `BscCapPacket`: `[protocolVersion, extra]` exchanged immediately after `Hello`
-//! - `0x01` `VotesPacket`: `[VoteEnvelope, ...]` Fast Finality BLS vote gossip (`bsc/1` & `bsc/2`)
-//! - `0x02` `GetBlocksByRangePacket`: `[requestId, count, startBlockHeight, startBlockHash]` (`bsc/2`)
-//! - `0x03` `BlocksByRangePacket`: `[requestId, [BlockData, ...]]` (`bsc/2`, up to 128 blocks;
+//! - `0x01` `VotesPacket`: `[[VoteEnvelope, ...]]` Fast Finality BLS vote gossip (`bsc/1` & `bsc/2`)
+//! - `0x02` `GetBlocksByRangePacket`: `[requestId, startBlockHeight, startBlockHash, count]` (`bsc/2`)
+//! - `0x03` `BlocksByRangePacket`: `[requestId, [BlockData, ...]]` (`bsc/2`, up to 64 blocks;
 //!   tolerates 3/4/5/6-field `BlockData` RLP items from `go-bsc` and `reth-bsc` peers)
 
 use bytes::Bytes;
@@ -26,10 +26,13 @@ pub const VOTES_PACKET_CODE: u8 = 0x01;
 pub const GET_BLOCKS_BY_RANGE_PACKET_CODE: u8 = 0x02;
 pub const BLOCKS_BY_RANGE_PACKET_CODE: u8 = 0x03;
 
-/// Maximum block count allowed in a single `GetBlocksByRangePacket` (`go-bsc` `MaxRequestRangeBlocksCount = 128`).
-pub const MAX_REQUEST_RANGE_BLOCKS_COUNT: u64 = 128;
+/// Maximum block count allowed in a single `GetBlocksByRangePacket` (`go-bsc` `MaxRequestRangeBlocksCount = 64`).
+pub const MAX_REQUEST_RANGE_BLOCKS_COUNT: u64 = 64;
 
 /// `0x00` `BscCapPacket`: capability handshake packet on `bsc/1` and `bsc/2`.
+///
+/// Matches `go-bsc` `type BscCapPacket struct { ProtocolVersion uint; Extra rlp.RawValue }` with
+/// `defaultExtra = []byte{0x00}` (`[0xc2, 0x02, 0x00]` for `bsc/2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BscCapPacket {
     pub protocol_version: u64,
@@ -40,7 +43,7 @@ impl BscCapPacket {
     pub fn new(protocol_version: u64) -> Self {
         Self {
             protocol_version,
-            extra: Bytes::new(),
+            extra: Bytes::from_static(&[0x00]),
         }
     }
 
@@ -56,10 +59,19 @@ impl BscCapPacket {
 
 impl RLPEncode for BscCapPacket {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        Encoder::new(buf)
-            .encode_field(&self.protocol_version)
-            .encode_field(&self.extra)
-            .finish();
+        let mut pv_rlp = Vec::with_capacity(9);
+        self.protocol_version.encode(&mut pv_rlp);
+        let raw_extra: &[u8] = if self.extra.is_empty() {
+            &[0x80]
+        } else {
+            &self.extra
+        };
+        let total_len = pv_rlp.len() + raw_extra.len();
+        let mut out = Vec::with_capacity(total_len + 9);
+        write_rlp_list_header(total_len, &mut out);
+        out.extend_from_slice(&pv_rlp);
+        out.extend_from_slice(raw_extra);
+        buf.put_slice(&out);
     }
 }
 
@@ -67,19 +79,25 @@ impl RLPDecode for BscCapPacket {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let dec = Decoder::new(rlp)?;
         let (protocol_version, dec) = dec.decode_field("protocol_version")?;
-        let (extra, dec) = dec.decode_optional_field();
+        let (extra, dec) = if dec.is_done() {
+            (Bytes::new(), dec)
+        } else {
+            let (raw, next_dec) = dec.get_encoded_item_ref()?;
+            (Bytes::copy_from_slice(raw), next_dec)
+        };
         let rest = dec.finish_unchecked();
         Ok((
             Self {
                 protocol_version,
-                extra: extra.unwrap_or_default(),
+                extra,
             },
             rest,
         ))
     }
 }
 
-/// `0x01` `VotesPacket`: list of BLS Fast Finality [`VoteEnvelope`]s.
+/// `0x01` `VotesPacket`: Go-style 1-field struct `struct { Votes []*VoteEnvelope }` RLP-encoded as
+/// `[[VoteEnvelope, ...]]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VotesPacket {
     pub votes: Vec<VoteEnvelope>,
@@ -87,15 +105,24 @@ pub struct VotesPacket {
 
 impl VotesPacket {
     pub fn into_subprotocol_message(&self) -> BscSubprotocolMessage {
-        let mut payload = Vec::with_capacity(self.votes.len() * 224 + 8);
-        self.votes.encode(&mut payload);
+        let mut inner_list = Vec::with_capacity(self.votes.len() * 224 + 8);
+        self.votes.encode(&mut inner_list);
+        let mut outer = Vec::with_capacity(inner_list.len() + 9);
+        write_rlp_list_header(inner_list.len(), &mut outer);
+        outer.extend_from_slice(&inner_list);
         BscSubprotocolMessage {
             code: VOTES_PACKET_CODE,
-            payload: Bytes::from(payload),
+            payload: Bytes::from(outer),
         }
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, RLPDecodeError> {
+        if let Ok(dec) = Decoder::new(payload)
+            && let Ok((votes, rest_dec)) = dec.decode_field::<Vec<VoteEnvelope>>("votes")
+        {
+            let _ = rest_dec.finish_unchecked();
+            return Ok(Self { votes });
+        }
         let votes = Vec::<VoteEnvelope>::decode(payload)?;
         Ok(Self { votes })
     }
@@ -103,6 +130,9 @@ impl VotesPacket {
 
 /// `0x02` `GetBlocksByRangePacket` (`bsc/2`): requests `count` consecutive ancestor blocks ending
 /// at `(start_block_height, start_block_hash)` and walking backwards towards genesis.
+///
+/// Field order matches `go-bsc` `GetBlocksByRangePacket`:
+/// `[request_id, start_block_height, start_block_hash, count]`.
 ///
 /// Note on `go-bsc` field semantics:
 /// - If `start_block_hash != H256::zero()`, lookup starts from `start_block_hash` and walks
@@ -112,9 +142,9 @@ impl VotesPacket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetBlocksByRangePacket {
     pub request_id: u64,
-    pub count: u64,
     pub start_block_height: u64,
     pub start_block_hash: H256,
+    pub count: u64,
 }
 
 impl GetBlocksByRangePacket {
@@ -132,9 +162,9 @@ impl RLPEncode for GetBlocksByRangePacket {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         Encoder::new(buf)
             .encode_field(&self.request_id)
-            .encode_field(&self.count)
             .encode_field(&self.start_block_height)
             .encode_field(&self.start_block_hash)
+            .encode_field(&self.count)
             .finish();
     }
 }
@@ -143,16 +173,16 @@ impl RLPDecode for GetBlocksByRangePacket {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let dec = Decoder::new(rlp)?;
         let (request_id, dec) = dec.decode_field("request_id")?;
-        let (count, dec) = dec.decode_field("count")?;
         let (start_block_height, dec) = dec.decode_field("start_block_height")?;
         let (start_block_hash, dec) = dec.decode_field("start_block_hash")?;
+        let (count, dec) = dec.decode_field("count")?;
         let rest = dec.finish()?;
         Ok((
             Self {
                 request_id,
-                count,
                 start_block_height,
                 start_block_hash,
+                count,
             },
             rest,
         ))
@@ -319,6 +349,7 @@ mod tests {
     fn test_bsc_cap_votes_and_range_packets_roundtrip() {
         let cap = BscCapPacket::new(BSC_PROTO_V2);
         let msg = cap.into_subprotocol_message();
+        assert_eq!(msg.payload.as_ref(), &[0xc2, 0x02, 0x00]);
         let DecodedBscPacket::Cap(decoded_cap) = DecodedBscPacket::decode(&msg).unwrap() else {
             panic!("expected Cap");
         };
@@ -334,8 +365,14 @@ mod tests {
         let votes_pkt = VotesPacket {
             votes: vec![vote.clone()],
         };
-        let DecodedBscPacket::Votes(decoded_votes) =
-            DecodedBscPacket::decode(&votes_pkt.into_subprotocol_message()).unwrap()
+        let votes_msg = votes_pkt.into_subprotocol_message();
+        // Verify outer 1-field Go struct list wrapper `[[VoteEnvelope, ...]]`.
+        let outer_dec = Decoder::new(&votes_msg.payload).unwrap();
+        let (inner_votes, outer_rest): (Vec<VoteEnvelope>, _) =
+            outer_dec.decode_field("votes").unwrap();
+        outer_rest.finish().unwrap();
+        assert_eq!(inner_votes, vec![vote.clone()]);
+        let DecodedBscPacket::Votes(decoded_votes) = DecodedBscPacket::decode(&votes_msg).unwrap()
         else {
             panic!("expected Votes");
         };
@@ -343,12 +380,24 @@ mod tests {
 
         let req = GetBlocksByRangePacket {
             request_id: 42,
-            count: 64,
             start_block_height: 1_000,
             start_block_hash: H256::repeat_byte(0xab),
+            count: 64,
         };
+        let req_msg = req.into_subprotocol_message();
+        // Verify exact `go-bsc` RLP field order: `[request_id, start_block_height, start_block_hash, count]`.
+        let req_dec = Decoder::new(&req_msg.payload).unwrap();
+        let (f_req_id, req_dec): (u64, _) = req_dec.decode_field("request_id").unwrap();
+        let (f_height, req_dec): (u64, _) = req_dec.decode_field("start_block_height").unwrap();
+        let (f_hash, req_dec): (H256, _) = req_dec.decode_field("start_block_hash").unwrap();
+        let (f_count, req_dec): (u64, _) = req_dec.decode_field("count").unwrap();
+        req_dec.finish().unwrap();
+        assert_eq!(
+            (f_req_id, f_height, f_hash, f_count),
+            (42, 1_000, H256::repeat_byte(0xab), 64)
+        );
         let DecodedBscPacket::GetBlocksByRange(decoded_req) =
-            DecodedBscPacket::decode(&req.into_subprotocol_message()).unwrap()
+            DecodedBscPacket::decode(&req_msg).unwrap()
         else {
             panic!("expected GetBlocksByRange");
         };

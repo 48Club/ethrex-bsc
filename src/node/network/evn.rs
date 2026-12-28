@@ -225,8 +225,8 @@ impl BscPeerRegistry {
         }
     }
 
-    /// Requests up to `count` (`<= 128`) blocks ending at `(start_height, start_hash)` from a
-    /// `bsc/2`-capable peer (`preferred_peer` first, falling back to any connected `bsc/2` peer).
+    /// Requests up to `count` (`<= 64`) blocks ending at `(start_height, start_hash)` from up to 4
+    /// `bsc/2`-capable peers (`preferred_peer` first, falling back across rotated connected `bsc/2` peers).
     pub async fn request_blocks_by_range(
         &self,
         preferred_peer: Option<H256>,
@@ -236,53 +236,75 @@ impl BscPeerRegistry {
         timeout: Duration,
     ) -> Option<Vec<Block>> {
         let count = count.clamp(1, MAX_REQUEST_RANGE_BLOCKS_COUNT);
-        let peer = {
+        let candidates: Vec<ConnectedBscPeer> = {
             let guard = self.peers.read();
-            preferred_peer
-                .and_then(|pid| guard.get(&pid))
-                .filter(|p| p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8))
+            let mut list = Vec::with_capacity(4);
+            if let Some(pid) = preferred_peer
+                && let Some(p) = guard.get(&pid)
+                && p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
+            {
+                list.push(p.clone());
+            }
+            let others: Vec<ConnectedBscPeer> = guard
+                .values()
+                .filter(|p| {
+                    Some(p.peer_id) != preferred_peer
+                        && p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
+                })
                 .cloned()
-                .or_else(|| {
-                    guard
-                        .values()
-                        .find(|p| p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8))
-                        .cloned()
-                })?
+                .collect();
+            if !others.is_empty() {
+                let offset =
+                    (self.next_request_id.load(Ordering::Relaxed) as usize) % others.len();
+                for idx in 0..others.len() {
+                    if list.len() >= 4 {
+                        break;
+                    }
+                    list.push(others[(offset + idx) % others.len()].clone());
+                }
+            }
+            list
         };
-
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending_range_reqs
-            .lock()
-            .insert((peer.peer_id, request_id), tx);
-
-        let pkt = GetBlocksByRangePacket {
-            request_id,
-            count,
-            start_block_height: start_height,
-            start_block_hash: start_hash,
-        };
-        let mut conn = peer.connection;
-        if conn
-            .outgoing_message(Message::BscSubprotocol(pkt.into_subprotocol_message()))
-            .await
-            .is_err()
-        {
-            self.pending_range_reqs
-                .lock()
-                .remove(&(peer.peer_id, request_id));
+        if candidates.is_empty() {
             return None;
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(blocks)) => Some(blocks),
-            _ => {
+        let per_peer_timeout = timeout.min(Duration::from_millis(1_200));
+        for peer in candidates {
+            let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            self.pending_range_reqs
+                .lock()
+                .insert((peer.peer_id, request_id), tx);
+
+            let pkt = GetBlocksByRangePacket {
+                request_id,
+                start_block_height: start_height,
+                start_block_hash: start_hash,
+                count,
+            };
+            let mut conn = peer.connection;
+            if conn
+                .outgoing_message(Message::BscSubprotocol(pkt.into_subprotocol_message()))
+                .await
+                .is_err()
+            {
                 self.pending_range_reqs
                     .lock()
                     .remove(&(peer.peer_id, request_id));
-                None
+                continue;
+            }
+
+            match tokio::time::timeout(per_peer_timeout, rx).await {
+                Ok(Ok(blocks)) if !blocks.is_empty() => return Some(blocks),
+                _ => {
+                    self.pending_range_reqs
+                        .lock()
+                        .remove(&(peer.peer_id, request_id));
+                }
             }
         }
+        None
     }
 
     /// Requests up to `limit` contiguous headers starting at `start` (`NewToOld` when `reverse`

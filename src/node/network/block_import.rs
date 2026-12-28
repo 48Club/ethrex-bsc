@@ -127,6 +127,14 @@ impl BscBlockImporter {
             .is_some_and(|h| h.syncer.is_snap_enabled())
     }
 
+    fn is_syncer_active(&self) -> bool {
+        self.p2p_sync
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.syncer.is_active())
+    }
+
     /// Triggered when an `eth/68` peer completes handshake and reports `(best_hash, total_difficulty)`.
     pub fn on_peer_status(&self, peer_id: H256, best_hash: H256, total_difficulty: U256) {
         if best_hash.is_zero() || best_hash == self.ctx.chain_spec.genesis_hash() {
@@ -407,14 +415,31 @@ impl BscBlockImporter {
                     let Some(ev) = maybe_ev else { break; };
                     match ev {
                         ImportEvent::PeerBlock { peer_id, block } => {
+                            if self.is_snap_pending() || self.is_syncer_active() {
+                                let _ = self
+                                    .trigger_deep_sync(peer_id, block.header.hash(), None)
+                                    .await;
+                                continue;
+                            }
                             if let Err(err) = self.handle_peer_block(peer_id, *block).await {
                                 tracing::debug!("[bsc_import] peer={peer_id:?} block import err={err}");
                             }
                         }
                         ImportEvent::PeerHashes { peer_id, hashes } => {
+                            if self.is_snap_pending() || self.is_syncer_active() {
+                                if let Some(&(hash, _)) = hashes.last() {
+                                    let _ = self.trigger_deep_sync(peer_id, hash, None).await;
+                                }
+                                continue;
+                            }
                             for (hash, number) in hashes {
-                                if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_none() {
-                                    let _ = self.sync_and_import_target(peer_id, number, hash).await;
+                                if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_none()
+                                    && let Err(err) =
+                                        self.sync_and_import_target(peer_id, number, hash).await
+                                {
+                                    tracing::debug!(
+                                        "[bsc_import] peer={peer_id:?} hash sync #{number} ({hash:?}) err={err}"
+                                    );
                                 }
                             }
                         }
@@ -459,7 +484,7 @@ impl BscBlockImporter {
         Ok(())
     }
 
-    /// Walks backwards via `bsc/2` `GetBlocksByRange` in chunks of up to 128 blocks until connecting
+    /// Walks backwards via `bsc/2` `GetBlocksByRange` in chunks of up to 64 blocks until connecting
     /// to a locally stored ancestor, then imports all fetched blocks in ascending height order.
     pub async fn sync_and_import_target(
         &self,
@@ -468,10 +493,10 @@ impl BscBlockImporter {
         target_hash: H256,
     ) -> eyre::Result<()> {
         let local_head = self.ctx.store.get_latest_block_number().unwrap_or(0);
-        let max_gap = target_height.saturating_sub(local_head).saturating_add(32);
-        // Cap single interactive catch-up burst to 2,048 blocks; delegate deeper gaps or active
+        let gap = target_height.saturating_sub(local_head);
+        // Cap single interactive `bsc/2` catch-up burst to 256 blocks; delegate deeper gaps or active
         // SnapSync directly to `SyncManager::sync_to_fcu_head`.
-        if max_gap > 2_048 || self.is_snap_pending() {
+        if gap > 256 || self.is_snap_pending() {
             let _ = self
                 .trigger_deep_sync(preferred_peer, target_hash, None)
                 .await;
@@ -508,8 +533,12 @@ impl BscBlockImporter {
                 )
                 .await
             else {
+                // Fall back to `eth/68` `SyncManager` if no connected `bsc/2` peer served the range.
+                let _ = self
+                    .trigger_deep_sync(preferred_peer, target_hash, None)
+                    .await;
                 return Err(eyre::eyre!(
-                    "failed to fetch missing ancestor range ending at #{cursor_height} ({cursor_hash:?})"
+                    "failed to fetch missing ancestor range ending at #{cursor_height} ({cursor_hash:?}); delegated to SyncManager"
                 ));
             };
             if fetched.is_empty() {
@@ -670,6 +699,15 @@ impl BscBlockImporter {
         )
         .await
         .map_err(|e| eyre::eyre!("apply_fork_choice failed at #{block_number}: {e:?}"))?;
+
+        self.ctx.blockchain.set_synced();
+        let maybe_sync = self.p2p_sync.read().unwrap().clone();
+        if let Some(handle) = maybe_sync {
+            handle
+                .syncer
+                .note_external_canonical_head(block_number)
+                .await;
+        }
 
         if !included_hashes.is_empty() {
             let _ = self
