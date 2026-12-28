@@ -66,6 +66,7 @@ impl CustomRpcHandler for BscRpcHandler {
             method,
             "eth_mining"
                 | "eth_coinbase"
+                | "eth_config"
                 | "eth_getHeaderByNumber"
                 | "eth_getHeaderByHash"
                 | "eth_getFinalizedHeader"

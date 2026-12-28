@@ -1,15 +1,19 @@
 //! BSC-specific `eth_*` and `admin_*` JSON-RPC extensions:
-//! - `eth_coinbase`, `eth_health`
+//! - `eth_coinbase`, `eth_health`, `eth_config` (EIP-7910 BSC fork & precompile schedule)
 //! - `eth_getFinalizedBlock`, `eth_getFinalizedHeader`
 //! - `eth_getHeaderByNumber`, `eth_getHeaderByHash`
 //! - `milliTimestamp` enrichment on `eth_getBlockByNumber`, `eth_getBlockByHash`,
 //!   `eth_getHeaderByNumber`, and `eth_getHeaderByHash`
 //! - `admin_nodeInfo` `protocols.bsc` enrichment
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    str::FromStr,
+    sync::Arc,
+};
 
 use bytes::Bytes;
-use ethereum_types::H256;
+use ethereum_types::{Address, H256};
 use ethrex_common::types::BlockHeader;
 use ethrex_rpc::{
     RpcApiContext, RpcErr, dispatch_builtin_request_value,
@@ -19,13 +23,17 @@ use parking_lot::RwLock;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
+    chainspec::BscChainSpec,
     consensus::parlia::{SnapshotProvider, util::calculate_millisecond_timestamp},
-    evm::precompiles::cas20::{
-        VARIANT_ASSET, VARIANT_STABLECOIN,
-        info::{InfoError, StateViewHost, TokenInfo, token_info_at},
-        is_cas20_address,
+    evm::precompiles::{
+        active_eth_config_precompiles,
+        cas20::{
+            VARIANT_ASSET, VARIANT_STABLECOIN,
+            info::{InfoError, StateViewHost, TokenInfo, token_info_at},
+            is_cas20_address,
+        },
     },
-    hardforks::BscHardforks,
+    hardforks::{BscHardfork, BscHardforks, bsc::active_bsc_hardfork_at},
     shared::BscNodeContext,
 };
 
@@ -110,6 +118,7 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     match req.method.as_str() {
         "eth_coinbase" => Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase())))),
         "eth_health" => Some(Ok(json!(true))),
+        "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
         "eth_getCAS20TokenInfo" => {
             let cache = Cas20InfoCache::new();
             Some(
@@ -568,9 +577,99 @@ fn header_to_rpc_json(header: &BlockHeader, hash: H256, bsc_ctx: &BscNodeContext
     Value::Object(obj)
 }
 
+/// EIP-2935 history storage system contract address (`0x0000F90827F1C53a10cb7A02335B175320002935`)
+/// reported in `eth_config` `systemContracts` on BSC from `Pascal` (Prague) onward.
+const EIP2935_HISTORY_STORAGE_ADDRESS: Address = ethereum_types::H160([
+    0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17,
+    0x53, 0x20, 0x00, 0x29, 0x35,
+]);
+
+/// Computes the EIP-7910 `eth_config` response for a [`BscChainSpec`] at `head_timestamp`,
+/// matching `go-bsc v1.8.3` (`BlockChainAPI.Config`).
+pub fn build_eth_config_at(chain_spec: &BscChainSpec, head_timestamp: u64) -> Value {
+    let genesis_ts = chain_spec.genesis.timestamp;
+    let (_, ts_forks) = chain_spec.hardforks.fork_schedules(genesis_ts);
+    let split = ts_forks.partition_point(|&ts| ts <= head_timestamp);
+    let (activated, scheduled) = ts_forks.split_at(split);
+    let current_ts = activated.last().copied().unwrap_or(genesis_ts);
+
+    let assemble = |ts: u64| -> Value {
+        let activation_time = if ts <= genesis_ts { 0 } else { ts };
+        let spec = active_bsc_hardfork_at(chain_spec, ts, u64::MAX);
+        let fork_hash = chain_spec.fork_id_at(u64::MAX, ts).fork_hash;
+
+        let precompiles: BTreeMap<String, String> = active_eth_config_precompiles(spec)
+            .into_iter()
+            .map(|(k, addr)| (k, format!("{addr:#x}")))
+            .collect();
+
+        let mut system_contracts: BTreeMap<String, String> = BTreeMap::new();
+        if spec >= BscHardfork::Pascal {
+            system_contracts.insert(
+                "HISTORY_STORAGE_ADDRESS".to_string(),
+                format!("{EIP2935_HISTORY_STORAGE_ADDRESS:#x}"),
+            );
+        }
+
+        let blob_schedule = if spec >= BscHardfork::Cancun {
+            let bs = chain_spec.genesis.config.blob_schedule.cancun;
+            json!({
+                "baseFeeUpdateFraction": bs.base_fee_update_fraction,
+                "max": bs.max,
+                "target": bs.target,
+            })
+        } else {
+            Value::Null
+        };
+
+        json!({
+            "activationTime": activation_time,
+            "blobSchedule": blob_schedule,
+            "chainId": format!("0x{:x}", chain_spec.chain_id),
+            "forkId": format!("0x{}", hex::encode(fork_hash.as_bytes())),
+            "precompiles": precompiles,
+            "systemContracts": system_contracts,
+        })
+    };
+
+    let current = assemble(current_ts);
+    let next = scheduled.first().copied().map(assemble).unwrap_or(Value::Null);
+    let last = if next.is_null() {
+        Value::Null
+    } else {
+        scheduled.last().copied().map(assemble).unwrap_or(Value::Null)
+    };
+
+    json!({
+        "current": current,
+        "next": next,
+        "last": last,
+    })
+}
+
+fn handle_eth_config(req: &RpcRequest, bsc_ctx: &BscNodeContext) -> Result<Value, RpcErr> {
+    if let Some(params) = req.params.as_deref()
+        && !params.is_empty()
+    {
+        return Err(RpcErr::BadParams(format!(
+            "Expected no params and {} were provided",
+            params.len()
+        )));
+    }
+    let head_timestamp = match bsc_ctx.store.try_get_latest_block_header() {
+        Ok(h) => h.timestamp,
+        Err(_) => bsc_ctx.store.get_latest_block_header().timestamp,
+    };
+    Ok(build_eth_config_at(&bsc_ctx.chain_spec, head_timestamp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        chainspec::{bsc::bsc_mainnet, bsc_chapel::bsc_testnet},
+        hardforks::ForkCondition,
+    };
 
     #[test]
     fn test_parse_cas20_address_fast_and_cache_isolation() {
@@ -593,5 +692,59 @@ mod tests {
         // Different timestamp (ERC-8056 scheduled multiplier boundary) or different pin_id misses
         assert!(cache.get(&(10, 1_700_000_001, addr)).is_none());
         assert!(cache.get(&(11, 1_700_000_000, addr)).is_none());
+    }
+
+    #[test]
+    fn test_eth_config_hooke_and_unscheduled_mainnet() {
+        // 1. Mainnet with unscheduled Hooke at post-Jenner head
+        let mainnet = bsc_mainnet();
+        let cfg_mainnet = build_eth_config_at(&mainnet, 1_796_697_000);
+        assert_eq!(cfg_mainnet["current"]["forkId"], "0x23d35e07");
+        assert!(cfg_mainnet["next"].is_null());
+        assert!(cfg_mainnet["last"].is_null());
+        assert!(cfg_mainnet["current"]["precompiles"]["MLDSA65VERIFY"].is_null());
+        assert!(cfg_mainnet["current"]["precompiles"]["SLHDSASHA2128SVERIFY"].is_null());
+        assert_eq!(
+            cfg_mainnet["current"]["precompiles"]["MILLI_TIMESTAMP"],
+            "0x0000000000000000000000000000000000000070"
+        );
+
+        // 2. Chapel Testnet before vs at Hooke (1797834600) — mirrors go-bsc TestEthConfigHooke
+        let chapel = bsc_testnet();
+        let hooke_ts = 1_797_834_600u64;
+        let before = build_eth_config_at(&chapel, hooke_ts - 1);
+        assert_eq!(before["current"]["forkId"], "0x283fedb7");
+        assert_eq!(before["next"]["activationTime"], hooke_ts);
+        assert_eq!(before["next"]["forkId"], "0xc250d904");
+        assert_eq!(before["next"], before["last"]);
+        assert_eq!(
+            before["current"]["blobSchedule"],
+            before["next"]["blobSchedule"]
+        );
+        assert!(before["current"]["precompiles"]["MLDSA65VERIFY"].is_null());
+        assert_eq!(
+            before["next"]["precompiles"]["MLDSA65VERIFY"],
+            "0x0000000000000000000000000000000000000071"
+        );
+        assert_eq!(
+            before["next"]["precompiles"]["SLHDSASHA2128SVERIFY"],
+            "0x0000000000000000000000000000000000000072"
+        );
+
+        let after = build_eth_config_at(&chapel, hooke_ts);
+        assert_eq!(before["next"], after["current"]);
+        assert!(after["next"].is_null());
+        assert!(after["last"].is_null());
+
+        // 3. Custom Hooke scheduled on Mainnet (Jenner + 10)
+        let mut custom = bsc_mainnet();
+        let activation = 1_796_697_000 + 10;
+        custom
+            .hardforks
+            .insert(BscHardfork::Hooke, ForkCondition::Timestamp(activation));
+        let pre = build_eth_config_at(&custom, activation - 1);
+        let post = build_eth_config_at(&custom, activation);
+        assert_eq!(pre["next"], post["current"]);
+        assert_ne!(pre["current"]["forkId"], post["current"]["forkId"]);
     }
 }

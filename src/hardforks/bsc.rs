@@ -143,8 +143,10 @@ pub enum BscHardfork {
     Mendel,
     /// BSC `Pasteur` hardfork (coinbase direct execution prohibition, StakeHub/Governor v1.2.6).
     Pasteur,
-    /// BSC `Jenner` hardfork (BEP-703 Payment Lane, BEP-706 CAS20 precompile).
+    /// BSC `Jenner` hardfork (BEP-702 CAS20, BEP-703 Payment Lane, BEP-706 millisecond timestamp).
     Jenner,
+    /// BSC `Hooke` hardfork (BEP-736 post-quantum ML-DSA-65 `0x71` & SLH-DSA-SHA2-128s `0x72` precompiles).
+    Hooke,
 }
 
 impl BscHardfork {
@@ -181,6 +183,7 @@ impl BscHardfork {
             Self::Mendel => "Mendel",
             Self::Pasteur => "Pasteur",
             Self::Jenner => "Jenner",
+            Self::Hooke => "Hooke",
         }
     }
 
@@ -203,7 +206,7 @@ impl BscHardfork {
             Self::Kepler | Self::Feynman | Self::FeynmanFix => Fork::Shanghai,
             Self::Cancun | Self::Haber | Self::HaberFix | Self::Bohr | Self::Tycho => Fork::Cancun,
             Self::Pascal | Self::Lorentz | Self::Maxwell | Self::Fermi => Fork::Prague,
-            Self::Osaka | Self::Mendel | Self::Pasteur | Self::Jenner => Fork::Osaka,
+            Self::Osaka | Self::Mendel | Self::Pasteur | Self::Jenner | Self::Hooke => Fork::Osaka,
         }
     }
 
@@ -309,6 +312,7 @@ impl BscHardfork {
                 (Self::Mendel, ForkCondition::Timestamp(1_774_319_400)),
                 (Self::Pasteur, ForkCondition::Timestamp(1_784_601_000)),
                 (Self::Jenner, ForkCondition::Timestamp(1_793_241_000)),
+                (Self::Hooke, ForkCondition::Timestamp(1_797_834_600)),
             ],
         )
     }
@@ -466,6 +470,9 @@ pub fn active_bsc_hardfork_at<S: super::BscHardforks>(
     timestamp: u64,
     block_number: u64,
 ) -> BscHardfork {
+    if spec.is_hooke_active_at_timestamp(block_number, timestamp) {
+        return BscHardfork::Hooke;
+    }
     if spec.is_jenner_active_at_timestamp(block_number, timestamp) {
         return BscHardfork::Jenner;
     }
@@ -554,16 +561,19 @@ mod tests {
     };
 
     #[test]
-    fn test_pasteur_and_jenner_ordering() {
+    fn test_pasteur_jenner_and_hooke_ordering() {
         assert!(BscHardfork::Pasteur > BscHardfork::Mendel);
         assert!(BscHardfork::Pasteur > BscHardfork::Osaka);
         assert!(BscHardfork::Jenner > BscHardfork::Pasteur);
+        assert!(BscHardfork::Hooke > BscHardfork::Jenner);
+        assert_eq!(BscHardfork::Hooke.name(), "Hooke");
         assert_eq!(BscHardfork::Pasteur.to_ethrex_fork(), Fork::Osaka);
         assert_eq!(BscHardfork::Jenner.to_ethrex_fork(), Fork::Osaka);
+        assert_eq!(BscHardfork::Hooke.to_ethrex_fork(), Fork::Osaka);
     }
 
     #[test]
-    fn test_pasteur_and_jenner_schedules() {
+    fn test_pasteur_jenner_and_hooke_schedules() {
         assert_eq!(
             BscHardfork::bsc_testnet().fork(BscHardfork::Pasteur),
             ForkCondition::Timestamp(1_784_601_000)
@@ -582,6 +592,22 @@ mod tests {
         );
         assert_eq!(
             BscHardfork::bsc_local().fork(BscHardfork::Jenner),
+            ForkCondition::Never
+        );
+        assert_eq!(
+            BscHardfork::bsc_testnet().fork(BscHardfork::Hooke),
+            ForkCondition::Timestamp(1_797_834_600)
+        );
+        assert_eq!(
+            BscHardfork::bsc_mainnet().fork(BscHardfork::Hooke),
+            ForkCondition::Never
+        );
+        assert_eq!(
+            BscHardfork::bsc_qanet().fork(BscHardfork::Hooke),
+            ForkCondition::Never
+        );
+        assert_eq!(
+            BscHardfork::bsc_local().fork(BscHardfork::Hooke),
             ForkCondition::Never
         );
     }
@@ -618,6 +644,27 @@ mod tests {
 
         assert!(spec.is_jenner_transition_at_timestamp(block, jenner_time, jenner_time - 1));
         assert!(!spec.is_jenner_transition_at_timestamp(block, jenner_time + 1, jenner_time));
+
+        let hooke_time = jenner_time + 10;
+        spec.hardforks
+            .insert(BscHardfork::Hooke, ForkCondition::Timestamp(hooke_time));
+        assert!(!spec.is_hooke_active_at_timestamp(block, hooke_time - 1));
+        assert!(spec.is_hooke_active_at_timestamp(block, hooke_time));
+        assert_eq!(
+            active_bsc_hardfork_at(&spec, hooke_time - 1, block),
+            BscHardfork::Jenner
+        );
+        assert_eq!(
+            active_bsc_hardfork_at(&spec, hooke_time, block),
+            BscHardfork::Hooke
+        );
+        assert!(spec.is_hooke_transition_at_timestamp(block, hooke_time, hooke_time - 1));
+        assert!(!spec.is_hooke_transition_at_timestamp(block, hooke_time + 1, hooke_time));
+
+        // Hooke requires jenner < hooke
+        spec.hardforks
+            .insert(BscHardfork::Hooke, ForkCondition::Timestamp(jenner_time));
+        assert!(!spec.is_hooke_active_at_timestamp(block, jenner_time + 100));
     }
 
     #[test]

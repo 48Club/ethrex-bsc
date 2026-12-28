@@ -470,6 +470,29 @@ pub trait BscHardforks {
                 .bsc_fork_activation(BscHardfork::Jenner)
                 .active_at_timestamp(timestamp)
     }
+
+    fn is_hooke_transition_at_timestamp(
+        &self,
+        block_number: u64,
+        timestamp: u64,
+        parent_timestamp: u64,
+    ) -> bool {
+        let parent_number = block_number.saturating_sub(1);
+        !self.is_hooke_active_at_timestamp(parent_number, parent_timestamp)
+            && self.is_hooke_active_at_timestamp(block_number, timestamp)
+    }
+
+    fn is_hooke_active_at_timestamp(&self, block_number: u64, timestamp: u64) -> bool {
+        let Some(activation) = self.bsc_fork_activation(BscHardfork::Hooke).as_timestamp() else {
+            return false;
+        };
+        activation <= timestamp
+            && self.is_jenner_active_at_timestamp(block_number, timestamp)
+            && self
+                .bsc_fork_activation(BscHardfork::Jenner)
+                .as_timestamp()
+                .is_some_and(|jenner| jenner < activation)
+    }
 }
 
 impl<T: BscHardforks + ?Sized> BscHardforks for std::sync::Arc<T> {

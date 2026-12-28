@@ -48,7 +48,9 @@ cometbft = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", re
 cometbft-light-client = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
 cometbft-light-client-verifier = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
 cometbft-proto = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
+ml-dsa = { version = "=0.1.3", default-features = false }
 prost12 = { package = "prost", version = "0.12.6" }
+slh-dsa = { version = "=0.2.0", default-features = false }
 tendermint = { git = "https://github.com/bnb-chain/tendermint-rs-parlia", branch = "develop", features = ["secp256k1"] }
 
 # Cryptography & keystores (ECDSA validator signer)

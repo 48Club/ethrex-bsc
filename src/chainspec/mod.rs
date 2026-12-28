@@ -499,6 +499,7 @@ impl BscChainSpec {
                 (BscHardfork::Mendel, ForkCondition::Timestamp(0)),
                 (BscHardfork::Pasteur, ForkCondition::Timestamp(0)),
                 (BscHardfork::Jenner, ForkCondition::Timestamp(0)),
+                (BscHardfork::Hooke, ForkCondition::Timestamp(1)),
             ],
         );
 

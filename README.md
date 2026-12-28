@@ -15,14 +15,14 @@ Following the proven two-repository architecture of [`bnb-chain/reth`](https://g
 
 - **Networks & EIP-2124 `ForkId` Parity**:
   - Built-in **BSC Mainnet** (`--chain bsc`, `chainId = 56`, genesis `0x0d21840a...`), **Chapel Testnet** (`--chain chapel`, `chainId = 97`, genesis `0x6d3c66c5...`), **Rialto QANet** (`--chain rialto`, `chainId = 714`), instant single-validator **Local Devnet** (`--chain dev --mining.dev`), and custom `genesis.json` support.
-- **Complete Hardfork Schedule (Genesis → Pasteur & Jenner)**:
+- **Complete Hardfork Schedule (Genesis → Jenner & Hooke, `bnb-chain/bsc v1.8.3` / `reth-bsc v1.0.1` Parity)**:
   - Block-number forks: `Ramanujan`, `Niels`, `MirrorSync`, `Bruno`, `Euler`, `Nano`, `Moran`, `Gibbs`, `Planck`, `Luban`, `Plato`, `Hertz`, `HertzFix`.
-  - Timestamp forks: `Kepler`, `Feynman`, `FeynmanFix`, `Cancun`, `Haber`, `HaberFix`, `Bohr`, `Pascal` (Prague), `Lorentz` (1.5s), `Maxwell` (0.75s), `Fermi` (0.45s), `Mendel` (Osaka + BEP-657), `Pasteur`, and `Jenner` (BEP-702 / BEP-703 / BEP-706).
+  - Timestamp forks: `Kepler`, `Feynman`, `FeynmanFix`, `Cancun`, `Haber`, `HaberFix`, `Bohr`, `Pascal` (Prague), `Lorentz` (1.5s), `Maxwell` (0.75s), `Fermi` (0.45s), `Mendel` (Osaka + BEP-657), `Pasteur`, `Jenner` (BEP-702 / BEP-703 / BEP-706), and **`Hooke`** (BEP-736 post-quantum signature verification, scheduled on Chapel Testnet at `1797834600`).
 - **Parlia PoSA & Plato BLS12-381 Fast Finality Consensus**:
   - Pre-Bohr and post-Bohr (BEP-402) `SealHash` encoding, sub-second millisecond `mixHash` timestamps, bit-exact Go `math/rand` (`go_rng`) out-of-turn backoff shuffling, delayed epoch validator & `turn_length` activation, Bohr BEP-404 recents reset, Maxwell BEP-524 finalized pruning, BLS `VotePool` & `VoteAttestation` quorum verification, and Fast Finality + Total Difficulty `BscForkChoiceRule`.
 - **BSC EVM, Built-in System Contracts & Precompiles**:
   - Embedded bytecodes and ABIs across all 21 BSC hardfork system-contract upgrades (`0x1000..0x2007`), `SYSTEM_ADDRESS` (`0xffff...fffe`) zero-base-fee gas collection, `BSCValidatorSet.deposit` / `SlashIndicator.slash` / `distributeFinalityReward` / `StakeHub` UTC0 breathe-block `updateValidatorSetV2`, Nano security blacklist, Pasteur coinbase execution prohibition, BEP-657 Mendel `% 5` blob-eligible blocks, and BEP-703 Payment Lane reservation.
-  - Custom BSC precompiles: `0x64` (Tendermint header), `0x65` (IAVL proof), `0x66` (cross-chain BLS), `0x67` (CometBFT light block with `GoEd25519Verifier`), `0x68` (Double-sign evidence), `0x69` (Tendermint secp256k1), `0x70` (BEP-706 `MILLI_TIMESTAMP`), Haber `0x100` (`P256VERIFY` at 3,450 gas), and **Jenner BEP-702 `CAS20` stateful precompiles** (`0xca52...` asset & stablecoin tokens, `0xca5f...` factory, `0x7020...01/02` activation & policy registries).
+  - Custom BSC precompiles: `0x64` (Tendermint header), `0x65` (IAVL proof), `0x66` (cross-chain BLS), `0x67` (CometBFT light block with `GoEd25519Verifier`), `0x68` (Double-sign evidence), `0x69` (Tendermint secp256k1), `0x70` (BEP-706 `MILLI_TIMESTAMP`), **`0x71` (Hooke BEP-736 `ML-DSA-65` verification at 9,000 gas)**, **`0x72` (Hooke BEP-736 `SLH-DSA-SHA2-128s` verification at 30,000 gas)**, Haber `0x100` (`P256VERIFY` at 3,450 gas), and **Jenner BEP-702 `CAS20` stateful precompiles** (`0xca52...` asset & stablecoin tokens, `0xca5f...` factory, `0x7020...01/02` activation & policy registries).
 - **Networking, 450ms `SnapSync` / `FullSync`, JSON-RPC & PoSA Validator**:
   - RLPx `eth/68` + `UpgradeStatus` (`0x0b`) + `bsc/1` + `bsc/2` (`BscCapPacket`, `VotesPacket`, `GetBlocksByRangePacket` up to 64 blocks, `BlocksByRangePacket`), cold-start Parlia 2-epoch `SnapSync` anchor bootstrap (syncing against pruned BEP-312 Mainnet peers without needing `#0` headers), Zstd-compressed RocksDB state storage (**~867 GiB** initial Mainnet state across 870M accounts & 8.92B storage slots), EVN transaction broadcast whitelist, and turn-based PoSA block production.
 
@@ -150,7 +150,7 @@ curl -s http://127.0.0.1:8545 -H 'Content-Type: application/json' \
 
 ### 5. Run an Instant Local Single-Validator PoSA Devnet
 
-Spins up an in-memory post-Jenner BSC PoSA devnet producing blocks immediately with the deterministic dev validator (`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`):
+Spins up an in-memory post-Hooke BSC PoSA devnet producing blocks immediately with the deterministic dev validator (`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`):
 
 ```bash
 ./target/release/ethrex-bsc --chain dev --mining.dev --memory --http.port 8545
@@ -227,6 +227,7 @@ WantedBy=multi-user.target
   - `milliTimestamp` & `totalDifficulty` on `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`.
   - `eth_getFinalizedHeader(verifiedNum)` & `eth_getFinalizedBlock(verifiedNum, fullTx)` (Plato Fast Finality + probabilistic confirmation depth).
   - `eth_getCAS20TokenInfo(address, block)` & `eth_getCAS20TokenInfoBatch(addresses, block)` (Jenner BEP-702 `CAS20` native token inspection).
+  - `eth_config` (EIP-7910 BSC fork & precompile schedule, including `Hooke` `0x71` / `0x72`).
   - `eth_health`, `eth_coinbase`, `eth_mining`.
   - `parlia_getValidators`, `parlia_getSnapshot`, `parlia_getJustifiedNumber`, `parlia_getFinalizedNumber`.
   - `miner_start`, `miner_stop`, `miner_setEtherbase`, `miner_setExtra`, `miner_setGasPrice`, `miner_setGasLimit`.

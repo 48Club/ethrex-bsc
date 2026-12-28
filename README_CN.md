@@ -15,14 +15,14 @@
 
 - **多网络与 EIP-2124 `ForkId` 逐字节对齐**：
   - 内置 **BSC 主网**（`--chain bsc`，`chainId = 56`，创世哈希 `0x0d21840a...`）、**Chapel 测试网**（`--chain chapel`，`chainId = 97`）、**Rialto QANet**（`--chain rialto`，`chainId = 714`）、一键单验证者 **本地开发网**（`--chain dev --mining.dev`）及自定义 `genesis.json`。
-- **全量硬分叉支持（创世 → Pasteur & Jenner）**：
+- **全量硬分叉支持（创世 → Jenner & Hooke，对齐 `bnb-chain/bsc v1.8.3` / `reth-bsc v1.0.1`）**：
   - 区块高度分叉：`Ramanujan`、`Niels`、`MirrorSync`、`Bruno`、`Euler`、`Nano`、`Moran`、`Gibbs`、`Planck`、`Luban`、`Plato`、`Hertz`、`HertzFix`。
-  - 时间戳分叉：`Kepler`、`Feynman`、`FeynmanFix`、`Cancun`、`Haber`、`HaberFix`、`Bohr`、`Pascal` (Prague)、`Lorentz` (1.5s)、`Maxwell` (0.75s)、`Fermi` (0.45s)、`Mendel` (Osaka + BEP-657)、`Pasteur`、**`Jenner`（BEP-702 / BEP-703 / BEP-706）**。
+  - 时间戳分叉：`Kepler`、`Feynman`、`FeynmanFix`、`Cancun`、`Haber`、`HaberFix`、`Bohr`、`Pascal` (Prague)、`Lorentz` (1.5s)、`Maxwell` (0.75s)、`Fermi` (0.45s)、`Mendel` (Osaka + BEP-657)、`Pasteur`、**`Jenner`（BEP-702 / BEP-703 / BEP-706）**、**`Hooke`（BEP-736 后量子签名验签，Chapel 测试网激活时间 `1797834600`）**。
 - **Parlia PoSA 与 Plato BLS12-381 快速终局（Fast Finality）共识**：
   - 支持 Bohr 前后（BEP-402）`SealHash` 编码、亚秒级 `mixHash` 毫秒时间戳、与 Go `math/rand` 逐位一致的 `go_rng` 乱序退避洗牌、跨 Epoch 验证者与 `turn_length` 延迟生效、Bohr BEP-404 `recents` 重置、Maxwell BEP-524 终局裁剪、BLS 投票池与聚合证明校验，以及 Fast Finality + Total Difficulty 分叉选择规则。
 - **BSC EVM、21 套硬分叉系统合约与全量预编译合约**：
   - 内嵌全部 21 次硬分叉系统合约字节码与 ABI（`0x1000..0x2007`）、`SYSTEM_ADDRESS` (`0xffff...fffe`) 零 BaseFee 手续费归集、`deposit` / `slash` / `distributeFinalityReward` / UTC0 呼吸块 `StakeHub.updateValidatorSetV2`、Nano 黑名单、Pasteur 禁止执行 Coinbase、BEP-657 `% 5` Blob 块规则、BEP-703 Payment Lane。
-  - 完整实现 BSC 预编译合约：`0x64`（Tendermint 头）、`0x65`（IAVL 证明）、`0x66`（跨链 BLS）、`0x67`（CometBFT 轻客户端）、`0x68`（双签证据）、`0x69`（Tendermint secp256k1）、`0x70`（BEP-706 毫秒时间戳）、Haber `0x100`（`P256VERIFY` 3,450 gas），以及 **Jenner BEP-702 `CAS20` 有状态预编译合约**（`0xca52...` 资产与稳定币、`0xca5f...` 工厂、`0x7020...01/02` 激活与策略注册表）。
+  - 完整实现 BSC 预编译合约：`0x64`（Tendermint 头）、`0x65`（IAVL 证明）、`0x66`（跨链 BLS）、`0x67`（CometBFT 轻客户端）、`0x68`（双签证据）、`0x69`（Tendermint secp256k1）、`0x70`（BEP-706 毫秒时间戳）、**`0x71`（Hooke BEP-736 `ML-DSA-65` 后量子验签，9,000 gas）**、**`0x72`（Hooke BEP-736 `SLH-DSA-SHA2-128s` 后量子验签，30,000 gas）**、Haber `0x100`（`P256VERIFY` 3,450 gas），以及 **Jenner BEP-702 `CAS20` 有状态预编译合约**（`0xca52...` 资产与稳定币、`0xca5f...` 工厂、`0x7020...01/02` 激活与策略注册表）。
 - **P2P 协议栈、450ms `SnapSync` / `FullSync` 与扩展 RPC**：
   - 完整支持 `eth/68` + `UpgradeStatus` (`0x0b`) + `bsc/1` + `bsc/2`（`BscCapPacket`、`VotesPacket` 异步去重验签、`GetBlocksByRangePacket` 64 块范围拉取、`BlocksByRangePacket`），支持在 BEP-312 裁剪历史对等节点网络中**无需 `#0` 创世头直接双 Epoch 锚定冷启动 `SnapSync`**，Zstd 压缩下全主网初始状态落盘仅 **`~867 GiB`**。
 
@@ -150,7 +150,7 @@ curl -s http://127.0.0.1:8545 -H 'Content-Type: application/json' \
 
 ### 5. 一键启动本地单验证者 PoSA 开发网（Devnet）
 
-无需联网，立即在内存中启动激活全部最新硬分叉（含 Jenner BEP-702 `CAS20`）的本地 BSC 链并自动按轮出块：
+无需联网，立即在内存中启动激活全部最新硬分叉（含 Jenner BEP-702 `CAS20` 与 Hooke BEP-736 后量子预编译）的本地 BSC 链并自动按轮出块：
 
 ```bash
 ./target/release/ethrex-bsc --chain dev --mining.dev --memory --http.port 8545

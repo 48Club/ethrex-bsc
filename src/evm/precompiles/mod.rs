@@ -1,5 +1,5 @@
 //! BNB Smart Chain custom precompile registry (`BscCustomPrecompiles`) implementing
-//! [`ethrex_vm::CustomPrecompiles`] across all BSC hardforks (Genesis .. Pasteur / Jenner).
+//! [`ethrex_vm::CustomPrecompiles`] across all BSC hardforks (Genesis .. Pasteur / Jenner / Hooke).
 //!
 //! Addresses managed:
 //! - `0x64` (`100`): Tendermint header validation (Genesis..Planck, suspended in Nano, Moran..Mendel, deprecated in Pasteur+)
@@ -9,6 +9,8 @@
 //! - `0x68` (`104`): Double-sign evidence validation (Feynman..Pasteur flat 10k gas, Jenner+ `+16 gas/byte`)
 //! - `0x69` (`105`): Tendermint secp256k1 signature recovery (Feynman+)
 //! - `0x70` (`112`): BEP-706 `MILLI_TIMESTAMP` (`20` gas, Jenner+)
+//! - `0x71` (`113`): BEP-736 `MLDSA65VERIFY` (`9_000` gas, Hooke+)
+//! - `0x72` (`114`): BEP-736 `SLHDSASHA2128SVERIFY` (`30_000` gas, Hooke+)
 //! - `0x100` (`256`): EIP-7212 `P256VERIFY` at `3_450` gas on Haber..pre-Osaka (Osaka+ defers to
 //!   standard EIP-7951 `6_900` gas in `ethrex-levm`).
 
@@ -21,8 +23,11 @@ pub mod double_sign;
 pub mod error;
 pub mod iavl;
 pub mod milli_timestamp;
+pub mod pq;
 pub mod tendermint;
 pub mod tm_secp256k1;
+
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use ethereum_types::{Address, H160};
@@ -52,6 +57,8 @@ pub const ADDR_COMETBFT: Address = precompile_addr(0x67);
 pub const ADDR_DOUBLE_SIGN: Address = precompile_addr(0x68);
 pub const ADDR_TM_SECP256K1: Address = precompile_addr(0x69);
 pub const ADDR_MILLI_TIMESTAMP: Address = precompile_addr(0x70);
+pub const ADDR_MLDSA65_VERIFY: Address = precompile_addr(0x71);
+pub const ADDR_SLHDSA_VERIFY: Address = precompile_addr(0x72);
 pub const ADDR_P256VERIFY: Address = precompile_addr(0x0100);
 
 /// EIP-7212 `P256VERIFY` gas cost active on BSC from Haber until Osaka/Mendel (`3_450` gas).
@@ -80,7 +87,7 @@ impl BscCustomPrecompiles {
     }
 
     pub fn new(spec: BscHardfork, timestamp_secs: u64, milli_timestamp: u64) -> Self {
-        let mut warm_list = Vec::with_capacity(8);
+        let mut warm_list = Vec::with_capacity(10);
         // 0x64 & 0x65 remain registered precompile addresses across all forks (halting when
         // suspended in Nano or deprecated in Pasteur+, so they are still pre-warmed under EIP-2929).
         warm_list.push(ADDR_TENDERMINT_HEADER);
@@ -96,6 +103,10 @@ impl BscCustomPrecompiles {
         }
         if spec >= BscHardfork::Jenner {
             warm_list.push(ADDR_MILLI_TIMESTAMP);
+        }
+        if spec >= BscHardfork::Hooke {
+            warm_list.push(ADDR_MLDSA65_VERIFY);
+            warm_list.push(ADDR_SLHDSA_VERIFY);
         }
         if spec >= BscHardfork::Haber && spec < BscHardfork::Osaka {
             warm_list.push(ADDR_P256VERIFY);
@@ -166,6 +177,14 @@ impl BscCustomPrecompiles {
             return Some(tm_secp256k1::TM_SECP256K1_SIGNATURE_RECOVER.fun);
         }
 
+        if address == ADDR_MLDSA65_VERIFY && self.spec >= BscHardfork::Hooke {
+            return Some(pq::MLDSA65_VERIFY.fun);
+        }
+
+        if address == ADDR_SLHDSA_VERIFY && self.spec >= BscHardfork::Hooke {
+            return Some(pq::SLHDSA_SHA2_128S_VERIFY.fun);
+        }
+
         None
     }
 
@@ -208,6 +227,9 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         }
         if *address == ADDR_MILLI_TIMESTAMP {
             return Some(self.spec >= BscHardfork::Jenner);
+        }
+        if *address == ADDR_MLDSA65_VERIFY || *address == ADDR_SLHDSA_VERIFY {
+            return Some(self.spec >= BscHardfork::Hooke);
         }
         if *address == ADDR_P256VERIFY && self.spec >= BscHardfork::Haber && self.spec < BscHardfork::Osaka {
             return Some(true);
@@ -269,9 +291,103 @@ impl CustomPrecompiles for BscCustomPrecompiles {
     }
 }
 
+/// Returns the EIP-7910 `eth_config` precompile `name -> address` map matching `go-bsc v1.8.3`
+/// (`vm.ActivePrecompiledContracts`) for the given [`BscHardfork`].
+pub fn active_eth_config_precompiles(spec: BscHardfork) -> BTreeMap<String, Address> {
+    let mut map = BTreeMap::new();
+    for (name, id) in [
+        ("ECREC", 0x01u16),
+        ("SHA256", 0x02),
+        ("RIPEMD160", 0x03),
+        ("ID", 0x04),
+        ("MODEXP", 0x05),
+        ("BN254_ADD", 0x06),
+        ("BN254_MUL", 0x07),
+        ("BN254_PAIRING", 0x08),
+        ("BLAKE2F", 0x09),
+    ] {
+        map.insert(name.to_string(), precompile_addr(id));
+    }
+    if spec >= BscHardfork::Cancun {
+        map.insert("KZG_POINT_EVALUATION".to_string(), precompile_addr(0x0a));
+    }
+    if spec >= BscHardfork::Pascal {
+        for (name, id) in [
+            ("BLS12_G1ADD", 0x0bu16),
+            ("BLS12_G1MSM", 0x0c),
+            ("BLS12_G2ADD", 0x0d),
+            ("BLS12_G2MSM", 0x0e),
+            ("BLS12_PAIRING_CHECK", 0x0f),
+            ("BLS12_MAP_FP_TO_G1", 0x10),
+            ("BLS12_MAP_FP2_TO_G2", 0x11),
+        ] {
+            map.insert(name.to_string(), precompile_addr(id));
+        }
+    }
+    if spec >= BscHardfork::Haber {
+        map.insert("P256VERIFY".to_string(), ADDR_P256VERIFY);
+    }
+
+    let tm_name = if spec >= BscHardfork::Pasteur {
+        "HEADER_VALIDATE_DEPRECATED"
+    } else {
+        "HEADER_VALIDATE"
+    };
+    map.insert(tm_name.to_string(), ADDR_TENDERMINT_HEADER);
+
+    let iavl_name = if spec >= BscHardfork::Pasteur {
+        "IAVL_MERKLE_PROOF_VALIDATE_DEPRECATED"
+    } else if spec >= BscHardfork::Plato {
+        "IAVL_MERKLE_PROOF_VALIDATE_PLATO"
+    } else if spec >= BscHardfork::Planck {
+        "IAVL_MERKLE_PROOF_VALIDATE_PLANCK"
+    } else if spec >= BscHardfork::Moran {
+        "IAVL_MERKLE_PROOF_VALIDATE_MORAN"
+    } else {
+        "IAVL_MERKLE_PROOF_VALIDATE"
+    };
+    map.insert(iavl_name.to_string(), ADDR_IAVL_PROOF);
+
+    if spec >= BscHardfork::Luban {
+        map.insert("BLS_SIGNATURE_VERIFY".to_string(), ADDR_BLS_VERIFY);
+        let comet_name = if spec >= BscHardfork::Pasteur {
+            "COMET_BFT_LIGHT_BLOCK_VALIDATE_PASTEUR"
+        } else if spec >= BscHardfork::Hertz {
+            "COMET_BFT_LIGHT_BLOCK_VALIDATE_HERTZ"
+        } else {
+            "COMET_BFT_LIGHT_BLOCK_VALIDATE"
+        };
+        map.insert(comet_name.to_string(), ADDR_COMETBFT);
+    }
+    if spec >= BscHardfork::Feynman {
+        map.insert("VERIFY_DOUBLE_SIGN_EVIDENCE".to_string(), ADDR_DOUBLE_SIGN);
+        map.insert("SECP256K1_SIGNATURE_RECOVER".to_string(), ADDR_TM_SECP256K1);
+    }
+    if spec >= BscHardfork::Jenner {
+        map.insert("MILLI_TIMESTAMP".to_string(), ADDR_MILLI_TIMESTAMP);
+    }
+    if spec >= BscHardfork::Hooke {
+        map.insert("MLDSA65VERIFY".to_string(), ADDR_MLDSA65_VERIFY);
+        map.insert("SLHDSASHA2128SVERIFY".to_string(), ADDR_SLHDSA_VERIFY);
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use ethereum_types::U256;
+    use ethrex_blockchain::vm::StoreVmDatabase;
+    use ethrex_common::types::{
+        Fork, Genesis, GenesisAccount, LegacyTransaction, Transaction, TxKind,
+    };
+    use ethrex_levm::{EVMConfig, db::gen_db::GeneralizedDatabase, vm::VMType};
+    use ethrex_storage::{EngineType, Store};
+    use ethrex_vm::{TxResult, backends::levm::LEVM};
+    use ml_dsa::{Keypair, MlDsa65, Signer};
+    use slh_dsa::Sha2_128s;
 
     #[test]
     fn test_fork_gated_custom_precompile_activation() {
@@ -290,6 +406,10 @@ mod tests {
 
         let jenner = BscCustomPrecompiles::new(BscHardfork::Jenner, 1_790_000_000, 1_790_000_000_450);
         assert_eq!(jenner.is_precompile(&ADDR_MILLI_TIMESTAMP), Some(true));
+        assert_eq!(jenner.is_precompile(&ADDR_MLDSA65_VERIFY), Some(false));
+        assert_eq!(jenner.is_precompile(&ADDR_SLHDSA_VERIFY), Some(false));
+        assert!(!jenner.warm_addresses().contains(&ADDR_MLDSA65_VERIFY));
+        assert!(!jenner.warm_addresses().contains(&ADDR_SLHDSA_VERIFY));
         // On Osaka/Jenner+, 0x100 defers (`None`) to standard EIP-7951 6900-gas P256VERIFY in LEVM
         assert_eq!(jenner.is_precompile(&ADDR_P256VERIFY), None);
 
@@ -298,5 +418,197 @@ mod tests {
         let res = jenner.execute(ADDR_TENDERMINT_HEADER, &[], &mut gas).unwrap();
         assert!(res.is_err());
         assert_eq!(gas, 0);
+
+        let hooke = BscCustomPrecompiles::new(BscHardfork::Hooke, 1_798_000_000, 1_798_000_000_450);
+        assert_eq!(hooke.is_precompile(&ADDR_MLDSA65_VERIFY), Some(true));
+        assert_eq!(hooke.is_precompile(&ADDR_SLHDSA_VERIFY), Some(true));
+        assert!(hooke.warm_addresses().contains(&ADDR_MLDSA65_VERIFY));
+        assert!(hooke.warm_addresses().contains(&ADDR_SLHDSA_VERIFY));
+    }
+
+    #[tokio::test]
+    async fn hooke_routes_static_calls_at_activation_in_levm() {
+        let caller = Address::from_low_u64_be(0xCAFE);
+        let router_71 = Address::from_low_u64_be(0x9071);
+        let router_72 = Address::from_low_u64_be(0x9072);
+
+        // Router bytecode copying embedded `payload` from code offset `0x20` (avoiding EIP-7623
+        // calldata floor clamping), forwarding it via `STATICCALL` to `target_byte` (`0x71`/`0x72`),
+        // and returning `RETURNDATASIZE` bytes back to the caller.
+        let build_forwarder = |target_byte: u8, payload: &[u8]| -> Bytes {
+            let len = payload.len() as u16;
+            let [hi, lo] = len.to_be_bytes();
+            let mut code = vec![
+                0x61, hi, lo, // 00..02: PUSH2 len
+                0x60, 0x20, // 03..04: PUSH1 0x20 (code offset)
+                0x5f, // 05: PUSH0 (destOffset)
+                0x39, // 06: CODECOPY(0, 0x20, len)
+                0x5f, // 07: PUSH0 (retSize)
+                0x5f, // 08: PUSH0 (retOffset)
+                0x61, hi, lo, // 09..0b: PUSH2 len (argsSize)
+                0x5f, // 0c: PUSH0 (argsOffset)
+                0x60, target_byte, // 0d..0e: PUSH1 target (0x71 or 0x72)
+                0x5a, // 0f: GAS
+                0xfa, // 10: STATICCALL(gas, target, 0, len, 0, 0)
+                0x15, // 11: ISZERO
+                0x60, 0x1c, // 12..13: PUSH1 0x1c
+                0x57, // 14: JUMPI -> revert
+                0x3d, // 15: RETURNDATASIZE
+                0x5f, // 16: PUSH0
+                0x5f, // 17: PUSH0
+                0x3e, // 18: RETURNDATACOPY(0, 0, returndatasize)
+                0x3d, // 19: RETURNDATASIZE
+                0x5f, // 1a: PUSH0
+                0xf3, // 1b: RETURN(0, returndatasize)
+                0x5b, // 1c: JUMPDEST
+                0x5f, 0x5f, 0xfd, // 1d..1f: REVERT(0, 0)
+            ];
+            assert_eq!(code.len(), 0x20);
+            code.extend_from_slice(payload);
+            Bytes::from(code)
+        };
+
+        let message = [0x42u8; 32];
+        let ml_key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&[0x31; 32].into());
+        let ml_sig = ml_key.sign(&message);
+        let ml_input = [
+            ml_key.verifying_key().encode().as_slice(),
+            &message,
+            ml_sig.encode().as_slice(),
+        ]
+        .concat();
+
+        let slh_key = slh_dsa::SigningKey::<Sha2_128s>::slh_keygen_internal(
+            &[0x41; 16],
+            &[0x42; 16],
+            &[0x43; 16],
+        );
+        let slh_sig = slh_key.try_sign_with_context(&message, &[], None).unwrap();
+        let slh_input = [
+            slh_key.verifying_key().to_bytes().as_slice(),
+            &message,
+            slh_sig.to_bytes().as_slice(),
+        ]
+        .concat();
+
+        let code_71 = build_forwarder(0x71, &ml_input);
+        let code_72 = build_forwarder(0x72, &slh_input);
+
+        let run_case = |spec: BscHardfork, to: Address, code_on_target: Option<Bytes>| {
+            let code_71 = code_71.clone();
+            let code_72 = code_72.clone();
+            async move {
+                let mut store = Store::new("", EngineType::InMemory).unwrap();
+                let mut alloc = BTreeMap::new();
+                alloc.insert(
+                    caller,
+                    GenesisAccount {
+                        code: Bytes::new(),
+                        storage: Default::default(),
+                        balance: U256::from(u64::MAX),
+                        nonce: 0,
+                    },
+                );
+                alloc.insert(
+                    router_71,
+                    GenesisAccount {
+                        code: code_71,
+                        storage: Default::default(),
+                        balance: U256::zero(),
+                        nonce: 1,
+                    },
+                );
+                alloc.insert(
+                    router_72,
+                    GenesisAccount {
+                        code: code_72,
+                        storage: Default::default(),
+                        balance: U256::zero(),
+                        nonce: 1,
+                    },
+                );
+                if let Some(target_code) = code_on_target {
+                    for target in [ADDR_MLDSA65_VERIFY, ADDR_SLHDSA_VERIFY] {
+                        alloc.insert(
+                            target,
+                            GenesisAccount {
+                                code: target_code.clone(),
+                                storage: Default::default(),
+                                balance: U256::zero(),
+                                nonce: 1,
+                            },
+                        );
+                    }
+                }
+                let genesis = Genesis {
+                    alloc,
+                    timestamp: 1_800_000_000,
+                    gas_limit: 100_000_000,
+                    base_fee_per_gas: Some(0),
+                    ..Default::default()
+                };
+                store.add_initial_state(genesis).await.unwrap();
+                let header = store.get_block_header(0).unwrap().unwrap();
+                let vm_db: ethrex_vm::DynVmDatabase =
+                    Box::new(StoreVmDatabase::new(store, header.clone()).unwrap());
+                let mut db = GeneralizedDatabase::new(Arc::new(vm_db));
+                db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::new(
+                    spec,
+                    1_800_000_000,
+                    1_800_000_000_000,
+                )));
+
+                let tx = Transaction::LegacyTransaction(LegacyTransaction {
+                    nonce: 0,
+                    gas_price: U256::zero(),
+                    gas: 500_000,
+                    to: TxKind::Call(to),
+                    value: U256::zero(),
+                    data: Bytes::new(),
+                    ..Default::default()
+                });
+                let evm_cfg = EVMConfig::new(Fork::Osaka, EVMConfig::canonical_values(Fork::Osaka));
+                let mut env =
+                    LEVM::setup_tx_env(&tx, caller, &header, evm_cfg, 97, VMType::L1, None)
+                        .unwrap();
+                env.disable_nonce_check = true;
+                let report = LEVM::execute_tx_with_env(
+                    &tx,
+                    env,
+                    &mut db,
+                    VMType::L1,
+                    &ethrex_crypto::NativeCrypto,
+                    None,
+                )
+                .unwrap();
+                assert!(matches!(report.result, TxResult::Success));
+                (report.gas_used, report.output)
+            }
+        };
+
+        let mut valid_word = [0u8; 32];
+        valid_word[31] = 1;
+
+        for (router, precompile_gas) in [
+            (router_71, pq::MLDSA65_VERIFY_GAS),
+            (router_72, pq::SLHDSA_SHA2_128S_VERIFY_GAS),
+        ] {
+            // 1. Empty account at 0x71 / 0x72: Jenner treats as cold empty EOA (2600 gas, empty output);
+            //    Hooke EIP-2929 pre-warms (-2500 cold->warm) + charges fixed precompile gas + 1-word RETURNDATACOPY (+3 gas).
+            let (jenner_gas, jenner_out) = run_case(BscHardfork::Jenner, router, None).await;
+            let (hooke_gas, hooke_out) = run_case(BscHardfork::Hooke, router, None).await;
+            assert!(jenner_out.is_empty());
+            assert_eq!(hooke_out.as_ref(), &valid_word);
+            assert_eq!(hooke_gas - jenner_gas, precompile_gas - 2_500 + 3);
+
+            // 2. Deployed `PUSH0 PUSH0 RETURN` (`0x5f5ff3`) at 0x71 / 0x72:
+            //    Jenner runs account bytecode (empty return); Hooke routes directly to BEP-736 precompile.
+            let dummy_code = Some(Bytes::from_static(&[0x5f, 0x5f, 0xf3]));
+            let (_, jenner_code_out) =
+                run_case(BscHardfork::Jenner, router, dummy_code.clone()).await;
+            let (_, hooke_code_out) = run_case(BscHardfork::Hooke, router, dummy_code).await;
+            assert!(jenner_code_out.is_empty());
+            assert_eq!(hooke_code_out.as_ref(), &valid_word);
+        }
     }
 }

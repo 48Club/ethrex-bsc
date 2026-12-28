@@ -155,6 +155,20 @@ pub fn parse_genesis_json(json_str: &str) -> eyre::Result<Arc<BscChainSpec>> {
                 hardforks.insert(fork, ForkCondition::Timestamp(ts));
             }
         }
+
+        if let Some(hooke_value) = config.get("hookeTime").filter(|v| !v.is_null()) {
+            let hooke_time = hooke_value
+                .as_u64()
+                .ok_or_else(|| eyre::eyre!("hookeTime must be a u64 timestamp"))?;
+            if !config.get("parlia").is_some_and(Value::is_object) {
+                return Err(eyre::eyre!("hookeTime is only supported on BSC chains"));
+            }
+            let jenner_time = hardforks.fork(BscHardfork::Jenner).as_timestamp();
+            if !jenner_time.is_some_and(|jenner| jenner < hooke_time) {
+                return Err(eyre::eyre!("hookeTime must be after jennerTime"));
+            }
+            hardforks.insert(BscHardfork::Hooke, ForkCondition::Timestamp(hooke_time));
+        }
     }
 
     let spec = BscChainSpec::from_raw_genesis_and_hardforks(json_str, hardforks, parlia)?;
@@ -210,5 +224,78 @@ mod tests {
         let spec = parse_genesis_json(&sample_genesis("")).expect("genesis should parse");
         assert_eq!(spec.hardforks.fork(BscHardfork::Jenner), ForkCondition::Never);
         assert!(!spec.is_jenner_active_at_timestamp(1, u64::MAX));
+    }
+
+    #[test]
+    fn hooke_config_and_activation() {
+        let jenner_time = 1_790_000_000u64;
+        let hooke_time = jenner_time + 60;
+
+        // Valid BSC parlia genesis with hookeTime > jennerTime
+        let valid = parse_genesis_json(&sample_genesis(&format!(
+            r#", "parlia": {{"period": 3, "epoch": 200}}, "jennerTime": {jenner_time}, "hookeTime": {hooke_time}"#
+        )))
+        .expect("valid hookeTime genesis should parse");
+        assert_eq!(
+            valid.hardforks.fork(BscHardfork::Hooke),
+            ForkCondition::Timestamp(hooke_time)
+        );
+        assert!(!valid.is_hooke_active_at_timestamp(1, hooke_time - 1));
+        assert!(valid.is_hooke_active_at_timestamp(1, hooke_time));
+
+        // Explicit null hookeTime is ignored
+        let with_null = parse_genesis_json(&sample_genesis(&format!(
+            r#", "parlia": {{"period": 3, "epoch": 200}}, "jennerTime": {jenner_time}, "hookeTime": null"#
+        )))
+        .expect("null hookeTime should parse");
+        assert_eq!(
+            with_null.hardforks.fork(BscHardfork::Hooke),
+            ForkCondition::Never
+        );
+
+        // Non-u64 hookeTime is rejected
+        let bad_type = parse_genesis_json(&sample_genesis(&format!(
+            r#", "parlia": {{"period": 3, "epoch": 200}}, "jennerTime": {jenner_time}, "hookeTime": "soon""#
+        )))
+        .unwrap_err();
+        assert!(bad_type.to_string().contains("hookeTime must be a u64 timestamp"));
+
+        // Non-BSC (no parlia config) is rejected
+        let non_bsc = parse_genesis_json(&sample_genesis(&format!(
+            r#", "jennerTime": {jenner_time}, "hookeTime": {hooke_time}"#
+        )))
+        .unwrap_err();
+        assert!(
+            non_bsc
+                .to_string()
+                .contains("hookeTime is only supported on BSC chains")
+        );
+
+        // Missing or >= hookeTime jennerTime is rejected
+        for extra in [
+            format!(r#", "parlia": {{"period": 3, "epoch": 200}}, "hookeTime": {hooke_time}"#),
+            format!(
+                r#", "parlia": {{"period": 3, "epoch": 200}}, "jennerTime": {hooke_time}, "hookeTime": {hooke_time}"#
+            ),
+            format!(
+                r#", "parlia": {{"period": 3, "epoch": 200}}, "jennerTime": {hooke_time}, "hookeTime": {jenner_time}"#
+            ),
+        ] {
+            let err = parse_genesis_json(&sample_genesis(&extra)).unwrap_err();
+            assert!(err.to_string().contains("hookeTime must be after jennerTime"));
+        }
+
+        // Built-in named chains match bnb-chain/bsc v1.8.3 & reth-bsc v1.0.1
+        for &(name, expected) in &[
+            ("bsc", ForkCondition::Never),
+            ("bsc-testnet", ForkCondition::Timestamp(1_797_834_600)),
+            ("chapel", ForkCondition::Timestamp(1_797_834_600)),
+            ("rialto", ForkCondition::Never),
+            ("local", ForkCondition::Never),
+            ("dev", ForkCondition::Timestamp(1)),
+        ] {
+            let spec = chain_value_parser(name).unwrap();
+            assert_eq!(spec.hardforks.fork(BscHardfork::Hooke), expected, "chain {name}");
+        }
     }
 }

@@ -44,6 +44,10 @@ mod tests {
 
         let jenner_fid = spec.fork_id_at(90_000_000, 1_793_241_000);
         assert_eq!(jenner_fid.fork_hash, H32::from_slice(&hex::decode("283fedb7").unwrap()));
-        assert_eq!(jenner_fid.fork_next, 0);
+        assert_eq!(jenner_fid.fork_next, 1_797_834_600);
+
+        let hooke_fid = spec.fork_id_at(90_000_000, 1_797_834_600);
+        assert_eq!(hooke_fid.fork_hash, H32::from_slice(&hex::decode("c250d904").unwrap()));
+        assert_eq!(hooke_fid.fork_next, 0);
     }
 }
