@@ -18,19 +18,18 @@ name = "ethrex-bsc"
 path = "src/main.rs"
 
 [dependencies]
-# 48Club's minimal ethrex fork (`https://github.com/48Club/ethrex`, branch `bsc`),
-# checked out side-by-side at `../ethrex` (or switch `path` to `git = "https://github.com/48Club/ethrex.git", branch = "bsc"`).
-ethrex-blockchain = { path = "../ethrex/crates/blockchain", default-features = false }
-ethrex-common = { path = "../ethrex/crates/common", default-features = false }
-ethrex-crypto = { path = "../ethrex/crates/common/crypto", default-features = true }
-ethrex-levm = { path = "../ethrex/crates/vm/levm", default-features = false }
-ethrex-metrics = { path = "../ethrex/crates/blockchain/metrics" }
-ethrex-p2p = { path = "../ethrex/crates/networking/p2p" }
-ethrex-rlp = { path = "../ethrex/crates/common/rlp" }
-ethrex-rpc = { path = "../ethrex/crates/networking/rpc" }
-ethrex-storage = { path = "../ethrex/crates/storage" }
-ethrex-trie = { path = "../ethrex/crates/common/trie" }
-ethrex-vm = { path = "../ethrex/crates/vm", default-features = false }
+# 48Club's minimal ethrex fork (`https://github.com/48Club/ethrex`, branch `bsc`)
+ethrex-blockchain = { git = "https://github.com/48Club/ethrex.git", branch = "bsc", default-features = false }
+ethrex-common = { git = "https://github.com/48Club/ethrex.git", branch = "bsc", default-features = false }
+ethrex-crypto = { git = "https://github.com/48Club/ethrex.git", branch = "bsc", default-features = true }
+ethrex-levm = { git = "https://github.com/48Club/ethrex.git", branch = "bsc", default-features = false }
+ethrex-metrics = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-p2p = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-rlp = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-rpc = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-storage = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-trie = { git = "https://github.com/48Club/ethrex.git", branch = "bsc" }
+ethrex-vm = { git = "https://github.com/48Club/ethrex.git", branch = "bsc", default-features = false }
 
 # ABI & primitive helpers for BSC built-in system contracts
 alloy-dyn-abi = "1.6.1"
@@ -128,3 +127,17 @@ codegen-units = 1
 
 [patch.crates-io]
 librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2" }
+
+# Uncomment below for local co-development alongside a side-by-side `../ethrex` checkout:
+# [patch."https://github.com/48Club/ethrex.git"]
+# ethrex-blockchain = { path = "../ethrex/crates/blockchain" }
+# ethrex-common = { path = "../ethrex/crates/common" }
+# ethrex-crypto = { path = "../ethrex/crates/common/crypto" }
+# ethrex-levm = { path = "../ethrex/crates/vm/levm" }
+# ethrex-metrics = { path = "../ethrex/crates/blockchain/metrics" }
+# ethrex-p2p = { path = "../ethrex/crates/networking/p2p" }
+# ethrex-rlp = { path = "../ethrex/crates/common/rlp" }
+# ethrex-rpc = { path = "../ethrex/crates/networking/rpc" }
+# ethrex-storage = { path = "../ethrex/crates/storage" }
+# ethrex-trie = { path = "../ethrex/crates/common/trie" }
+# ethrex-vm = { path = "../ethrex/crates/vm" }

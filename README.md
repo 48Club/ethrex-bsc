@@ -81,24 +81,20 @@ Every single request queries a **unique SHA-256 pseudo-random address/slot never
 
 ### 2. Clone & Build from Source
 
-Clone [`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch) and [`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc) side by side:
+`Cargo.toml` pulls [`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch) automatically over Git, so you only need to clone `ethrex-bsc`:
 
 ```bash
-mkdir -p ethrex-bsc-workspace && cd ethrex-bsc-workspace
-
-# 1. Clone 48Club's minimal ethrex fork (branch `bsc`)
-git clone -b bsc https://github.com/48Club/ethrex.git ethrex
-
-# 2. Clone ethrex-bsc
-git clone https://github.com/48Club/ethrex-bsc.git ethrex-bsc
+git clone https://github.com/48Club/ethrex-bsc.git
 cd ethrex-bsc
 
-# 3. Build optimized production binary with jemalloc
+# Build optimized production binary with jemalloc
 cargo +nightly build --release --features jemalloc --bin ethrex-bsc
 
 # Verify binary version
 ./target/release/ethrex-bsc --version
 ```
+
+*(For local co-development across both repositories, clone `https://github.com/48Club/ethrex.git` (`-b bsc`) into `../ethrex` and uncomment the `[patch."https://github.com/48Club/ethrex.git"]` block at the bottom of `Cargo.toml`.)*
 
 Run the unit and multi-validator PoSA + BLS Fast Finality E2E test suite:
 

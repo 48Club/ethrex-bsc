@@ -81,24 +81,20 @@
 
 ### 2. 获取源码与编译
 
-将 [`48Club/ethrex`](https://github.com/48Club/ethrex)（`bsc` 分支）与 [`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc) 并排克隆至同一工作目录即可直接编译：
+`Cargo.toml` 已直接指向 [`48Club/ethrex`](https://github.com/48Club/ethrex)（`bsc` 分支）Git 依赖，只需克隆本仓库即可一键编译：
 
 ```bash
-mkdir -p ethrex-bsc-workspace && cd ethrex-bsc-workspace
-
-# 1. 克隆 48Club 维护的 ethrex 底座 fork（bsc 分支）
-git clone -b bsc https://github.com/48Club/ethrex.git ethrex
-
-# 2. 克隆 ethrex-bsc 主仓库
-git clone https://github.com/48Club/ethrex-bsc.git ethrex-bsc
+git clone https://github.com/48Club/ethrex-bsc.git
 cd ethrex-bsc
 
-# 3. 编译开启 jemalloc 的生产级 Release 二进制
+# 编译开启 jemalloc 的生产级 Release 二进制
 cargo +nightly build --release --features jemalloc --bin ethrex-bsc
 
 # 查看版本
 ./target/release/ethrex-bsc --version
 ```
+
+*（如需同时修改底座联调，可将 `https://github.com/48Club/ethrex.git` `-b bsc` 克隆到 `../ethrex`，并取消 `Cargo.toml` 底部 `[patch."https://github.com/48Club/ethrex.git"]` 注释。）*
 
 运行全量单元测试与多验证者 PoSA + BLS Fast Finality 端到端测试：
 

@@ -2267,6 +2267,7 @@ dependencies = [
 [[package]]
 name = "ethrex-blockchain"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "arc-swap",
  "bytes 1.12.2",
@@ -2294,6 +2295,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "crc32fast",
@@ -2328,6 +2330,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
@@ -2352,6 +2355,7 @@ dependencies = [
 [[package]]
 name = "ethrex-guest-program"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2374,6 +2378,7 @@ dependencies = [
 [[package]]
 name = "ethrex-l2-common"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2391,6 +2396,7 @@ dependencies = [
 [[package]]
 name = "ethrex-levm"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",
@@ -2409,6 +2415,7 @@ dependencies = [
 [[package]]
 name = "ethrex-metrics"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "axum",
  "ethrex-common",
@@ -2424,6 +2431,7 @@ dependencies = [
 [[package]]
 name = "ethrex-p2p"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2468,6 +2476,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2477,6 +2486,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rpc"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2522,6 +2532,7 @@ dependencies = [
 [[package]]
 name = "ethrex-storage"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2548,6 +2559,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "anyhow",
  "bytes 1.12.2",
@@ -2567,6 +2579,7 @@ dependencies = [
 [[package]]
 name = "ethrex-vm"
 version = "35.0.0"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",
