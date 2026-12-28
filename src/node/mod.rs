@@ -225,6 +225,23 @@ impl BscNodeHandle {
     /// Starts JSON-RPC (HTTP + optional WS + AuthRPC), optional RLPx P2P (`eth/68` + `bsc/1` + `bsc/2`),
     /// and optional background PoSA mining loop.
     pub async fn start_services(&mut self, cfg: &BscNodeConfig) -> eyre::Result<()> {
+        {
+            use crate::consensus::parlia::snapshot::block_interval_ms;
+            use crate::hardforks::BscHardforks;
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let spec = &self.ctx.chain_spec;
+            let est_num = self.ctx.store.get_latest_block_number().unwrap_or(u64::MAX / 2);
+            let interval_ms = block_interval_ms(
+                spec.is_lorentz_active_at_timestamp(est_num, now_ts),
+                spec.is_maxwell_active_at_timestamp(est_num, now_ts),
+                spec.is_fermi_active_at_timestamp(est_num, now_ts),
+            );
+            ethrex_p2p::snap::constants::set_snap_block_time_ms(interval_ms);
+        }
+
         let p2p_signer = load_or_create_node_key(&cfg.datadir, cfg.in_memory)?;
         let pubkey = public_key_from_signing_key(&p2p_signer);
         let announce_ip = if cfg.p2p_addr.is_unspecified() {

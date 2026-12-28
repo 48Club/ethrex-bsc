@@ -30,12 +30,12 @@ use super::{bsc_protocol::MAX_REQUEST_RANGE_BLOCKS_COUNT, evn::BscPeerRegistry};
 const IMPORT_QUEUE_CAP: usize = 512;
 const RANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum interval between `SyncManager::sync_to_fcu_head` retargets while an active deep sync /
-/// SnapSync cycle is already running, preventing BSC's 450ms block cadence from churning
-/// `target_rev` mid-preflight or mid-pivot-publication.
-const SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(15);
-/// Number of blocks below live tip used as the `SyncManager` target during `SnapSync` (~3.6s on
-/// Fermi) so 100% of random peers already hold the target header.
-const SNAP_TARGET_SETTLE_LAG_BLOCKS: usize = 8;
+/// SnapSync cycle is already running, keeping `fcu_head` fresh for 50-second BSC Fermi pivot
+/// rotations without churning `target_rev` on every 450ms block.
+const SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(6);
+/// Number of blocks below live tip used as the `SyncManager` target during `SnapSync` (~1.8s on
+/// Fermi) so 100% of random peers already hold the target header while maximizing usable pivot life.
+const SNAP_TARGET_SETTLE_LAG_BLOCKS: usize = 4;
 
 #[derive(Debug)]
 pub enum ImportEvent {
