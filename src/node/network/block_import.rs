@@ -166,7 +166,46 @@ impl BscBlockImporter {
 
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = this.trigger_deep_sync(peer_id, best_hash, Some(total_difficulty)).await {
+            if local_num == 0 || this.is_snap_pending() {
+                if let Err(err) = this
+                    .trigger_deep_sync(peer_id, best_hash, Some(total_difficulty))
+                    .await
+                {
+                    tracing::warn!("[bsc_sync] peer={peer_id:?} deep sync trigger failed: {err}");
+                }
+                return;
+            }
+
+            // Probe the peer's advertised `best_hash` header first so a forked/stalled peer that
+            // cannot serve its own status head never hijacks `SyncManager` into header retry loops.
+            let Some(hdrs) = this
+                .peers
+                .request_headers_from_peer(
+                    Some(peer_id),
+                    best_hash,
+                    1,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+            else {
+                return;
+            };
+            let Some(tip_hdr) = hdrs.first() else {
+                return;
+            };
+            let cur_local = this.ctx.store.get_latest_block_number().unwrap_or(0);
+            if tip_hdr.number <= cur_local {
+                return;
+            }
+            if tip_hdr.number.saturating_sub(cur_local) <= 256 {
+                let _ = this
+                    .sync_and_import_target(peer_id, tip_hdr.number, best_hash)
+                    .await;
+            } else if let Err(err) = this
+                .trigger_deep_sync(peer_id, best_hash, Some(total_difficulty))
+                .await
+            {
                 tracing::warn!("[bsc_sync] peer={peer_id:?} deep sync trigger failed: {err}");
             }
         });
@@ -415,27 +454,50 @@ impl BscBlockImporter {
                     let Some(ev) = maybe_ev else { break; };
                     match ev {
                         ImportEvent::PeerBlock { peer_id, block } => {
-                            if self.is_snap_pending() || self.is_syncer_active() {
+                            if self.is_snap_pending() {
                                 let _ = self
                                     .trigger_deep_sync(peer_id, block.header.hash(), None)
                                     .await;
                                 continue;
+                            }
+                            if self.is_syncer_active() {
+                                let parent_known = self
+                                    .ctx
+                                    .store
+                                    .get_block_header_by_hash(block.header.parent_hash)
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                                if !parent_known {
+                                    let _ = self
+                                        .trigger_deep_sync(peer_id, block.header.hash(), None)
+                                        .await;
+                                    continue;
+                                }
                             }
                             if let Err(err) = self.handle_peer_block(peer_id, *block).await {
                                 tracing::debug!("[bsc_import] peer={peer_id:?} block import err={err}");
                             }
                         }
                         ImportEvent::PeerHashes { peer_id, hashes } => {
-                            if self.is_snap_pending() || self.is_syncer_active() {
+                            if self.is_snap_pending() {
                                 if let Some(&(hash, _)) = hashes.last() {
                                     let _ = self.trigger_deep_sync(peer_id, hash, None).await;
                                 }
                                 continue;
                             }
+                            let local_head =
+                                self.ctx.store.get_latest_block_number().unwrap_or(0);
                             for (hash, number) in hashes {
-                                if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_none()
-                                    && let Err(err) =
-                                        self.sync_and_import_target(peer_id, number, hash).await
+                                if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_some() {
+                                    continue;
+                                }
+                                if self.is_syncer_active() && number.saturating_sub(local_head) > 64 {
+                                    let _ = self.trigger_deep_sync(peer_id, hash, None).await;
+                                    continue;
+                                }
+                                if let Err(err) =
+                                    self.sync_and_import_target(peer_id, number, hash).await
                                 {
                                     tracing::debug!(
                                         "[bsc_import] peer={peer_id:?} hash sync #{number} ({hash:?}) err={err}"
@@ -522,7 +584,7 @@ impl BscBlockImporter {
                 .saturating_sub(local_head.saturating_sub(8))
                 .clamp(1, MAX_REQUEST_RANGE_BLOCKS_COUNT);
 
-            let Some(fetched) = self
+            let fetched = match self
                 .peers
                 .request_blocks_by_range(
                     Some(preferred_peer),
@@ -532,14 +594,52 @@ impl BscBlockImporter {
                     RANGE_REQUEST_TIMEOUT,
                 )
                 .await
-            else {
-                // Fall back to `eth/68` `SyncManager` if no connected `bsc/2` peer served the range.
-                let _ = self
-                    .trigger_deep_sync(preferred_peer, target_hash, None)
-                    .await;
-                return Err(eyre::eyre!(
-                    "failed to fetch missing ancestor range ending at #{cursor_height} ({cursor_hash:?}); delegated to SyncManager"
-                ));
+            {
+                Some(blocks) => blocks,
+                None => {
+                    // Direct `eth/68` `GetBlockHeaders` + `GetBlockBodies` fallback without
+                    // spinning a 20s `SyncManager` retry loop on unserved/orphan hashes.
+                    let maybe_handle = self.p2p_sync.read().unwrap().clone();
+                    let Some(mut handle) = maybe_handle else {
+                        return Err(eyre::eyre!(
+                            "failed to fetch missing ancestor range ending at #{cursor_height} ({cursor_hash:?})"
+                        ));
+                    };
+                    let Some(headers) = self
+                        .peers
+                        .request_headers_from_peer(
+                            Some(preferred_peer),
+                            cursor_hash,
+                            batch_count,
+                            true,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    else {
+                        return Err(eyre::eyre!(
+                            "failed to fetch headers for missing range ending at #{cursor_height} ({cursor_hash:?})"
+                        ));
+                    };
+                    let Ok(Some(bodies)) = handle
+                        .peer_handler
+                        .request_block_bodies(&headers)
+                        .await
+                    else {
+                        return Err(eyre::eyre!(
+                            "failed to fetch bodies for missing range ending at #{cursor_height} ({cursor_hash:?})"
+                        ));
+                    };
+                    if bodies.is_empty() {
+                        return Err(eyre::eyre!(
+                            "empty bodies response for missing range ending at #{cursor_height} ({cursor_hash:?})"
+                        ));
+                    }
+                    headers
+                        .into_iter()
+                        .zip(bodies)
+                        .map(|(h, b)| Block::new(h, b))
+                        .collect()
+                }
             };
             if fetched.is_empty() {
                 break;

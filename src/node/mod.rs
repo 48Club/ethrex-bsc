@@ -22,7 +22,7 @@ use ethrex_p2p::{
     network::P2PContext,
     peer_handler::PeerHandler,
     peer_table::PeerTableServer,
-    rlpx::initiator::RLPxInitiator,
+    rlpx::initiator::{RLPxInitiator, RlpxInitiatorProtocol},
     sync::{BackfillConfig, HistoryChain, SyncMode},
     sync_manager::SyncManager,
     types::{LocalNode, NetworkConfig, Node, NodeRecord, SharedLocalNode},
@@ -312,6 +312,7 @@ impl BscNodeHandle {
         *p2p_context.chain_hooks.write().unwrap() = Some(hooks);
 
         let initiator = RLPxInitiator::spawn(p2p_context.clone());
+        let bootnode_initiator = initiator.clone();
         let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
 
         let backfill_config = BackfillConfig {
@@ -418,12 +419,43 @@ impl BscNodeHandle {
             if bootnodes.is_empty() {
                 bootnodes = cfg.chain_spec.bootnodes();
             }
+            let direct_seeds = bootnodes.clone();
             let disc_cfg = DiscoveryConfig {
                 discv4_enabled: cfg.discv4_enabled,
                 discv5_enabled: cfg.discv5_enabled,
                 nat_extip_set: false,
             };
             ethrex_p2p::start_network(p2p_context, bootnodes, disc_cfg, shared_local_node).await?;
+
+            // Proactively dial configured bootnodes over TCP RLPx immediately at startup (and
+            // replenish when connected peer count drops low) so beacon-less BSC sync does not wait
+            // minutes for UDP discv4 traversal.
+            if !direct_seeds.is_empty() {
+                for seed in &direct_seeds {
+                    let _ = bootnode_initiator.initiate(seed.clone());
+                }
+                let peers_reg = self.peers.clone();
+                let dialer = bootnode_initiator;
+                let cancel = self.cancel_token.clone();
+                self.tracker.spawn(async move {
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = ticker.tick() => {
+                                if peers_reg.peer_count() < 8 {
+                                    for seed in &direct_seeds {
+                                        if !peers_reg.is_peer_connected(&seed.node_id()) {
+                                            let _ = dialer.initiate(seed.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
 
         if cfg.mining_enabled

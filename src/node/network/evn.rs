@@ -2,7 +2,7 @@
 //! per-peer BLS vote rate limiting, and `bsc/2` range-request multiplexing.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -30,6 +30,8 @@ use super::bsc_protocol::{
 /// `reth-bsc` anti-DoS vote gossip throttling.
 pub const VOTE_RATE_WINDOW: Duration = Duration::from_secs(30);
 pub const MAX_VOTES_PER_WINDOW: usize = 68 * 30;
+/// Maximum per-peer known vote hash cache size (`go-bsc` `maxKnownVotes = 5376`).
+pub const MAX_KNOWN_VOTES_PER_PEER: usize = 5_376;
 
 #[derive(Clone)]
 pub struct ConnectedBscPeer {
@@ -52,6 +54,7 @@ type PendingRangeMap = HashMap<(H256, u64), oneshot::Sender<Vec<Block>>>;
 pub struct BscPeerRegistry {
     peers: RwLock<HashMap<H256, ConnectedBscPeer>>,
     vote_rates: Mutex<HashMap<H256, VoteRateWindow>>,
+    known_votes: Mutex<HashMap<H256, HashSet<H256>>>,
     pending_range_reqs: Mutex<PendingRangeMap>,
     next_request_id: AtomicU64,
 }
@@ -75,6 +78,7 @@ impl BscPeerRegistry {
         Self {
             peers: RwLock::new(HashMap::new()),
             vote_rates: Mutex::new(HashMap::new()),
+            known_votes: Mutex::new(HashMap::new()),
             pending_range_reqs: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
         }
@@ -82,6 +86,10 @@ impl BscPeerRegistry {
 
     pub fn peer_count(&self) -> usize {
         self.peers.read().len()
+    }
+
+    pub fn is_peer_connected(&self, peer_id: &H256) -> bool {
+        self.peers.read().contains_key(peer_id)
     }
 
     pub fn register_peer(
@@ -106,6 +114,7 @@ impl BscPeerRegistry {
     pub fn unregister_peer(&self, peer_id: &H256) {
         self.peers.write().remove(peer_id);
         self.vote_rates.lock().remove(peer_id);
+        self.known_votes.lock().remove(peer_id);
         self.pending_range_reqs
             .lock()
             .retain(|(pid, _), _| pid != peer_id);
@@ -153,25 +162,63 @@ impl BscPeerRegistry {
         true
     }
 
+    /// Marks `vote_hashes` as already known by `peer_id` so they are never echoed back to it.
+    pub fn mark_known_votes(&self, peer_id: H256, vote_hashes: &[H256]) {
+        if vote_hashes.is_empty() {
+            return;
+        }
+        let mut guard = self.known_votes.lock();
+        let set = guard.entry(peer_id).or_default();
+        if set.len().saturating_add(vote_hashes.len()) > MAX_KNOWN_VOTES_PER_PEER {
+            set.clear();
+        }
+        for &vh in vote_hashes {
+            set.insert(vh);
+        }
+    }
+
     /// Broadcasts Fast Finality BLS votes over `bsc/1` or `bsc/2` to all connected BSC peers
-    /// except `exclude_peer`.
+    /// except `exclude_peer`, deduplicating against each peer's `known_votes` set.
     pub async fn broadcast_votes(&self, votes: Vec<VoteEnvelope>, exclude_peer: Option<H256>) {
         if votes.is_empty() {
             return;
         }
-        let msg = Message::BscSubprotocol(VotesPacket { votes }.into_subprotocol_message());
-        let targets: Vec<PeerConnection> = self
+        let hashed_votes: Vec<(H256, VoteEnvelope)> =
+            votes.into_iter().map(|v| (v.hash(), v)).collect();
+        let targets: Vec<(H256, PeerConnection)> = self
             .peers
             .read()
             .values()
             .filter(|p| {
                 p.negotiated_bsc_version.is_some() && Some(p.peer_id) != exclude_peer
             })
-            .map(|p| p.connection.clone())
+            .map(|p| (p.peer_id, p.connection.clone()))
             .collect();
 
-        for mut conn in targets {
-            let _ = conn.outgoing_message(msg.clone()).await;
+        for (target_pid, mut conn) in targets {
+            let unseen: Vec<VoteEnvelope> = {
+                let mut guard = self.known_votes.lock();
+                let set = guard.entry(target_pid).or_default();
+                if set.len().saturating_add(hashed_votes.len()) > MAX_KNOWN_VOTES_PER_PEER {
+                    set.clear();
+                }
+                hashed_votes
+                    .iter()
+                    .filter_map(|(vh, vote)| {
+                        if set.insert(*vh) {
+                            Some(vote.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            if unseen.is_empty() {
+                continue;
+            }
+            let msg =
+                Message::BscSubprotocol(VotesPacket { votes: unseen }.into_subprotocol_message());
+            let _ = conn.outgoing_message(msg).await;
         }
     }
 

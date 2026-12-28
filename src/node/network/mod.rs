@@ -206,32 +206,61 @@ impl P2PChainHooks for BscP2PHooks {
                 if pkt.votes.is_empty() {
                     return;
                 }
-                if !self.peers.check_vote_rate_limit(peer_id, pkt.votes.len()) {
-                    tracing::warn!(
+                let head_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+                // Filter out historical vote dumps on initial peer connect and cap per-packet
+                // processing to 21 near-head votes (BSC active validator set size), offloading BLS
+                // pairing verification from the RLPx peer connection actor.
+                let candidates: Vec<_> = pkt
+                    .votes
+                    .into_iter()
+                    .filter(|v| head_num == 0 || v.data.target_number.saturating_add(16) >= head_num)
+                    .take(21)
+                    .collect();
+                if candidates.is_empty() {
+                    return;
+                }
+                if !self.peers.check_vote_rate_limit(peer_id, candidates.len()) {
+                    tracing::debug!(
                         "[bsc_p2p] peer={peer_id:?} exceeded BLS vote rate limit, dropping {} votes",
-                        pkt.votes.len()
+                        candidates.len()
                     );
                     return;
                 }
-                let head_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
-                let mut relay = Vec::new();
-                for vote in pkt.votes {
-                    match self.ctx.vote_pool.verify_and_insert(vote.clone(), head_num) {
-                        Ok(VoteInsertOutcome::Inserted | VoteInsertOutcome::BufferedFuture) => {
-                            relay.push(vote);
+                let ctx = self.ctx.clone();
+                let peers = self.peers.clone();
+                tokio::spawn(async move {
+                    let incoming_hashes: Vec<H256> =
+                        candidates.iter().map(|v| v.hash()).collect();
+                    peers.mark_known_votes(peer_id, &incoming_hashes);
+
+                    let vote_pool = ctx.vote_pool.clone();
+                    let relay = tokio::task::spawn_blocking(move || {
+                        let mut valid = Vec::new();
+                        for vote in candidates {
+                            match vote_pool.verify_and_insert(vote.clone(), head_num) {
+                                Ok(
+                                    VoteInsertOutcome::Inserted
+                                    | VoteInsertOutcome::BufferedFuture,
+                                ) => {
+                                    valid.push(vote);
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "[bsc_p2p] peer={peer_id:?} invalid BLS vote: {err}"
+                                    );
+                                }
+                            }
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::debug!("[bsc_p2p] peer={peer_id:?} invalid BLS vote: {err}");
-                        }
-                    }
-                }
-                if !relay.is_empty() {
-                    let peers = self.peers.clone();
-                    tokio::spawn(async move {
+                        valid
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    if !relay.is_empty() {
                         peers.broadcast_votes(relay, Some(peer_id)).await;
-                    });
-                }
+                    }
+                });
             }
             DecodedBscPacket::GetBlocksByRange(req) => {
                 let Some(mut conn) = connection else {
