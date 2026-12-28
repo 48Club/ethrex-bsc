@@ -116,6 +116,17 @@ impl BscBlockImporter {
         });
     }
 
+    fn is_snap_pending(&self) -> bool {
+        if self.ctx.store.is_snap_sync_active() {
+            return true;
+        }
+        self.p2p_sync
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.syncer.is_snap_enabled())
+    }
+
     /// Triggered when an `eth/68` peer completes handshake and reports `(best_hash, total_difficulty)`.
     pub fn on_peer_status(&self, peer_id: H256, best_hash: H256, total_difficulty: U256) {
         if best_hash.is_zero() || best_hash == self.ctx.chain_spec.genesis_hash() {
@@ -175,9 +186,10 @@ impl BscBlockImporter {
         };
 
         let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        let snap_pending = handle.syncer.is_snap_enabled() || self.ctx.store.is_snap_sync_active();
         let mut effective_target = target_hash;
 
-        if self.ctx.store.is_snap_sync_active()
+        if snap_pending
             && local_num == 0
             && self.ctx.store.get_header_download_checkpoint().await?.is_none()
         {
@@ -346,7 +358,7 @@ impl BscBlockImporter {
                     return Ok(());
                 }
             }
-            if self.ctx.store.is_snap_sync_active()
+            if snap_pending
                 && let Some(settled) = self
                     .peers
                     .request_headers_from_peer(
@@ -458,7 +470,7 @@ impl BscBlockImporter {
         let max_gap = target_height.saturating_sub(local_head).saturating_add(32);
         // Cap single interactive catch-up burst to 2,048 blocks; delegate deeper gaps or active
         // SnapSync directly to `SyncManager::sync_to_fcu_head`.
-        if max_gap > 2_048 || self.ctx.store.is_snap_sync_active() {
+        if max_gap > 2_048 || self.is_snap_pending() {
             let _ = self
                 .trigger_deep_sync(preferred_peer, target_hash, None)
                 .await;
