@@ -315,9 +315,30 @@ impl BscNodeHandle {
             mode: HistoryChain::Off,
             tx_index_horizon: 0,
         };
+        let latest_block_on_disk = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        let has_snap_checkpoint = self
+            .ctx
+            .store
+            .get_header_download_checkpoint()
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        let effective_syncmode = if cfg.syncmode == ethrex_p2p::sync::SyncMode::Snap
+            && latest_block_on_disk > 0
+            && !has_snap_checkpoint
+            && !self.ctx.store.is_snap_sync_active()
+        {
+            tracing::info!(
+                "[bsc_node] database already synced at block={latest_block_on_disk}; auto-switching SyncManager from snap to full"
+            );
+            ethrex_p2p::sync::SyncMode::Full
+        } else {
+            cfg.syncmode.clone()
+        };
         let syncer = SyncManager::new(
             peer_handler.clone(),
-            &cfg.syncmode,
+            &effective_syncmode,
             self.cancel_token.clone(),
             self.ctx.blockchain.clone(),
             self.ctx.store.clone(),
