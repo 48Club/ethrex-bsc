@@ -34,7 +34,7 @@ ethrex-vm = { path = "../ethrex/crates/vm", default-features = false }
 # ABI & primitive helpers for BSC built-in system contracts
 alloy-dyn-abi = "1.6.1"
 alloy-json-abi = { version = "1.6.1", default-features = false }
-alloy-primitives = { version = "1.6.1", default-features = false, features = ["rlp"] }
+alloy-primitives = { version = "1.6.1", default-features = false, features = ["rlp", "serde"] }
 alloy-rlp = { version = "0.3.17", features = ["derive"] }
 curve25519-dalek = "5.1.0"
 parity-bytes = "0.1.2"

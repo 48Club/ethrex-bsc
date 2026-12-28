@@ -13,6 +13,7 @@
 //!   standard EIP-7951 `6_900` gas in `ethrex-levm`).
 
 pub mod bls;
+pub mod cas20;
 pub mod cometbft;
 pub mod compat;
 pub mod dedup;
@@ -27,7 +28,9 @@ use bytes::Bytes;
 use ethereum_types::{Address, H160};
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_levm::errors::{ExceptionalHalt, PrecompileError, VMError};
-use ethrex_vm::CustomPrecompiles;
+use ethrex_vm::{
+    CustomPrecompiles, StatefulPrecompileHost, StatefulPrecompileInput, StatefulPrecompileOutcome,
+};
 
 use crate::{
     chainspec::BscChainSpec,
@@ -209,11 +212,22 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         if *address == ADDR_P256VERIFY && self.spec >= BscHardfork::Haber && self.spec < BscHardfork::Osaka {
             return Some(true);
         }
+        if cas20::is_cas20_precompile_h160(address) {
+            return Some(self.spec >= BscHardfork::Jenner);
+        }
         None
     }
 
     fn warm_addresses(&self) -> &[Address] {
         &self.warm_list
+    }
+
+    fn is_stateful(&self, address: &Address) -> bool {
+        self.spec >= BscHardfork::Jenner && cas20::is_cas20_precompile_h160(address)
+    }
+
+    fn is_suppressed_only_on_code_override(&self, address: &Address) -> bool {
+        self.spec >= BscHardfork::Jenner && cas20::is_cas20_precompile_h160(address)
     }
 
     fn execute(
@@ -241,6 +255,17 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         let fun = self.resolve_revm_fn(address)?;
         let res = fun(calldata, *gas_remaining, 0);
         Some(into_levm_result(res, gas_remaining))
+    }
+
+    fn execute_stateful(
+        &self,
+        input: StatefulPrecompileInput<'_>,
+        host: &mut dyn StatefulPrecompileHost,
+    ) -> Option<StatefulPrecompileOutcome> {
+        if self.spec < BscHardfork::Jenner {
+            return None;
+        }
+        cas20::execute_cas20_stateful(input, host)
     }
 }
 

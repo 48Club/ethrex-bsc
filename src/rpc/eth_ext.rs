@@ -18,10 +18,15 @@ use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     consensus::parlia::{SnapshotProvider, util::calculate_millisecond_timestamp},
+    evm::precompiles::cas20::info::{InfoError, StoreProviderHost, TokenInfo, token_info_at},
+    hardforks::BscHardforks,
     shared::BscNodeContext,
 };
 
 use super::parlia::{latest_canonical_hash, parse_hash_param, resolve_block_param_hash};
+
+/// Maximum number of CAS20 tokens queried in one `eth_getCAS20TokenInfoBatch` call.
+pub const CAS20_BATCH_LIMIT: usize = 20;
 
 /// Handles pure BSC `eth_*` methods or enriches built-in `ethrex-rpc` block/admin responses.
 pub async fn handle_bsc_eth_or_admin_rpc(
@@ -32,6 +37,8 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     match req.method.as_str() {
         "eth_coinbase" => Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase())))),
         "eth_health" => Some(Ok(json!(true))),
+        "eth_getCAS20TokenInfo" => Some(handle_get_cas20_token_info(req, bsc_ctx)),
+        "eth_getCAS20TokenInfoBatch" => Some(handle_get_cas20_token_info_batch(req, bsc_ctx)),
         "eth_getHeaderByNumber" => Some(handle_get_header_by_number(req, bsc_ctx)),
         "eth_getHeaderByHash" => Some(handle_get_header_by_hash(req, bsc_ctx)),
         "eth_getFinalizedHeader" => Some(handle_get_finalized_header(req, bsc_ctx)),
@@ -42,6 +49,81 @@ pub async fn handle_bsc_eth_or_admin_rpc(
         "admin_nodeInfo" => Some(enrich_admin_node_info(req, api_ctx, bsc_ctx).await),
         _ => None,
     }
+}
+
+fn handle_get_cas20_token_info(
+    req: &RpcRequest,
+    bsc_ctx: &BscNodeContext,
+) -> Result<Value, RpcErr> {
+    let raw_addr = req
+        .params
+        .as_ref()
+        .and_then(|p| p.first())
+        .ok_or_else(|| RpcErr::BadParams("missing CAS20 token address".into()))?;
+    let addr: alloy_primitives::Address =
+        serde_json::from_str(raw_addr.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    let info = read_cas20_token_infos(&[addr], req, 1, bsc_ctx)?
+        .pop()
+        .flatten()
+        .ok_or_else(|| RpcErr::Internal(InfoError::NotToken.to_string()))?;
+    serde_json::to_value(info).map_err(|e| RpcErr::Internal(e.to_string()))
+}
+
+fn handle_get_cas20_token_info_batch(
+    req: &RpcRequest,
+    bsc_ctx: &BscNodeContext,
+) -> Result<Value, RpcErr> {
+    let raw_addrs = req
+        .params
+        .as_ref()
+        .and_then(|p| p.first())
+        .ok_or_else(|| RpcErr::BadParams("missing CAS20 token address list".into()))?;
+    let addrs: Vec<alloy_primitives::Address> =
+        serde_json::from_str(raw_addrs.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    if addrs.len() > CAS20_BATCH_LIMIT {
+        return Err(RpcErr::BadParams(format!(
+            "batch of {} exceeds the limit of {CAS20_BATCH_LIMIT}",
+            addrs.len()
+        )));
+    }
+    let infos = read_cas20_token_infos(&addrs, req, 1, bsc_ctx)?;
+    serde_json::to_value(infos).map_err(|e| RpcErr::Internal(e.to_string()))
+}
+
+fn read_cas20_token_infos(
+    addresses: &[alloy_primitives::Address],
+    req: &RpcRequest,
+    block_param_idx: usize,
+    bsc_ctx: &BscNodeContext,
+) -> Result<Vec<Option<TokenInfo>>, RpcErr> {
+    let block_hash = resolve_block_param_hash(req, block_param_idx, bsc_ctx)?;
+    let header = bsc_ctx
+        .store
+        .get_block_header_by_hash(block_hash)
+        .map_err(|e| RpcErr::Internal(format!("failed to load header: {e}")))?
+        .ok_or_else(|| RpcErr::BadParams("block not found".into()))?;
+    if !bsc_ctx
+        .chain_spec
+        .is_jenner_active_at_timestamp(header.number, header.timestamp)
+    {
+        return Err(RpcErr::BadParams("CAS20 is not active at this block".into()));
+    }
+    let mut host = StoreProviderHost {
+        store: &bsc_ctx.store,
+        block_hash,
+        state_root: header.state_root,
+        time: header.timestamp,
+        chain_id: bsc_ctx.chain_spec.chain_id,
+    };
+    addresses
+        .iter()
+        .map(|&addr| match token_info_at(&mut host, addr) {
+            Ok(info) => Ok(Some(info)),
+            Err(InfoError::NotToken) => Ok(None),
+            Err(e @ InfoError::StringTooLong) => Err(RpcErr::BadParams(e.to_string())),
+            Err(e @ InfoError::State(_)) => Err(RpcErr::Internal(e.to_string())),
+        })
+        .collect()
 }
 
 fn handle_get_header_by_number(req: &RpcRequest, bsc_ctx: &BscNodeContext) -> Result<Value, RpcErr> {
