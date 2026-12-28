@@ -275,6 +275,17 @@ async fn test_e2e_posa_mining_fee_distribution_precompiles_verifier_and_rpc() {
         val_contract_acc.balance,
         expected_fees
     );
+    let validator_acc = node_a
+        .ctx
+        .store
+        .get_account_info(2, validator_addr)
+        .await
+        .unwrap()
+        .expect("validator account exists");
+    assert_eq!(
+        validator_acc.balance, one_thousand_bnb,
+        "validator coinbase must be debited when forwarding block_reward to 0x1000 deposit()"
+    );
 
     // Verify PROBE_CONTRACT storage slots written during Block #2:
     // - slot 0 == `b2_ts_ms` (from BEP-706 `0x70` `MILLI_TIMESTAMP`!)
