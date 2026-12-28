@@ -6,19 +6,25 @@
 //!   `eth_getHeaderByNumber`, and `eth_getHeaderByHash`
 //! - `admin_nodeInfo` `protocols.bsc` enrichment
 
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr, sync::Arc};
 
+use bytes::Bytes;
 use ethereum_types::H256;
 use ethrex_common::types::BlockHeader;
 use ethrex_rpc::{
     RpcApiContext, RpcErr, dispatch_builtin_request_value,
     utils::RpcRequest,
 };
+use parking_lot::RwLock;
 use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     consensus::parlia::{SnapshotProvider, util::calculate_millisecond_timestamp},
-    evm::precompiles::cas20::info::{InfoError, StoreProviderHost, TokenInfo, token_info_at},
+    evm::precompiles::cas20::{
+        VARIANT_ASSET, VARIANT_STABLECOIN,
+        info::{InfoError, StateViewHost, TokenInfo, token_info_at},
+        is_cas20_address,
+    },
     hardforks::BscHardforks,
     shared::BscNodeContext,
 };
@@ -27,6 +33,73 @@ use super::parlia::{latest_canonical_hash, parse_hash_param, resolve_block_param
 
 /// Maximum number of CAS20 tokens queried in one `eth_getCAS20TokenInfoBatch` call.
 pub const CAS20_BATCH_LIMIT: usize = 20;
+
+const CAS20_CACHE_SHARDS: usize = 16;
+const CAS20_CACHE_MAX_ENTRIES_PER_SHARD: usize = 64;
+
+type Cas20CacheKey = (u64, u64, alloy_primitives::Address);
+
+#[derive(Debug, Clone)]
+enum CachedCas20Entry {
+    Token(Bytes),
+    NotToken,
+}
+
+/// Sharded, memory-bounded (`<= 1,024` entries total) cache of pre-serialized `TokenInfo` JSON
+/// payloads keyed by `(PinnedState::shared_state_id, header.timestamp, Address)`.
+///
+/// Because `PinnedState` is immutable (`1:1` with an exact `state_root` snapshot) and
+/// `header.timestamp` is included in the key for ERC-8056 scheduled multiplier transitions,
+/// cached entries are 100% bit-exact across blocks, reorgs, and historical queries.
+#[derive(Debug)]
+pub struct Cas20InfoCache {
+    shards: [RwLock<HashMap<Cas20CacheKey, CachedCas20Entry>>; CAS20_CACHE_SHARDS],
+}
+
+impl Default for Cas20InfoCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cas20InfoCache {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                RwLock::new(HashMap::with_capacity(CAS20_CACHE_MAX_ENTRIES_PER_SHARD))
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard_index(pin_id: u64, addr: &alloy_primitives::Address) -> usize {
+        let h = (pin_id as usize)
+            .wrapping_mul(0x9e37_79b9)
+            ^ ((addr.0[17] as usize) << 16)
+            ^ ((addr.0[18] as usize) << 8)
+            ^ (addr.0[19] as usize);
+        h & (CAS20_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(&self, key: &Cas20CacheKey) -> Option<CachedCas20Entry> {
+        let idx = Self::shard_index(key.0, &key.2);
+        self.shards[idx].read().get(key).cloned()
+    }
+
+    fn insert(&self, key: Cas20CacheKey, entry: CachedCas20Entry) {
+        let idx = Self::shard_index(key.0, &key.2);
+        let mut guard = self.shards[idx].write();
+        if guard.len() >= CAS20_CACHE_MAX_ENTRIES_PER_SHARD {
+            let active_pin = key.0;
+            guard.retain(|k, _| k.0 == active_pin);
+            if guard.len() >= CAS20_CACHE_MAX_ENTRIES_PER_SHARD {
+                guard.clear();
+            }
+        }
+        guard.insert(key, entry);
+    }
+}
 
 /// Handles pure BSC `eth_*` methods or enriches built-in `ethrex-rpc` block/admin responses.
 pub async fn handle_bsc_eth_or_admin_rpc(
@@ -37,8 +110,22 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     match req.method.as_str() {
         "eth_coinbase" => Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase())))),
         "eth_health" => Some(Ok(json!(true))),
-        "eth_getCAS20TokenInfo" => Some(handle_get_cas20_token_info(req, bsc_ctx)),
-        "eth_getCAS20TokenInfoBatch" => Some(handle_get_cas20_token_info_batch(req, bsc_ctx)),
+        "eth_getCAS20TokenInfo" => {
+            let cache = Cas20InfoCache::new();
+            Some(
+                handle_get_cas20_token_info_raw(req, bsc_ctx, &cache).and_then(|raw| {
+                    serde_json::from_slice(&raw).map_err(|e| RpcErr::Internal(e.to_string()))
+                }),
+            )
+        }
+        "eth_getCAS20TokenInfoBatch" => {
+            let cache = Cas20InfoCache::new();
+            Some(
+                handle_get_cas20_token_info_batch_raw(req, bsc_ctx, &cache).and_then(|raw| {
+                    serde_json::from_slice(&raw).map_err(|e| RpcErr::Internal(e.to_string()))
+                }),
+            )
+        }
         "eth_getHeaderByNumber" => Some(handle_get_header_by_number(req, bsc_ctx)),
         "eth_getHeaderByHash" => Some(handle_get_header_by_hash(req, bsc_ctx)),
         "eth_getFinalizedHeader" => Some(handle_get_finalized_header(req, bsc_ctx)),
@@ -51,28 +138,86 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     }
 }
 
-fn handle_get_cas20_token_info(
+/// Fast stack hex parser for JSON-encoded `"0x<40 hex>"` address literals, falling back to
+/// `serde_json` only if non-standard JSON escapes are present.
+#[inline]
+fn parse_cas20_address_fast(raw_json: &str) -> Result<alloy_primitives::Address, RpcErr> {
+    let bytes = raw_json.trim().as_bytes();
+    if bytes.len() == 44
+        && bytes[0] == b'"'
+        && bytes[43] == b'"'
+        && bytes[1] == b'0'
+        && (bytes[2] == b'x' || bytes[2] == b'X')
+    {
+        let mut out = [0u8; 20];
+        if hex::decode_to_slice(&bytes[3..43], &mut out).is_ok() {
+            return Ok(alloy_primitives::Address::from(out));
+        }
+    }
+    serde_json::from_str(raw_json).map_err(|e| RpcErr::BadParams(e.to_string()))
+}
+
+/// Resolves the target [`BlockHeader`] for CAS20 RPC reads, using a single lock-free `ArcSwap`
+/// load (`Store::try_get_latest_block_header`) on `"latest"` / `"pending"` / omitted block tags.
+#[inline]
+fn resolve_cas20_target_header(
+    req: &RpcRequest,
+    block_param_idx: usize,
+    bsc_ctx: &BscNodeContext,
+) -> Result<Arc<BlockHeader>, RpcErr> {
+    match req.params.as_ref().and_then(|p| p.get(block_param_idx)) {
+        None => bsc_ctx
+            .store
+            .try_get_latest_block_header()
+            .map_err(|e| RpcErr::Internal(format!("failed to load latest header: {e}"))),
+        Some(raw) => {
+            let trimmed = raw.get().trim();
+            if trimmed == "\"latest\"" || trimmed == "\"pending\"" || trimmed == "null" {
+                return bsc_ctx
+                    .store
+                    .try_get_latest_block_header()
+                    .map_err(|e| RpcErr::Internal(format!("failed to load latest header: {e}")));
+            }
+            let block_hash = resolve_block_param_hash(req, block_param_idx, bsc_ctx)?;
+            bsc_ctx
+                .store
+                .get_block_header_by_hash(block_hash)
+                .map_err(|e| RpcErr::Internal(format!("failed to load header: {e}")))?
+                .map(Arc::new)
+                .ok_or_else(|| RpcErr::BadParams("block not found".into()))
+        }
+    }
+}
+
+#[inline]
+fn is_valid_cas20_variant_prefix(addr: alloy_primitives::Address) -> bool {
+    is_cas20_address(addr) && (addr[10] == VARIANT_ASSET || addr[10] == VARIANT_STABLECOIN)
+}
+
+/// Synchronous raw-JSON fast path for `eth_getCAS20TokenInfo`.
+pub fn handle_get_cas20_token_info_raw(
     req: &RpcRequest,
     bsc_ctx: &BscNodeContext,
-) -> Result<Value, RpcErr> {
+    cache: &Cas20InfoCache,
+) -> Result<Bytes, RpcErr> {
     let raw_addr = req
         .params
         .as_ref()
         .and_then(|p| p.first())
         .ok_or_else(|| RpcErr::BadParams("missing CAS20 token address".into()))?;
-    let addr: alloy_primitives::Address =
-        serde_json::from_str(raw_addr.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
-    let info = read_cas20_token_infos(&[addr], req, 1, bsc_ctx)?
-        .pop()
+    let addr = parse_cas20_address_fast(raw_addr.get())?;
+    let mut out = read_cas20_token_infos_raw(&[addr], req, 1, bsc_ctx, cache)?;
+    out.pop()
         .flatten()
-        .ok_or_else(|| RpcErr::Internal(InfoError::NotToken.to_string()))?;
-    serde_json::to_value(info).map_err(|e| RpcErr::Internal(e.to_string()))
+        .ok_or_else(|| RpcErr::Internal(InfoError::NotToken.to_string()))
 }
 
-fn handle_get_cas20_token_info_batch(
+/// Synchronous raw-JSON fast path for `eth_getCAS20TokenInfoBatch`.
+pub fn handle_get_cas20_token_info_batch_raw(
     req: &RpcRequest,
     bsc_ctx: &BscNodeContext,
-) -> Result<Value, RpcErr> {
+    cache: &Cas20InfoCache,
+) -> Result<Bytes, RpcErr> {
     let raw_addrs = req
         .params
         .as_ref()
@@ -86,45 +231,117 @@ fn handle_get_cas20_token_info_batch(
             addrs.len()
         )));
     }
-    let infos = read_cas20_token_infos(&addrs, req, 1, bsc_ctx)?;
-    serde_json::to_value(infos).map_err(|e| RpcErr::Internal(e.to_string()))
+    let items = read_cas20_token_infos_raw(&addrs, req, 1, bsc_ctx, cache)?;
+    if items.is_empty() {
+        return Ok(Bytes::from_static(b"[]"));
+    }
+    let est_cap: usize = items
+        .iter()
+        .map(|opt| opt.as_ref().map_or(5, |b| b.len() + 1))
+        .sum::<usize>()
+        + 2;
+    let mut buf = Vec::with_capacity(est_cap);
+    buf.push(b'[');
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        match item {
+            Some(raw_bytes) => buf.extend_from_slice(&raw_bytes),
+            None => buf.extend_from_slice(b"null"),
+        }
+    }
+    buf.push(b']');
+    Ok(Bytes::from(buf))
 }
 
-fn read_cas20_token_infos(
+fn read_cas20_token_infos_raw(
     addresses: &[alloy_primitives::Address],
     req: &RpcRequest,
     block_param_idx: usize,
     bsc_ctx: &BscNodeContext,
-) -> Result<Vec<Option<TokenInfo>>, RpcErr> {
-    let block_hash = resolve_block_param_hash(req, block_param_idx, bsc_ctx)?;
-    let header = bsc_ctx
-        .store
-        .get_block_header_by_hash(block_hash)
-        .map_err(|e| RpcErr::Internal(format!("failed to load header: {e}")))?
-        .ok_or_else(|| RpcErr::BadParams("block not found".into()))?;
+    cache: &Cas20InfoCache,
+) -> Result<Vec<Option<Bytes>>, RpcErr> {
+    let header = resolve_cas20_target_header(req, block_param_idx, bsc_ctx)?;
     if !bsc_ctx
         .chain_spec
         .is_jenner_active_at_timestamp(header.number, header.timestamp)
     {
         return Err(RpcErr::BadParams("CAS20 is not active at this block".into()));
     }
-    let mut host = StoreProviderHost {
-        store: &bsc_ctx.store,
-        block_hash,
-        state_root: header.state_root,
-        time: header.timestamp,
-        chain_id: bsc_ctx.chain_spec.chain_id,
-    };
-    addresses
-        .iter()
-        .map(|&addr| match token_info_at(&mut host, addr) {
-            Ok(info) => Ok(Some(info)),
-            Err(InfoError::NotToken) => Ok(None),
-            Err(e @ InfoError::StringTooLong) => Err(RpcErr::BadParams(e.to_string())),
-            Err(e @ InfoError::State(_)) => Err(RpcErr::Internal(e.to_string())),
-        })
-        .collect()
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let view = bsc_ctx
+        .store
+        .state_view(header.state_root)
+        .map_err(|e| RpcErr::Internal(format!("failed to open state view: {e}")))?
+        .ok_or_else(|| {
+            if bsc_ctx.blockchain.is_synced() {
+                RpcErr::PrunedHistoryUnavailable(format!(
+                    "state for block #{} is unavailable",
+                    header.number
+                ))
+            } else {
+                RpcErr::Internal(format!(
+                    "state for block #{} is not available yet: the node is syncing",
+                    header.number
+                ))
+            }
+        })?;
+
+    let pin_id = view.shared_state_id();
+    let block_ts = header.timestamp;
+    let chain_id = bsc_ctx.chain_spec.chain_id;
+    let mut host: Option<StateViewHost<'_>> = None;
+    let mut out = Vec::with_capacity(addresses.len());
+
+    for &addr in addresses {
+        if !is_valid_cas20_variant_prefix(addr) {
+            out.push(None);
+            continue;
+        }
+        if let Some(pid) = pin_id
+            && let Some(cached) = cache.get(&(pid, block_ts, addr))
+        {
+            match cached {
+                CachedCas20Entry::Token(raw) => out.push(Some(raw)),
+                CachedCas20Entry::NotToken => out.push(None),
+            }
+            continue;
+        }
+
+        let h = host.get_or_insert_with(|| StateViewHost::new(&view, block_ts, chain_id));
+        h.clear_local_memo();
+        match token_info_at(h, addr) {
+            Ok(info) => {
+                let serialized = Bytes::from(
+                    serde_json::to_vec(&info).map_err(|e| RpcErr::Internal(e.to_string()))?,
+                );
+                if let Some(pid) = pin_id {
+                    cache.insert(
+                        (pid, block_ts, addr),
+                        CachedCas20Entry::Token(serialized.clone()),
+                    );
+                }
+                out.push(Some(serialized));
+            }
+            Err(InfoError::NotToken) => {
+                if let Some(pid) = pin_id {
+                    cache.insert((pid, block_ts, addr), CachedCas20Entry::NotToken);
+                }
+                out.push(None);
+            }
+            Err(e @ InfoError::StringTooLong) => return Err(RpcErr::BadParams(e.to_string())),
+            Err(e @ InfoError::State(_)) => return Err(RpcErr::Internal(e.to_string())),
+        }
+    }
+    Ok(out)
 }
+
+#[allow(dead_code)]
+fn _assert_token_info_type_used(_: Option<TokenInfo>) {}
 
 fn handle_get_header_by_number(req: &RpcRequest, bsc_ctx: &BscNodeContext) -> Result<Value, RpcErr> {
     let hash = match resolve_block_param_hash(req, 0, bsc_ctx) {
@@ -349,4 +566,32 @@ fn header_to_rpc_json(header: &BlockHeader, hash: H256, bsc_ctx: &BscNodeContext
         obj.insert("requestsHash".into(), json!(format!("{rh:#x}")));
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cas20_address_fast_and_cache_isolation() {
+        let addr =
+            parse_cas20_address_fast("\"0xca5200000000000000000026fa5717eb5d5a7777\"").unwrap();
+        assert!(is_valid_cas20_variant_prefix(addr));
+        let non_cas =
+            parse_cas20_address_fast("\"0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c\"").unwrap();
+        assert!(!is_valid_cas20_variant_prefix(non_cas));
+        assert!(parse_cas20_address_fast("\"0x1234\"").is_err());
+
+        let cache = Cas20InfoCache::new();
+        let payload = Bytes::from_static(b"{\"symbol\":\"CStock\"}");
+        cache.insert((10, 1_700_000_000, addr), CachedCas20Entry::Token(payload.clone()));
+        // Exact (pin_id, timestamp, addr) hit
+        match cache.get(&(10, 1_700_000_000, addr)) {
+            Some(CachedCas20Entry::Token(b)) => assert_eq!(b, payload),
+            other => panic!("expected Token hit, got {other:?}"),
+        }
+        // Different timestamp (ERC-8056 scheduled multiplier boundary) or different pin_id misses
+        assert!(cache.get(&(10, 1_700_000_001, addr)).is_none());
+        assert!(cache.get(&(11, 1_700_000_000, addr)).is_none());
+    }
 }

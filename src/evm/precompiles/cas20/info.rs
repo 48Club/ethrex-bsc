@@ -12,7 +12,7 @@ use super::{
     VARIANT_ASSET, VARIANT_STABLECOIN,
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256, U64};
-use ethrex_storage::Store;
+use ethrex_storage::{StateView, Store};
 use serde::{Deserialize, Serialize};
 
 /// Maximum stored string size accepted by an unmetered RPC read.
@@ -233,6 +233,93 @@ impl Cas20State for StoreProviderHost<'_> {
             .map(|a| B256::from(a.code_hash.0))
             .filter(|h| !h.is_zero())
             .unwrap_or(KECCAK256_EMPTY);
+        Ok(StateLoad::new(hash, false))
+    }
+
+    fn set_code(&mut self, _: Address, _: Bytes) -> Result<(), String> {
+        Err("write through a read-only host".into())
+    }
+
+    fn log(&mut self, _: alloy_primitives::Log) {}
+
+    fn block_timestamp(&self) -> u64 {
+        self.time
+    }
+
+    fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+}
+
+/// High-throughput read-only [`Cas20State`] backed by a single pinned [`ethrex_storage::StateView`]
+/// (sharing `ethrex-storage`'s 64-shard `HeadStateReads` cache) plus per-call slot memoization to
+/// eliminate duplicate `SLOAD`s across string-length prechecks and field decoders.
+pub struct StateViewHost<'a> {
+    view: &'a StateView,
+    time: u64,
+    chain_id: u64,
+    code_memo: Option<(Address, B256)>,
+    slot_memo: Vec<((Address, U256), U256)>,
+}
+
+impl<'a> StateViewHost<'a> {
+    #[inline]
+    pub fn new(view: &'a StateView, time: u64, chain_id: u64) -> Self {
+        Self {
+            view,
+            time,
+            chain_id,
+            code_memo: None,
+            slot_memo: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    pub fn clear_local_memo(&mut self) {
+        self.code_memo = None;
+        self.slot_memo.clear();
+    }
+}
+
+impl Cas20State for StateViewHost<'_> {
+    fn sload(&mut self, address: Address, key: U256) -> Result<StateLoad<U256>, String> {
+        for &((memo_addr, memo_key), val) in &self.slot_memo {
+            if memo_key == key && memo_addr == address {
+                return Ok(StateLoad::new(val, false));
+            }
+        }
+        let addr = ethrex_common::Address::from_slice(address.as_slice());
+        let slot = ethrex_common::H256::from_slice(&key.to_be_bytes::<32>());
+        let val = self
+            .view
+            .storage_at(addr, slot)
+            .map_err(|e| e.to_string())?
+            .map(|u| U256::from_be_bytes(u.to_big_endian()))
+            .unwrap_or_default();
+        self.slot_memo.push(((address, key), val));
+        Ok(StateLoad::new(val, false))
+    }
+
+    fn sstore(&mut self, _: Address, _: U256, _: U256) -> Result<StateLoad<SStoreResult>, String> {
+        Err("write through a read-only host".into())
+    }
+
+    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String> {
+        if let Some((memo_addr, hash)) = self.code_memo
+            && memo_addr == address
+        {
+            return Ok(StateLoad::new(hash, false));
+        }
+        let addr = ethrex_common::Address::from_slice(address.as_slice());
+        let acc = self
+            .view
+            .account_state(addr)
+            .map_err(|e| e.to_string())?;
+        let hash = acc
+            .map(|a| B256::from(a.code_hash.0))
+            .filter(|h| !h.is_zero())
+            .unwrap_or(KECCAK256_EMPTY);
+        self.code_memo = Some((address, hash));
         Ok(StateLoad::new(hash, false))
     }
 
