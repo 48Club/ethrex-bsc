@@ -164,6 +164,16 @@ impl P2PChainHooks for BscP2PHooks {
         }
     }
 
+    fn on_peer_status(
+        &self,
+        peer_id: H256,
+        best_hash: H256,
+        total_difficulty: ethereum_types::U256,
+    ) {
+        self.importer
+            .on_peer_status(peer_id, best_hash, total_difficulty);
+    }
+
     fn on_peer_disconnected(&self, peer_id: H256) {
         self.peers.unregister_peer(&peer_id);
     }

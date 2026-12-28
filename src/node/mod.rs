@@ -338,7 +338,7 @@ impl BscNodeHandle {
             cfg.jwt_secret.clone(),
             shared_local_node.clone(),
             syncer,
-            peer_handler,
+            peer_handler.clone(),
             client_version,
             None,
             cfg.target_gas_limit,
@@ -352,6 +352,11 @@ impl BscNodeHandle {
             Some(rpc_handler),
         )
         .await?;
+
+        if let Some(shared_syncer) = bound_rpc.syncmanager() {
+            self.importer
+                .attach_p2p_sync(shared_syncer, peer_handler);
+        }
 
         self.http_local_addr = Some(bound_rpc.http_local_addr()?);
         self.authrpc_local_addr = Some(bound_rpc.authrpc_local_addr()?);

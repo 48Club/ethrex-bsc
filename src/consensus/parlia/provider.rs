@@ -12,8 +12,9 @@ use crate::{chainspec::BscChainSpec, hardforks::BscHardforks};
 
 use super::{
     consensus::Parlia,
+    constants::{DEFAULT_EPOCH_LENGTH, LORENTZ_EPOCH_LENGTH, MAXWELL_EPOCH_LENGTH},
     error::ParliaConsensusError,
-    snapshot::{EpochTransitionData, Snapshot},
+    snapshot::{EpochTransitionData, Snapshot, block_interval_ms},
 };
 
 /// Read/write access to Parlia [`Snapshot`]s indexed by block hash.
@@ -148,6 +149,121 @@ impl DbSnapshotProvider {
             turn_length,
         }))
     }
+
+    /// Returns the active Parlia epoch length (`200`, `500`, or `1000`) at `(number, timestamp)`.
+    pub fn epoch_length_at(&self, number: u64, timestamp: u64) -> u64 {
+        let spec = self.parlia.chain_spec();
+        if spec.parlia.epoch != DEFAULT_EPOCH_LENGTH {
+            return spec.parlia.epoch;
+        }
+        if spec.is_maxwell_active_at_timestamp(number, timestamp) {
+            MAXWELL_EPOCH_LENGTH
+        } else if spec.is_lorentz_active_at_timestamp(number, timestamp) {
+            LORENTZ_EPOCH_LENGTH
+        } else {
+            DEFAULT_EPOCH_LENGTH
+        }
+    }
+
+    /// Bootstraps a Parlia [`Snapshot`] directly from two consecutive ancestor epoch checkpoint
+    /// headers `(e_prev2, e_base)` inside `headers_desc` (newest -> oldest), eliminating the need
+    /// to walk back to Genesis `#0` after `SnapSync` or on pruned-history BSC nodes.
+    ///
+    /// Returns `(base_snap_at_switch_block, remaining_newer_headers_desc)`.
+    fn try_bootstrap_from_epoch_checkpoints(
+        &self,
+        headers_desc: &[BlockHeader],
+        e_prev2: &BlockHeader,
+    ) -> Result<Option<(Snapshot, Vec<BlockHeader>)>, ParliaConsensusError> {
+        let spec = self.parlia.chain_spec();
+        let epoch_prev2 = self.epoch_length_at(e_prev2.number, e_prev2.timestamp);
+        if e_prev2.number == 0 || !e_prev2.number.is_multiple_of(epoch_prev2) {
+            return Ok(None);
+        }
+
+        let (vals_prev2, _) = self
+            .parlia
+            .parse_validators_from_header(e_prev2, epoch_prev2)?;
+        let tl_prev2 = if spec.is_bohr_active_at_timestamp(e_prev2.number, e_prev2.timestamp) {
+            self.parlia
+                .get_turn_length_from_header(e_prev2, epoch_prev2)?
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let check_len_prev2 =
+            ((vals_prev2.len() as u64 / 2 + 1) * (tl_prev2.max(1) as u64)).saturating_sub(1);
+
+        let e_base_num = e_prev2.number + epoch_prev2;
+        let Some(e_base) = headers_desc.iter().find(|h| h.number == e_base_num) else {
+            return Ok(None);
+        };
+        let epoch_base = self.epoch_length_at(e_base.number, e_base.timestamp);
+        if !e_base.number.is_multiple_of(epoch_base) {
+            return Ok(None);
+        }
+
+        let switch_num = e_base.number + check_len_prev2;
+        let Some(switch_pos) = headers_desc.iter().position(|h| h.number == switch_num) else {
+            return Ok(None);
+        };
+        let switch_hdr = &headers_desc[switch_pos];
+
+        let is_luban = spec.is_luban_active_at_block(e_base.number);
+        let is_bohr = spec.is_bohr_active_at_timestamp(switch_hdr.number, switch_hdr.timestamp);
+        let is_lorentz =
+            spec.is_lorentz_active_at_timestamp(switch_hdr.number, switch_hdr.timestamp);
+        let is_maxwell =
+            spec.is_maxwell_active_at_timestamp(switch_hdr.number, switch_hdr.timestamp);
+        let is_fermi = spec.is_fermi_active_at_timestamp(switch_hdr.number, switch_hdr.timestamp);
+
+        let (vals_base, votes_base) = self
+            .parlia
+            .parse_validators_from_header(e_base, epoch_base)?;
+        let tl_base = if spec.is_bohr_active_at_timestamp(e_base.number, e_base.timestamp) {
+            self.parlia.get_turn_length_from_header(e_base, epoch_base)?
+        } else {
+            Some(1)
+        };
+
+        let switch_hash = switch_hdr.hash();
+        let mut snap = Snapshot::new(
+            vals_base,
+            switch_hdr.number,
+            switch_hash,
+            epoch_base,
+            is_luban.then_some(votes_base),
+        );
+        snap.turn_length = tl_base.or(Some(1));
+        snap.block_interval = block_interval_ms(is_lorentz, is_maxwell, is_fermi);
+
+        if is_bohr {
+            let sentinel = u64::MAX - switch_hdr.number / snap.epoch_num;
+            snap.recent_proposers
+                .insert(sentinel, ethereum_types::Address::zero());
+        } else {
+            let window = snap.miner_history_check_len() + 1;
+            let start = switch_hdr.number.saturating_sub(window) + 1;
+            for h in headers_desc
+                .iter()
+                .filter(|h| h.number >= start && h.number <= switch_hdr.number)
+            {
+                let prop = self.parlia.recover_proposer(h)?;
+                snap.recent_proposers.insert(h.number, prop);
+            }
+        }
+
+        if let Some(att) = self
+            .parlia
+            .get_vote_attestation_from_header(switch_hdr, snap.epoch_num)?
+        {
+            snap.vote_data = att.data;
+        }
+
+        self.insert(snap.clone());
+        let newer_desc = headers_desc[..switch_pos].to_vec();
+        Ok(Some((snap, newer_desc)))
+    }
 }
 
 impl SnapshotProvider for DbSnapshotProvider {
@@ -163,7 +279,8 @@ impl SnapshotProvider for DbSnapshotProvider {
             return Ok(Some(snap));
         }
 
-        // Walk ancestor chain until we hit a cached snapshot or genesis.
+        // Walk ancestor chain until we hit a cached snapshot, genesis, or two full epoch
+        // checkpoints `(e_prev2, e_base)` (at most `~2,500` headers on Mainnet).
         let mut headers_to_apply: Vec<BlockHeader> = Vec::new();
         let mut cursor = block_hash;
         let mut base_snap = loop {
@@ -190,6 +307,17 @@ impl SnapshotProvider for DbSnapshotProvider {
                 }
                 return Ok(None);
             }
+
+            let epoch_here = self.epoch_length_at(hdr.number, hdr.timestamp);
+            if hdr.number.is_multiple_of(epoch_here)
+                && headers_to_apply.len() as u64 >= epoch_here + 256
+                && let Some((boot_snap, trimmed_desc)) =
+                    self.try_bootstrap_from_epoch_checkpoints(&headers_to_apply, &hdr)?
+            {
+                headers_to_apply = trimmed_desc;
+                break boot_snap;
+            }
+
             cursor = hdr.parent_hash;
             headers_to_apply.push(hdr);
         };

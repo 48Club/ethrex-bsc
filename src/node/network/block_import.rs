@@ -1,13 +1,20 @@
 //! Beacon-less BSC block import, `bsc/2` missing-ancestor synchronization, Parlia + Fast Finality
 //! fork-choice evaluation, local BLS vote casting, and peer block propagation.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, RwLock as StdRwLock},
+    time::Duration,
+};
 
-use ethereum_types::H256;
+use ethereum_types::{H256, U256};
 use ethrex_blockchain::{error::ChainError, fork_choice::apply_fork_choice};
-use ethrex_common::types::Block;
+use ethrex_common::types::{Block, BlockHeader};
 use ethrex_crypto::NativeCrypto;
-use tokio::sync::mpsc;
+use ethrex_p2p::{
+    peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler},
+    sync_manager::SyncManager,
+};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -46,12 +53,27 @@ pub enum BlockImportStatus {
     AlreadyKnown { number: u64, hash: H256 },
 }
 
+/// Optional P2P `SyncManager` + `PeerHandler` handle wired once P2P services start.
+#[derive(Clone)]
+struct P2PSyncHandle {
+    syncer: Arc<SyncManager>,
+    peer_handler: PeerHandler,
+}
+
 /// Autonomous beacon-less BSC block importer & fork-choice coordinator.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BscBlockImporter {
     ctx: BscNodeContext,
     peers: Arc<BscPeerRegistry>,
     tx: mpsc::Sender<ImportEvent>,
+    p2p_sync: Arc<StdRwLock<Option<P2PSyncHandle>>>,
+    deep_sync_lock: Arc<AsyncMutex<()>>,
+}
+
+impl std::fmt::Debug for BscBlockImporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BscBlockImporter").finish_non_exhaustive()
+    }
 }
 
 impl BscBlockImporter {
@@ -62,12 +84,208 @@ impl BscBlockImporter {
         cancel: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::channel(IMPORT_QUEUE_CAP);
-        let importer = Self { ctx, peers, tx };
+        let importer = Self {
+            ctx,
+            peers,
+            tx,
+            p2p_sync: Arc::new(StdRwLock::new(None)),
+            deep_sync_lock: Arc::new(AsyncMutex::new(())),
+        };
         let worker_clone = importer.clone();
         tokio::spawn(async move {
             worker_clone.run_worker(rx, cancel).await;
         });
         importer
+    }
+
+    /// Attaches `ethrex_p2p`'s [`SyncManager`] and [`PeerHandler`] so beacon-less BSC nodes
+    /// autonomously drive initial SnapSync / deep FullSync catch-up from connected peers.
+    pub fn attach_p2p_sync(&self, syncer: Arc<SyncManager>, peer_handler: PeerHandler) {
+        *self.p2p_sync.write().unwrap() = Some(P2PSyncHandle {
+            syncer,
+            peer_handler,
+        });
+    }
+
+    /// Triggered when an `eth/68` peer completes handshake and reports `(best_hash, total_difficulty)`.
+    pub fn on_peer_status(&self, peer_id: H256, best_hash: H256, total_difficulty: U256) {
+        if best_hash.is_zero() || best_hash == self.ctx.chain_spec.genesis_hash() {
+            return;
+        }
+        let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        let local_td = self
+            .ctx
+            .store
+            .get_block_header(local_num)
+            .ok()
+            .flatten()
+            .and_then(|h| self.ctx.store.get_block_total_difficulty(h.hash()).ok().flatten())
+            .unwrap_or_else(U256::one);
+
+        if total_difficulty <= local_td {
+            return;
+        }
+        if self
+            .ctx
+            .store
+            .get_block_header_by_hash(best_hash)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = this.trigger_deep_sync(peer_id, best_hash, Some(total_difficulty)).await {
+                tracing::debug!("[bsc_sync] peer={peer_id:?} deep sync trigger skipped/failed: {err}");
+            }
+        });
+    }
+
+    /// Coordinates `ethrex_p2p::SyncManager` (`SnapSync` or deep `FullSync`) on beacon-less BSC.
+    ///
+    /// On pruned-history BSC Mainnet/Testnet peers (`--history.blocks=2304000`, BEP-312), ancient
+    /// headers back to `#0` are not served over `GetBlockHeaders`. Therefore, on a cold `SnapSync`
+    /// database (`latest_block_number == 0`), we first walk backward `~4,500` headers from
+    /// `target_hash` to establish a verified 2-epoch Parlia checkpoint anchor `E_anchor`
+    /// (`E_anchor % 1000 == 0`) before handing `target_hash` to `SyncManager::sync_to_fcu_head`.
+    async fn trigger_deep_sync(
+        &self,
+        peer_id: H256,
+        target_hash: H256,
+        hint_td: Option<U256>,
+    ) -> eyre::Result<()> {
+        let Some(mut handle) = self.p2p_sync.read().unwrap().clone() else {
+            return Ok(());
+        };
+        let _guard = self.deep_sync_lock.lock().await;
+
+        let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        if self.ctx.store.is_snap_sync_active()
+            && local_num == 0
+            && self.ctx.store.get_header_download_checkpoint().await?.is_none()
+        {
+            tracing::info!(
+                "[bsc_sync] bootstrapping Parlia 2-epoch SnapSync anchor from peer={peer_id:?} target={target_hash:?}"
+            );
+            let mut collected_desc: Vec<BlockHeader> = Vec::with_capacity(4_600);
+            let mut cursor = target_hash;
+            let mut batches = 0usize;
+
+            while collected_desc.len() < 4_500 && batches < 24 {
+                batches += 1;
+                match handle
+                    .peer_handler
+                    .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
+                    .await
+                {
+                    Ok(HeaderFetchOutcome::Headers(chunk)) if !chunk.is_empty() => {
+                        let oldest = chunk.last().unwrap();
+                        let next_num = oldest.number;
+                        let next_parent = oldest.parent_hash;
+                        collected_desc.extend(chunk);
+                        if next_num == 0 {
+                            break;
+                        }
+                        cursor = next_parent;
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+
+            if let Some(tip_hdr) = collected_desc.first() {
+                let is_maxwell = self
+                    .ctx
+                    .chain_spec
+                    .is_maxwell_active_at_timestamp(tip_hdr.number, tip_hdr.timestamp);
+                let is_lorentz = self
+                    .ctx
+                    .chain_spec
+                    .is_lorentz_active_at_timestamp(tip_hdr.number, tip_hdr.timestamp);
+                let epoch = if self.ctx.chain_spec.parlia.epoch != 200 {
+                    self.ctx.chain_spec.parlia.epoch
+                } else if is_maxwell {
+                    1_000
+                } else if is_lorentz {
+                    500
+                } else {
+                    200
+                };
+
+                // If chain is deep (`tip > 3 * epoch`), pick an epoch checkpoint `e_anchor` at least
+                // `1,200` blocks below `tip` that ALSO has `>= epoch + 256` older headers below it in
+                // `collected_desc` so `DbSnapshotProvider` can immediately reconstruct `Snapshot(e_anchor)`.
+                if tip_hdr.number > epoch * 3
+                    && let Some(anchor_idx) = collected_desc.iter().position(|h| {
+                        h.number > 0
+                            && h.number.is_multiple_of(epoch)
+                            && tip_hdr.number.saturating_sub(h.number) >= epoch
+                            && collected_desc.last().is_some_and(|oldest| {
+                                h.number.saturating_sub(oldest.number) >= epoch + 256
+                            })
+                    })
+                {
+                    let anchor_hdr = collected_desc[anchor_idx].clone();
+                    let anchor_hash = anchor_hdr.hash();
+                    // Persist `[oldest ..= e_anchor]` headers in ascending order.
+                    let mut seed_headers: Vec<BlockHeader> =
+                        collected_desc[anchor_idx..].to_vec();
+                    seed_headers.reverse();
+                    self.ctx.store.add_block_headers(seed_headers).await?;
+
+                    // Verify Parlia 2-epoch snapshot bootstrap succeeds at `anchor_hash`!
+                    let snap = self
+                        .ctx
+                        .snapshot_provider
+                        .snapshot(anchor_hash)?
+                        .ok_or_else(|| {
+                            eyre::eyre!("failed to bootstrap Parlia snapshot at anchor #{}", anchor_hdr.number)
+                        })?;
+
+                    self.ctx
+                        .store
+                        .forkchoice_update(
+                            vec![(anchor_hdr.number, anchor_hash)],
+                            anchor_hdr.number,
+                            anchor_hash,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    if let Some(td) = hint_td {
+                        let gap = tip_hdr.number.saturating_sub(anchor_hdr.number);
+                        let approx_anchor_td = td.saturating_sub(U256::from(gap * 2));
+                        let _ = self
+                            .ctx
+                            .store
+                            .set_block_total_difficulty(anchor_hash, approx_anchor_td);
+                    }
+                    {
+                        let fcu_guard = self.ctx.store.lock_fcu().await;
+                        self.ctx
+                            .store
+                            .set_header_download_checkpoint_locked(fcu_guard, anchor_hash)
+                            .await?;
+                    }
+                    tracing::info!(
+                        "[bsc_sync] anchored SnapSync at checkpoint block={} hash={:?} validators={} epoch={} turn_length={:?}",
+                        anchor_hdr.number,
+                        anchor_hash,
+                        snap.validators.len(),
+                        snap.epoch_num,
+                        snap.turn_length
+                    );
+                }
+            }
+        }
+
+        let _fcu_guard = self.ctx.store.lock_fcu().await;
+        handle.syncer.sync_to_fcu_head(target_hash);
+        Ok(())
     }
 
     pub fn enqueue_peer_block(&self, peer_id: H256, block: Block) {
@@ -157,8 +375,12 @@ impl BscBlockImporter {
     ) -> eyre::Result<()> {
         let local_head = self.ctx.store.get_latest_block_number().unwrap_or(0);
         let max_gap = target_height.saturating_sub(local_head).saturating_add(32);
-        // Cap single interactive catch-up burst to 2,048 blocks so deep sync delegates to SyncManager.
-        if max_gap > 2_048 {
+        // Cap single interactive catch-up burst to 2,048 blocks; delegate deeper gaps or active
+        // SnapSync directly to `SyncManager::sync_to_fcu_head`.
+        if max_gap > 2_048 || self.ctx.store.is_snap_sync_active() {
+            let _ = self
+                .trigger_deep_sync(preferred_peer, target_hash, None)
+                .await;
             return Ok(());
         }
 
