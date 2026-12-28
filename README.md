@@ -1,6 +1,6 @@
 # ethrex-bsc
 
-`ethrex-bsc` is a generic **BNB Smart Chain (BSC)** execution and **Parlia PoSA + Plato Fast Finality** consensus client built on top of [`ethrex`](https://github.com/lambdaclass/ethrex), structured after the two-repository [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) architecture:
+`ethrex-bsc` is an open-source **BNB Smart Chain (BSC)** execution and **Parlia PoSA + Plato Fast Finality** consensus client developed by **[48Club](https://48.club)** on top of [`ethrex`](https://github.com/lambdaclass/ethrex), structured after the two-repository [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) architecture:
 
 1. **`../ethrex` (branch `bsc`)**: Minimal, zero-overhead-when-disabled extension hooks (`ChainExtension`, `CustomPrecompiles`, `CustomRpcHandler`, `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` `0x0b`, custom `ForkId` schedules, and cumulative `total_difficulty` storage).
 2. **`./ethrex-bsc` (this repository)**: Downstream standalone BSC client implementing all BNB Smart Chain protocol rules without duplicating Ethereum base client machinery (and without private MEV builder code).
@@ -23,8 +23,8 @@
 ## Quick Start
 
 ```bash
-# Build release binary
-cargo +nightly build --release
+# Build production release binary (with jemalloc on Linux/macOS)
+cargo +nightly build --release --features jemalloc
 
 # Run full unit & E2E integration test suite
 cargo +nightly test

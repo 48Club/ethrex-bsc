@@ -153,6 +153,11 @@ impl BscNodeHandle {
                 .ok_or_else(|| eyre::eyre!("non-UTF8 datadir path"))?
         };
 
+        #[cfg(feature = "rocksdb")]
+        if !cfg.in_memory {
+            ethrex_storage::set_rocksdb_state_zstd_compression(true);
+        }
+
         let mut store = Store::new(datadir_str, engine_type)?;
         cfg.chain_spec.init_store(&mut store).await?;
 
@@ -435,4 +440,31 @@ fn load_or_create_node_key(datadir: &Path, in_memory: bool) -> eyre::Result<Secr
 #[allow(dead_code)]
 fn _assert_h256_import() -> H256 {
     H256::zero()
+}
+
+#[cfg(all(test, feature = "rocksdb"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rocksdb_zstd_state_compression_opens_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ethrex_storage::set_rocksdb_state_zstd_compression(true);
+        let _store = Store::new(dir.path().to_str().unwrap(), EngineType::RocksDB)
+            .expect("RocksDB must link and open with Zstd state compression");
+        let opts_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("OPTIONS-"))
+            })
+            .expect("OPTIONS file");
+        let content = std::fs::read_to_string(opts_file).unwrap();
+        assert!(
+            content.contains("compression=kZSTD"),
+            "expected compression=kZSTD in OPTIONS"
+        );
+    }
 }

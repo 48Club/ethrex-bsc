@@ -2,9 +2,11 @@
 name = "ethrex_bsc"
 version = "0.1.0"
 edition = "2024"
-authors = ["BNB Chain / ethrex-bsc contributors"]
+authors = ["48Club <https://48.club>"]
 license = "MIT OR Apache-2.0"
-description = "BNB Smart Chain (BSC) execution and Parlia PoSA consensus client built on ethrex"
+repository = "https://github.com/48Club/ethrex-bsc"
+homepage = "https://48.club"
+description = "BNB Smart Chain (BSC) execution and Parlia PoSA consensus client built on ethrex by 48Club"
 build = "build.rs"
 
 [lib]
