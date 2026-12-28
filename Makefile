@@ -6,7 +6,7 @@ build:
 	$(CARGO) build
 
 release:
-	$(CARGO) build --release
+	$(CARGO) build --release --features jemalloc
 
 test:
 	$(CARGO) test
@@ -18,10 +18,11 @@ fmt:
 	$(CARGO) fmt --all
 
 run-mainnet:
-	$(CARGO) run --release -- --chain bsc
+	$(CARGO) run --release --features jemalloc -- --chain bsc --syncmode snap
 
 run-testnet:
-	$(CARGO) run --release -- --chain bsc-testnet
+	$(CARGO) run --release --features jemalloc -- --chain chapel --syncmode snap
 
 run-dev:
-	$(CARGO) run -- --chain dev --mining.enabled --mining.dev
+	$(CARGO) run -- --chain dev --mining.dev
+

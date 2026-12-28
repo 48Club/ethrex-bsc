@@ -18,7 +18,8 @@ name = "ethrex-bsc"
 path = "src/main.rs"
 
 [dependencies]
-# Upstream ethrex fork crates (minimal BSC hooks on branch `bsc`)
+# 48Club's minimal ethrex fork (`https://github.com/48Club/ethrex`, branch `bsc`),
+# checked out side-by-side at `../ethrex` (or switch `path` to `git = "https://github.com/48Club/ethrex.git", branch = "bsc"`).
 ethrex-blockchain = { path = "../ethrex/crates/blockchain", default-features = false }
 ethrex-common = { path = "../ethrex/crates/common", default-features = false }
 ethrex-crypto = { path = "../ethrex/crates/common/crypto", default-features = true }

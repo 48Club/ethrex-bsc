@@ -1,40 +1,252 @@
 # ethrex-bsc
 
-`ethrex-bsc` is an open-source **BNB Smart Chain (BSC)** execution and **Parlia PoSA + Plato Fast Finality** consensus client developed by **[48Club](https://48.club)** on top of [`ethrex`](https://github.com/lambdaclass/ethrex), structured after the two-repository [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) architecture:
+**English** | **[简体中文](./README_CN.md)**
 
-1. **`../ethrex` (branch `bsc`)**: Minimal, zero-overhead-when-disabled extension hooks (`ChainExtension`, `CustomPrecompiles` + `StatefulPrecompileHost`, `CustomRpcHandler`, `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` `0x0b`, custom `ForkId` schedules, cumulative `total_difficulty` storage, and 32 KiB Zstd RocksDB state-trie compression).
-2. **`./ethrex-bsc` (this repository)**: Downstream standalone BSC client implementing all BNB Smart Chain protocol rules without duplicating Ethereum base client machinery (and without private MEV builder code).
+`ethrex-bsc` is an open-source **BNB Smart Chain (BSC)** execution and **Parlia PoSA + Plato BLS12-381 Fast Finality** consensus client written in Rust, **developed and maintained by [48Club](https://48.club)** on top of [`ethrex`](https://github.com/lambdaclass/ethrex).
 
-## Implemented BSC Protocol Capabilities
+Following the proven two-repository architecture of [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc), **48Club** maintains the BSC adaptation of `ethrex` across two clean repositories:
 
-- **Chainspecs & EIP-2124 `ForkId` Parity**:
-  - Built-in Mainnet (`--chain bsc`, `chainId = 56`, genesis `0x0d21840a...`), Chapel Testnet (`--chain chapel`, `chainId = 97`, genesis `0x6d3c66c5...`), Rialto QANet (`--chain rialto`, `chainId = 714`), single-validator devnet (`--chain dev`), and custom `genesis.json` loader.
-- **Full Hardfork Schedule (Genesis → Pasteur / Jenner)**:
+1. **[`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch)** — Minimal upstream fork of [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) (~2.5k LOC of zero-overhead-when-disabled extension hooks: `ChainExtension`, `CustomPrecompiles` + `StatefulPrecompileHost`, `CustomRpcHandler` with zero-DOM `handle_raw_sync`, `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` `0x0b`, sub-second `SnapSync` pivot timing, and 32 KiB Zstd RocksDB state-trie compression) so upstream `ethrex` improvements can be merged cleanly.
+2. **[`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc) (this repository)** — Standalone BNB Smart Chain client implementing all BSC consensus, hardfork, system-contract, precompile, P2P, `SnapSync` / `FullSync`, and JSON-RPC rules.
+
+---
+
+## Key Capabilities
+
+- **Networks & EIP-2124 `ForkId` Parity**:
+  - Built-in **BSC Mainnet** (`--chain bsc`, `chainId = 56`, genesis `0x0d21840a...`), **Chapel Testnet** (`--chain chapel`, `chainId = 97`, genesis `0x6d3c66c5...`), **Rialto QANet** (`--chain rialto`, `chainId = 714`), instant single-validator **Local Devnet** (`--chain dev --mining.dev`), and custom `genesis.json` support.
+- **Complete Hardfork Schedule (Genesis → Pasteur & Jenner)**:
   - Block-number forks: `Ramanujan`, `Niels`, `MirrorSync`, `Bruno`, `Euler`, `Nano`, `Moran`, `Gibbs`, `Planck`, `Luban`, `Plato`, `Hertz`, `HertzFix`.
-  - Timestamp forks: `Kepler`, `Feynman`, `FeynmanFix`, `Cancun`, `Haber`, `HaberFix`, `Bohr`, `Pascal` (Prague), `Lorentz` (1.5s), `Maxwell` (0.75s), `Fermi` (0.45s), `Mendel` (Osaka + BEP-657), `Pasteur`, `Jenner` (BEP-702 / BEP-703 / BEP-706).
+  - Timestamp forks: `Kepler`, `Feynman`, `FeynmanFix`, `Cancun`, `Haber`, `HaberFix`, `Bohr`, `Pascal` (Prague), `Lorentz` (1.5s), `Maxwell` (0.75s), `Fermi` (0.45s), `Mendel` (Osaka + BEP-657), `Pasteur`, and `Jenner` (BEP-702 / BEP-703 / BEP-706).
 - **Parlia PoSA & Plato BLS12-381 Fast Finality Consensus**:
-  - `SealHash` (`encode_header_with_chain_id` including BEP-402 Bohr optional tail gating), sub-second millisecond `mixHash` timestamps, bit-exact Go `math/rand` (`go_rng`) out-of-turn backoff shuffling, delayed epoch validator & `turn_length` activation, Bohr BEP-404 recents reset, Maxwell BEP-524 finalized pruning, BLS `VotePool` & `VoteAttestation` aggregate verification, and Fast Finality + Total Difficulty `BscForkChoiceRule`.
+  - Pre-Bohr and post-Bohr (BEP-402) `SealHash` encoding, sub-second millisecond `mixHash` timestamps, bit-exact Go `math/rand` (`go_rng`) out-of-turn backoff shuffling, delayed epoch validator & `turn_length` activation, Bohr BEP-404 recents reset, Maxwell BEP-524 finalized pruning, BLS `VotePool` & `VoteAttestation` quorum verification, and Fast Finality + Total Difficulty `BscForkChoiceRule`.
 - **BSC EVM, Built-in System Contracts & Precompiles**:
-  - Embedded bytecodes and ABIs for all 21 BSC hardfork system contract upgrades (`0x1000..0x2007`), `SYSTEM_ADDRESS` (`0xffff...fffe`) zero-base-fee gas collection, `BSCValidatorSet.deposit` / `SlashIndicator.slash` / `distributeFinalityReward` / `StakeHub` UTC0 breathe-block `updateValidatorSetV2`, Nano security blacklist, Pasteur coinbase execution prohibition, BEP-657 Mendel `% 5` blob-eligible blocks, and BEP-703 Payment Lane reservation.
-  - Custom BSC precompiles: `0x64` (Tendermint header), `0x65` (IAVL proof), `0x66` (cross-chain BLS), `0x67` (CometBFT light block with `GoEd25519Verifier`), `0x68` (Double-sign evidence), `0x69` (Tendermint secp256k1), `0x70` (BEP-706 `MILLI_TIMESTAMP`), Haber `0x100` (`P256VERIFY` at 3,450 gas), and BEP-702 `CAS20` stateful precompiles (`0xca52...` asset & stablecoin tokens, `0xca5f...` factory, `0x7020...01/02` activation & policy registries).
-- **Networking, Snap/Full Sync, JSON-RPC & PoSA Validator Miner**:
-  - RLPx `eth/68` + `UpgradeStatus` (`0x0b`) + `bsc/1` + `bsc/2` (`BscCapPacket`, `VotesPacket`, `GetBlocksByRangePacket`, `BlocksByRangePacket`), Parlia 2-epoch `SnapSync` + `FullSync` with Zstd-compressed RocksDB state storage (~867 GB Mainnet footprint), EVN transaction broadcast whitelist, beacon-less block import, `parlia_*` / `miner_*` / `eth_getFinalized*` / `eth_getCAS20TokenInfo*` / `milliTimestamp` RPCs, and turn-based PoSA block production.
+  - Embedded bytecodes and ABIs across all 21 BSC hardfork system-contract upgrades (`0x1000..0x2007`), `SYSTEM_ADDRESS` (`0xffff...fffe`) zero-base-fee gas collection, `BSCValidatorSet.deposit` / `SlashIndicator.slash` / `distributeFinalityReward` / `StakeHub` UTC0 breathe-block `updateValidatorSetV2`, Nano security blacklist, Pasteur coinbase execution prohibition, BEP-657 Mendel `% 5` blob-eligible blocks, and BEP-703 Payment Lane reservation.
+  - Custom BSC precompiles: `0x64` (Tendermint header), `0x65` (IAVL proof), `0x66` (cross-chain BLS), `0x67` (CometBFT light block with `GoEd25519Verifier`), `0x68` (Double-sign evidence), `0x69` (Tendermint secp256k1), `0x70` (BEP-706 `MILLI_TIMESTAMP`), Haber `0x100` (`P256VERIFY` at 3,450 gas), and **Jenner BEP-702 `CAS20` stateful precompiles** (`0xca52...` asset & stablecoin tokens, `0xca5f...` factory, `0x7020...01/02` activation & policy registries).
+- **Networking, 450ms `SnapSync` / `FullSync`, JSON-RPC & PoSA Validator**:
+  - RLPx `eth/68` + `UpgradeStatus` (`0x0b`) + `bsc/1` + `bsc/2` (`BscCapPacket`, `VotesPacket`, `GetBlocksByRangePacket` up to 64 blocks, `BlocksByRangePacket`), cold-start Parlia 2-epoch `SnapSync` anchor bootstrap (syncing against pruned BEP-312 Mainnet peers without needing `#0` headers), Zstd-compressed RocksDB state storage (**~867 GiB** initial Mainnet state across 870M accounts & 8.92B storage slots), EVN transaction broadcast whitelist, and turn-based PoSA block production.
 
-## Quick Start
+---
+
+## BSC Mainnet Benchmarks (`ethrex-bsc` vs `go-bsc`)
+
+Cold-synced from `0` to live post-Jenner BSC Mainnet (`#141,995,000+`) and benchmarked side-by-side against `go-bsc` on the **exact same machine** using a native Go 1.27 HTTP/1.1 Keep-Alive load generator over `127.0.0.1` loopback (sequentially tested so the two nodes never contend for CPU; **5,000,000+ JSON-RPC requests, 0% errors**):
+
+- **Hardware**: 32 CPU threads (x86_64 Linux), 125 GiB RAM (`Swap: 0B`), NVMe RAID0 SSD.
+- **Dataset**: Live post-Jenner BSC Mainnet state (~870M accounts, ~8.92B storage slots, ~45.6M contracts; `ethrex-bsc` RocksDB 32 KiB Zstd footprint `~867–906 GiB`, `MemoryMax=88G`).
+
+### 1. Production Mainnet JSON-RPC Workloads (`c = 64` Keep-Alive Workers)
+
+Samples drawn directly from 160 recent Mainnet blocks, 600 real transactions, 1,000 active Mainnet addresses/slots, PancakeSwap V2 3-hop routing (`WBNB → USDT → BTCB`), and live BEP-702 `CAS20` Mainnet token `CStock` (`0xca5200000000000000000026fa5717eb5d5a7777`):
+
+| # | Workload | `ethrex-bsc` (QPS) | `go-bsc` (QPS) | Speedup (`ethrex / go-bsc`) | `ethrex-bsc` P50 / P99 (ms) | `go-bsc` P50 / P99 (ms) |
+| --- | --- | ---: | ---: | :---: | :---: | :---: |
+| 1 | `eth_blockNumber` | **280,081** | 231,307 | **1.21×** | `0.05 / 1.56` | `0.10 / 1.52` |
+| 2 | `eth_getBlockByNumber` (160 Mainnet blocks) | **60,731** | 49,250 | **1.23×** | `0.97 / 3.67` | `0.91 / 5.13` |
+| 3 | `eth_getTransactionReceipt` (600 Mainnet txs) | **68,495** *(71,080 @ c=16)* | 34,550 *(25,712 @ c=16)* | **1.98×** *(2.76× @ c=16)* | `0.79 / 3.77` | `1.84 / 6.21` |
+| 4 | **`eth_getLogs` (10-block WBNB `Transfer` scan)** | **9,160** | 1,429 | **6.41×** | **`5.68 / 28.67`** | `43.14 / 87.98` |
+| 5 | `eth_getBalance` (1,000 active addrs `@ latest`) | **257,628** | 176,757 | **1.46×** | `0.06 / 1.66` | `0.20 / 1.77` |
+| 6 | `eth_call` `WBNB.balanceOf` (1,000 slots `@ latest`) | **187,044** | 148,095 | **1.26×** | `0.26 / 1.44` | `0.29 / 1.90` |
+| 7 | **`eth_call` PancakeSwap V2 3-Hop Quote (`WBNB→USDT→BTCB`)** | **170,529** | 111,631 | **1.53×** | **`0.30 / 1.42`** | `0.45 / 2.06` |
+| 8 | **`eth_getCAS20TokenInfo` (BEP-702 `CStock`)** | **273,661** | 139,525 | **1.96×** | **`0.07 / 1.50`** | `0.33 / 1.94` |
+| 9 | **`eth_getCAS20TokenInfoBatch` (10 mixed addrs/call)** | **210,964** | 96,793 | **2.18×** | **`0.09 / 1.62`** | `0.50 / 2.36` |
+| 10 | `eth_call` BEP-702 `CAS20` precompile `balanceOf` | **196,867** | 148,429 | **1.33×** | `0.26 / 1.33` | `0.29 / 1.88` |
+
+### 2. Zero-Repeat Cold Random-Key Cache-Miss Torture Test (RocksDB 32 KiB Zstd vs `go-bsc` Pebble PBSS)
+
+Every single request queries a **unique SHA-256 pseudo-random address/slot never repeated once** (zero warmup, `270k–450k` unique keys per 3.5s test), forcing full MPT traversal and RocksDB 32 KiB Zstd decompression across the 870M-account / 8.92B-slot state:
+
+| Cold Zero-Repeat Workload (`0%` Key Reuse) | Concurrency | `ethrex-bsc` (RocksDB + Zstd) | `go-bsc` (Pebble PBSS) | Speedup |
+| --- | :---: | --- | --- | :---: |
+| Cold random `eth_getBalance` (272,927 unique keys) | `c = 64` | **77,967 QPS** (`P50 0.66ms / P99 2.24ms`) | 72,740 QPS (`P50 0.69ms / P99 2.65ms`) | **1.07×** |
+| Cold random `eth_call WBNB.balanceOf` (308,263 unique slots) | `c = 64` | **88,053 QPS** (`P50 0.56ms / P99 2.35ms`) | 81,355 QPS (`P50 0.59ms / P99 2.63ms`) | **1.08×** |
+| Cold random `0xca52..` `eth_getCAS20TokenInfoBatch` | `c = 64` | **130,092 QPS** (`P50 0.44ms / P99 1.41ms`) | 108,186 QPS (`P50 0.49ms / P99 1.97ms`) | **1.20×** |
+
+> **Block Execution Throughput**: During `FullSync` catch-up on post-Jenner BSC Mainnet blocks (~100–160 txs / 20–36 Mgas per 450ms block), `ethrex-bsc` executes and commits **`~10–16 blocks/s`** (`~4.5×–7×` faster than BSC's 2.22 blocks/s live block production rate). For ultra-low-latency HFT / MEV block building, [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) (`revm` + MDBX `mmap` flat state) remains faster on raw block replay, while `ethrex-bsc` provides a compact, independent Rust protocol & `LEVM` implementation with strong JSON-RPC and log-query performance.
+
+---
+
+## Usage Guide
+
+### 1. System Requirements
+
+- **OS**: Linux (`x86_64` or `aarch64`) or macOS (for development / testnet / local devnet).
+- **Hardware (BSC Mainnet)**:
+  - **CPU**: 16+ cores recommended.
+  - **Memory**: 64 GiB+ RAM recommended (128 GiB ideal so Linux page cache holds hot compressed SST blocks; **keep swap disabled** for predictable latency).
+  - **Disk**: Fast local **NVMe SSD with `>= 1.5 TB` free space** (initial Zstd-compressed `SnapSync` state is `~867 GiB`).
+- **Build Dependencies**:
+  - Rust **`nightly`** toolchain (`rust-toolchain.toml` selects `nightly` automatically).
+  - `clang`, `cmake`, `pkg-config`, `libssl-dev` (Ubuntu/Debian: `apt-get install -y build-essential clang libclang-dev cmake pkg-config libssl-dev`).
+
+### 2. Clone & Build from Source
+
+Clone [`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch) and [`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc) side by side:
 
 ```bash
-# Build production release binary (with jemalloc on Linux/macOS)
-cargo +nightly build --release --features jemalloc
+mkdir -p ethrex-bsc-workspace && cd ethrex-bsc-workspace
 
-# Run full unit & E2E integration test suite
-cargo +nightly test
+# 1. Clone 48Club's minimal ethrex fork (branch `bsc`)
+git clone -b bsc https://github.com/48Club/ethrex.git ethrex
 
-# Sync BSC Mainnet
-./target/release/ethrex-bsc --chain bsc --datadir ~/.ethrex-bsc/mainnet
+# 2. Clone ethrex-bsc
+git clone https://github.com/48Club/ethrex-bsc.git ethrex-bsc
+cd ethrex-bsc
 
-# Sync BSC Chapel Testnet
-./target/release/ethrex-bsc --chain chapel --datadir ~/.ethrex-bsc/chapel
+# 3. Build optimized production binary with jemalloc
+cargo +nightly build --release --features jemalloc --bin ethrex-bsc
 
-# Run an instant local single-validator PoSA devnet with HTTP JSON-RPC on 127.0.0.1:8545
-./target/release/ethrex-bsc --chain dev --mining.dev --http.port 8545
+# Verify binary version
+./target/release/ethrex-bsc --version
 ```
+
+Run the unit and multi-validator PoSA + BLS Fast Finality E2E test suite:
+
+```bash
+cargo +nightly test
+```
+
+### 3. Sync BSC Mainnet (Cold-Start `SnapSync` → Live 450ms `FullSync`)
+
+On an empty `--datadir`, `--syncmode snap` automatically bootstraps a verified 2-epoch Parlia snapshot anchor from connected peers, downloads and heals the full BSC Mainnet state trie, and seamlessly switches to `FullSync` + 450ms real-time `eth/68` & `bsc/2` block import (including across subsequent restarts):
+
+```bash
+./target/release/ethrex-bsc \
+  --chain bsc \
+  --datadir /data/ethrex-bsc/mainnet \
+  --syncmode snap \
+  --http.addr 127.0.0.1 \
+  --http.port 8545 \
+  --ws.enabled \
+  --ws.addr 127.0.0.1 \
+  --ws.port 8546 \
+  --authrpc.addr 127.0.0.1 \
+  --authrpc.port 8551 \
+  --p2p.addr 0.0.0.0 \
+  --p2p.port 30311 \
+  --discovery.port 30311 \
+  --target.peers 60 \
+  --log.level info
+```
+
+Check sync progress and live block height:
+
+```bash
+curl -s http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_syncing","params":[]}'
+
+curl -s http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}'
+```
+
+### 4. Sync BSC Chapel Testnet
+
+```bash
+./target/release/ethrex-bsc \
+  --chain chapel \
+  --datadir /data/ethrex-bsc/chapel \
+  --syncmode snap \
+  --http.addr 127.0.0.1 \
+  --http.port 8545 \
+  --p2p.port 30311 \
+  --discovery.port 30311
+```
+
+### 5. Run an Instant Local Single-Validator PoSA Devnet
+
+Spins up an in-memory post-Jenner BSC PoSA devnet producing blocks immediately with the deterministic dev validator (`0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`):
+
+```bash
+./target/release/ethrex-bsc --chain dev --mining.dev --memory --http.port 8545
+```
+
+### 6. Production `systemd` Service Example
+
+```ini
+[Unit]
+Description=ethrex-bsc BNB Smart Chain Client (maintained by 48Club)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bsc
+LimitNOFILE=1048576
+MemoryMax=88G
+ExecStart=/usr/local/bin/ethrex-bsc \
+  --chain bsc \
+  --datadir /data/ethrex-bsc/mainnet \
+  --syncmode snap \
+  --http.addr 127.0.0.1 \
+  --http.port 8545 \
+  --authrpc.addr 127.0.0.1 \
+  --authrpc.port 8551 \
+  --p2p.addr 0.0.0.0 \
+  --p2p.port 30311 \
+  --discovery.port 30311 \
+  --target.peers 60 \
+  --log.level info
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+---
+
+## CLI Reference & Subcommands
+
+### Key Node Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--chain` (`--network`) | `bsc` | `bsc` (`mainnet`), `chapel` (`testnet`), `rialto` (`qanet`), `dev` (`local`), or path to `genesis.json` |
+| `--datadir` | OS data dir | Directory for RocksDB database and `node.key` |
+| `--memory` | `false` | Use ephemeral in-memory storage (for tests / devnet) |
+| `--syncmode` | `full` | `snap` (recommended for initial Mainnet/Chapel sync; auto-switches to `full` once synced) or `full` |
+| `--http.addr` / `--http.port` | `127.0.0.1:8545` | HTTP JSON-RPC listen address and port |
+| `--ws.enabled` / `--ws.addr` / `--ws.port` | `false` / `127.0.0.1:8546` | WebSocket JSON-RPC server toggle and bind endpoint |
+| `--authrpc.addr` / `--authrpc.port` | `127.0.0.1:8551` | Engine AuthRPC bind endpoint (`--authrpc.jwtsecret` for JWT file) |
+| `--p2p.addr` / `--p2p.port` | `0.0.0.0:30311` | RLPx TCP bind address and port (`--no-p2p` disables networking) |
+| `--discovery.port` | `30311` | UDP `discv4` discovery port |
+| `--target.peers` | `50` | Target connected peer count |
+| `--bootnodes` | Built-in per chain | Comma-separated `enode://...` seed nodes (also dialed directly over TCP RLPx on startup) |
+| `--mining` (`--mine`) | `false` | Enable Parlia PoSA block production (`--mining.keystore`, `--mining.password`, `--mining.private-key`, `--mining.etherbase`, `--mining.extra-data`, `--mining.gas-price`, `--mining.gas-limit`) |
+| `--bls.key` / `--bls.key-file` | None | 32-byte BLS12-381 Fast Finality validator vote key |
+| `--evn.enabled` | `false` | Enable BSC Enhanced Validator Network (`--evn.disable-tx-broadcast`, `--evn.whitelist-nodeids`) |
+| `--log.level` | `info` | Tracing filter (`error`, `warn`, `info`, `debug`, `trace`) |
+
+### Database & Chain Subcommands
+
+- `ethrex-bsc init [--genesis path/to/genesis.json]` — Initialize database from genesis and exit.
+- `ethrex-bsc import <chain.rlp>` — Import RLP-encoded BSC blocks into the database.
+- `ethrex-bsc export <out.rlp> [--from 0] [--to N]` — Export canonical RLP blocks.
+- `ethrex-bsc removedb` — Delete the chain database directory.
+
+### Supported JSON-RPC Namespaces
+
+- **Standard Ethereum RPCs**: `eth_*` (including `eth_simulateV1`, `eth_createAccessList`, `eth_getProof`, `eth_getLogs`, `eth_call`, `eth_estimateGas`), `net_*`, `web3_*`, `txpool_*`, `debug_*`, `admin_*` (enriched with `protocols.bsc`).
+- **BSC Extensions**:
+  - `milliTimestamp` & `totalDifficulty` on `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`.
+  - `eth_getFinalizedHeader(verifiedNum)` & `eth_getFinalizedBlock(verifiedNum, fullTx)` (Plato Fast Finality + probabilistic confirmation depth).
+  - `eth_getCAS20TokenInfo(address, block)` & `eth_getCAS20TokenInfoBatch(addresses, block)` (Jenner BEP-702 `CAS20` native token inspection).
+  - `eth_health`, `eth_coinbase`, `eth_mining`.
+  - `parlia_getValidators`, `parlia_getSnapshot`, `parlia_getJustifiedNumber`, `parlia_getFinalizedNumber`.
+  - `miner_start`, `miner_stop`, `miner_setEtherbase`, `miner_setExtra`, `miner_setGasPrice`, `miner_setGasLimit`.
+
+---
+
+## Storage & Operational Notes
+
+- **32 KiB Zstd RocksDB State Compression**: Enabled by default on `STATE_TRIE_NODES_CF`, `STORAGE_TRIE_NODES_CF`, and `CODES_CF`, compressing full BSC Mainnet state (870M accounts + 8.92B slots) to **`~867 GiB`** after `SnapSync` without sacrificing read throughput.
+- **`FlatKeyValue` Secondary Duplication Disabled by Default**: Upstream `ethrex` optionally builds a secondary flat key-value copy of all storage slots in the background; on BSC Mainnet's 8.92B slots that would consume an extra `~700+ GiB`. `ethrex-bsc` disables `FlatKeyValue` by default (set `ETHREX_FLATKEYVALUE=1` only if you explicitly want it on multi-TB storage).
+- **Historical State-Trie Growth**: Under `EngineType::RocksDB`, new MPT path nodes committed after the `SnapSync` pivot are appended per commit batch without historical MPT garbage collection (`~8–10 GiB/hour` under live 450ms Mainnet traffic), while the pinned RPC state window serves the latest `128` blocks. Provision sufficient NVMe headroom (`>= 1.5 TB`) and monitor disk usage on long-running Mainnet deployments.
+
+---
+
+## License & Credits
+
+Dual-licensed under **[MIT](./LICENSE-MIT)** or **[Apache-2.0](./LICENSE-APACHE)** at your option.
+
+Developed and maintained by **[48Club](https://48.club)**, building upon [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) and protocol specifications / reference test vectors from [`bnb-chain/bsc`](https://github.com/bnb-chain/bsc) and [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc).
