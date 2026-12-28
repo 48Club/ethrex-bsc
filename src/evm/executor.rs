@@ -238,12 +238,12 @@ impl BscBlockExecutor {
     ) -> Result<(Vec<Address>, Vec<VoteAddress>), EvmError> {
         let is_luban = self
             .chain_spec
-            .is_luban_active_at_block(parent_header.number + 1);
+            .is_luban_active_at_block(parent_header.number);
         let (to, data) = if is_luban {
             self.system_contracts.get_current_validators()
         } else {
             self.system_contracts
-                .get_current_validators_before_luban(parent_header.number + 1)
+                .get_current_validators_before_luban(parent_header.number)
         };
         let out = self.read_only_system_view_call(parent_header, db, to, data, crypto)?;
         if is_luban {
@@ -1215,9 +1215,25 @@ impl SystemTxExecCtx<'_, '_> {
                         );
                         return Ok(());
                     }
+                    let next_desc = self.pending_system_txs.first().map(|next| {
+                        format!(
+                            "to={:?} nonce={} gas={:#x} value={:#x} data_len={}",
+                            next.to(),
+                            next.nonce(),
+                            next.gas_limit(),
+                            next.value(),
+                            next.data().len()
+                        )
+                    });
                     return Err(EvmError::Custom(format!(
-                        "system tx mismatch at block {} targeting {:?}",
-                        self.header.number, template_legacy.to
+                        "system tx mismatch at block {} targeting {:?} (expected nonce={} gas={:#x} value={:#x} data_len={}, got {:?})",
+                        self.header.number,
+                        template_legacy.to,
+                        template_legacy.nonce,
+                        template_legacy.gas,
+                        template_legacy.value,
+                        template_legacy.data.len(),
+                        next_desc
                     )));
                 }
                 self.pending_system_txs.remove(0)
@@ -1236,7 +1252,7 @@ impl SystemTxExecCtx<'_, '_> {
             }
         };
 
-        // Construct normalized execution tx with `gas_limit = SYSTEM_TX_GAS_LIMIT` (`i64::MAX / 2`)
+        // Construct normalized execution tx with `gas_limit = SYSTEM_TX_GAS_LIMIT` (`u64::MAX / 2`)
         // and `gas_price = 0` (even if the validator encoded an EIP-1559 0-tip system tx on wire).
         let exec_tx = Transaction::LegacyTransaction(LegacyTransaction {
             nonce: sender_nonce,
@@ -1371,4 +1387,60 @@ fn _keep_imports_used() {
     let _ = NativeCrypto;
     let mut b = Vec::new();
     0u8.encode(&mut b);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chainspec::bsc_mainnet;
+
+    #[test]
+    fn test_mainnet_block_141961270_deposit_system_tx_matches_template() {
+        let spec = Arc::new(bsc_mainnet());
+        let sys = SystemContract::new(spec.clone());
+        let validator = Address::from_str("0x7e1fdf03eb3ac35bf0256694d7fbe6b6d7b3e0c8").unwrap();
+        let reward = U256::from(0xce215c9ba9e7fu64);
+
+        let Transaction::LegacyTransaction(mut tmpl) =
+            sys.distribute_to_validator(validator, reward)
+        else {
+            panic!("expected legacy system tx template");
+        };
+        tmpl.nonce = 0x42d295;
+        tmpl.gas = SYSTEM_TX_GAS_LIMIT;
+        tmpl.gas_price = U256::zero();
+        assert_eq!(SYSTEM_TX_GAS_LIMIT, 0x7fff_ffff_ffff_ffff);
+
+        // Exact deposit system tx[119] from BSC Mainnet block #141,961,270.
+        let onchain_tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 0x42d295,
+            gas_price: U256::zero(),
+            gas: 0x7fff_ffff_ffff_ffff,
+            to: TxKind::Call(
+                Address::from_str("0x0000000000000000000000000000000000001000").unwrap(),
+            ),
+            value: reward,
+            data: Bytes::from(
+                hex::decode(
+                    "f340fa010000000000000000000000007e1fdf03eb3ac35bf0256694d7fbe6b6d7b3e0c8",
+                )
+                .unwrap(),
+            ),
+            v: U256::from(0x94u64),
+            r: U256::from_str("0xc60ea382e1ce7a0e4d46645aff459a680b42be40a1e197d00a293923601a03d")
+                .unwrap(),
+            s: U256::from_str("0x7d50e1d9cce378fb00db09abfbf1509e1ceef89ec2f977fd68ca00a535618f9f")
+                .unwrap(),
+            ..Default::default()
+        });
+
+        let recovered = onchain_tx.sender(&NativeCrypto).unwrap();
+        assert_eq!(recovered, validator);
+        assert!(is_system_transaction(&onchain_tx, recovered, validator));
+
+        let expected_hash =
+            system_tx_signing_hash(&Transaction::LegacyTransaction(tmpl), spec.chain_id);
+        let actual_hash = system_tx_signing_hash(&onchain_tx, spec.chain_id);
+        assert_eq!(expected_hash, actual_hash);
+    }
 }

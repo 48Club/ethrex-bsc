@@ -62,9 +62,9 @@ pub const WIGGLE_TIME_BEFORE_PLANCK_MS: u64 = 500;
 /// Pre-Ramanujan fixed initial backoff: `500` ms (`wiggleTime = 500ms`).
 pub const FIXED_BACKOFF_BEFORE_RAMANUJAN_MS: u64 = 200;
 
-/// Gas budget reserved for trailing Parlia system transactions (`i64::MAX / 2` per system tx call,
-/// `1_000_000` producer block gas reserve).
-pub const SYSTEM_TX_GAS_LIMIT: u64 = (i64::MAX as u64) / 2;
+/// Gas limit set on trailing Parlia system transactions (`u64::MAX / 2 == i64::MAX as u64 == 0x7fff_ffff_ffff_ffff`,
+/// matching `go-bsc` `math.MaxInt64` and `reth-bsc` `u64::MAX / 2`).
+pub const SYSTEM_TX_GAS_LIMIT: u64 = u64::MAX / 2;
 /// Producer gas reserve set aside for Parlia post-execution system transactions.
 pub const SYSTEM_GAS_RESERVE: u64 = 1_000_000;
 
