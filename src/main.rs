@@ -1,5 +1,7 @@
 //! `ethrex-bsc`: BNB Smart Chain execution and Parlia PoSA consensus client entrypoint.
 
+#![recursion_limit = "256"]
+
 use clap::Parser;
 use ethrex_bsc::cli::{Cli, run_cli};
 use tracing_subscriber::EnvFilter;

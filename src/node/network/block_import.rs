@@ -2,8 +2,8 @@
 //! fork-choice evaluation, local BLS vote casting, and peer block propagation.
 
 use std::{
-    sync::{Arc, RwLock as StdRwLock},
-    time::Duration,
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
+    time::{Duration, Instant},
 };
 
 use ethereum_types::{H256, U256};
@@ -29,6 +29,13 @@ use super::{bsc_protocol::MAX_REQUEST_RANGE_BLOCKS_COUNT, evn::BscPeerRegistry};
 
 const IMPORT_QUEUE_CAP: usize = 512;
 const RANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum interval between `SyncManager::sync_to_fcu_head` retargets while an active deep sync /
+/// SnapSync cycle is already running, preventing BSC's 450ms block cadence from churning
+/// `target_rev` mid-preflight or mid-pivot-publication.
+const SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(15);
+/// Number of blocks below live tip used as the `SyncManager` target during `SnapSync` (~3.6s on
+/// Fermi) so 100% of random peers already hold the target header.
+const SNAP_TARGET_SETTLE_LAG_BLOCKS: usize = 8;
 
 #[derive(Debug)]
 pub enum ImportEvent {
@@ -68,6 +75,7 @@ pub struct BscBlockImporter {
     tx: mpsc::Sender<ImportEvent>,
     p2p_sync: Arc<StdRwLock<Option<P2PSyncHandle>>>,
     deep_sync_lock: Arc<AsyncMutex<()>>,
+    last_sync_retarget: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl std::fmt::Debug for BscBlockImporter {
@@ -90,6 +98,7 @@ impl BscBlockImporter {
             tx,
             p2p_sync: Arc::new(StdRwLock::new(None)),
             deep_sync_lock: Arc::new(AsyncMutex::new(())),
+            last_sync_retarget: Arc::new(StdMutex::new(None)),
         };
         let worker_clone = importer.clone();
         tokio::spawn(async move {
@@ -139,7 +148,7 @@ impl BscBlockImporter {
         let this = self.clone();
         tokio::spawn(async move {
             if let Err(err) = this.trigger_deep_sync(peer_id, best_hash, Some(total_difficulty)).await {
-                tracing::debug!("[bsc_sync] peer={peer_id:?} deep sync trigger skipped/failed: {err}");
+                tracing::warn!("[bsc_sync] peer={peer_id:?} deep sync trigger failed: {err}");
             }
         });
     }
@@ -160,9 +169,14 @@ impl BscBlockImporter {
         let Some(mut handle) = self.p2p_sync.read().unwrap().clone() else {
             return Ok(());
         };
-        let _guard = self.deep_sync_lock.lock().await;
+        let Ok(_guard) = self.deep_sync_lock.try_lock() else {
+            // Another peer status / block trigger is already bootstrapping or retargeting sync.
+            return Ok(());
+        };
 
         let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        let mut effective_target = target_hash;
+
         if self.ctx.store.is_snap_sync_active()
             && local_num == 0
             && self.ctx.store.get_header_download_checkpoint().await?.is_none()
@@ -170,33 +184,49 @@ impl BscBlockImporter {
             tracing::info!(
                 "[bsc_sync] bootstrapping Parlia 2-epoch SnapSync anchor from peer={peer_id:?} target={target_hash:?}"
             );
-            let mut collected_desc: Vec<BlockHeader> = Vec::with_capacity(4_600);
+            let mut collected_desc: Vec<BlockHeader> = Vec::with_capacity(5_200);
             let mut cursor = target_hash;
             let mut batches = 0usize;
 
-            while collected_desc.len() < 4_500 && batches < 24 {
+            while collected_desc.len() < 4_800 && batches < 16 {
                 batches += 1;
-                match handle
-                    .peer_handler
-                    .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
-                    .await
-                {
-                    Ok(HeaderFetchOutcome::Headers(chunk)) if !chunk.is_empty() => {
-                        let oldest = chunk.last().unwrap();
-                        let next_num = oldest.number;
-                        let next_parent = oldest.parent_hash;
-                        collected_desc.extend(chunk);
-                        if next_num == 0 {
-                            break;
-                        }
-                        cursor = next_parent;
+                let direct_chunk = self
+                    .peers
+                    .request_headers_from_peer(
+                        Some(peer_id),
+                        cursor,
+                        1_024,
+                        true,
+                        RANGE_REQUEST_TIMEOUT,
+                    )
+                    .await;
+                let chunk_opt = match direct_chunk {
+                    Some(c) if !c.is_empty() => Some(c),
+                    _ => match handle
+                        .peer_handler
+                        .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
+                        .await
+                    {
+                        Ok(HeaderFetchOutcome::Headers(c)) if !c.is_empty() => Some(c),
+                        _ => None,
+                    },
+                };
+
+                if let Some(chunk) = chunk_opt {
+                    let oldest = chunk.last().unwrap();
+                    let next_num = oldest.number;
+                    let next_parent = oldest.parent_hash;
+                    collected_desc.extend(chunk);
+                    if next_num == 0 {
+                        break;
                     }
-                    _ => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+                    cursor = next_parent;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
 
+            let mut anchored = false;
             if let Some(tip_hdr) = collected_desc.first() {
                 let is_maxwell = self
                     .ctx
@@ -216,16 +246,16 @@ impl BscBlockImporter {
                     200
                 };
 
-                // If chain is deep (`tip > 3 * epoch`), pick an epoch checkpoint `e_anchor` at least
-                // `1,200` blocks below `tip` that ALSO has `>= epoch + 256` older headers below it in
-                // `collected_desc` so `DbSnapshotProvider` can immediately reconstruct `Snapshot(e_anchor)`.
+                // Pick an epoch checkpoint `e_anchor` at least `epoch` blocks below `tip` that ALSO
+                // has `>= 2 * epoch` older headers below it in `collected_desc` (`e_base` + `e_prev2`)
+                // so `DbSnapshotProvider` can immediately reconstruct `Snapshot(e_anchor)`.
                 if tip_hdr.number > epoch * 3
                     && let Some(anchor_idx) = collected_desc.iter().position(|h| {
                         h.number > 0
                             && h.number.is_multiple_of(epoch)
                             && tip_hdr.number.saturating_sub(h.number) >= epoch
                             && collected_desc.last().is_some_and(|oldest| {
-                                h.number.saturating_sub(oldest.number) >= epoch + 256
+                                h.number.saturating_sub(oldest.number) >= epoch * 2
                             })
                     })
                 {
@@ -243,19 +273,26 @@ impl BscBlockImporter {
                         .snapshot_provider
                         .snapshot(anchor_hash)?
                         .ok_or_else(|| {
-                            eyre::eyre!("failed to bootstrap Parlia snapshot at anchor #{}", anchor_hdr.number)
+                            eyre::eyre!(
+                                "failed to bootstrap Parlia snapshot at anchor #{}",
+                                anchor_hdr.number
+                            )
                         })?;
 
-                    self.ctx
-                        .store
-                        .forkchoice_update(
-                            vec![(anchor_hdr.number, anchor_hash)],
-                            anchor_hdr.number,
-                            anchor_hash,
-                            None,
-                            None,
-                        )
-                        .await?;
+                    {
+                        let fcu_guard = self.ctx.store.lock_fcu().await;
+                        self.ctx
+                            .store
+                            .forkchoice_update_from_sync_locked(
+                                fcu_guard,
+                                vec![(anchor_hdr.number, anchor_hash)],
+                                anchor_hdr.number,
+                                anchor_hash,
+                                None,
+                                None,
+                            )
+                            .await?;
+                    }
                     if let Some(td) = hint_td {
                         let gap = tip_hdr.number.saturating_sub(anchor_hdr.number);
                         let approx_anchor_td = td.saturating_sub(U256::from(gap * 2));
@@ -271,20 +308,64 @@ impl BscBlockImporter {
                             .set_header_download_checkpoint_locked(fcu_guard, anchor_hash)
                             .await?;
                     }
+
+                    effective_target = collected_desc
+                        .get(SNAP_TARGET_SETTLE_LAG_BLOCKS)
+                        .unwrap_or(tip_hdr)
+                        .hash();
+                    anchored = true;
                     tracing::info!(
-                        "[bsc_sync] anchored SnapSync at checkpoint block={} hash={:?} validators={} epoch={} turn_length={:?}",
+                        "[bsc_sync] anchored SnapSync at checkpoint block={} hash={:?} sync_target={:?} validators={} epoch={} turn_length={:?}",
                         anchor_hdr.number,
                         anchor_hash,
+                        effective_target,
                         snap.validators.len(),
                         snap.epoch_num,
                         snap.turn_length
                     );
                 }
             }
+
+            if !anchored {
+                tracing::warn!(
+                    "[bsc_sync] deferred SnapSync start (collected_headers={}); waiting for next peer status/block instead of starting from genesis #0",
+                    collected_desc.len()
+                );
+                return Ok(());
+            }
+        } else {
+            // Once a sync cycle is actively running, throttle FCU retargets to 15s so BSC's 450ms
+            // block stream never races `SyncManager` preflight or pivot publication.
+            if handle.syncer.is_active() {
+                let should_throttle = self
+                    .last_sync_retarget
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|t| t.elapsed() < SYNC_RETARGET_MIN_INTERVAL);
+                if should_throttle {
+                    return Ok(());
+                }
+            }
+            if self.ctx.store.is_snap_sync_active()
+                && let Some(settled) = self
+                    .peers
+                    .request_headers_from_peer(
+                        Some(peer_id),
+                        target_hash,
+                        (SNAP_TARGET_SETTLE_LAG_BLOCKS + 1) as u64,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                && let Some(settled_hdr) = settled.last()
+            {
+                effective_target = settled_hdr.hash();
+            }
         }
 
+        *self.last_sync_retarget.lock().unwrap() = Some(Instant::now());
         let _fcu_guard = self.ctx.store.lock_fcu().await;
-        handle.syncer.sync_to_fcu_head(target_hash);
+        handle.syncer.sync_to_fcu_head(effective_target);
         Ok(())
     }
 

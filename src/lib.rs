@@ -1,5 +1,7 @@
 //! `ethrex-bsc`: BNB Smart Chain (BSC) execution and Parlia PoSA consensus client built on `ethrex`.
 
+#![recursion_limit = "256"]
+
 pub mod chainspec;
 pub mod cli;
 pub mod consensus;

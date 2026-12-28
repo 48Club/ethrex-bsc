@@ -303,10 +303,15 @@ impl Parlia {
         header: &BlockHeader,
         tl: u8,
     ) -> Result<(), ParliaConsensusError> {
+        let is_fermi = self
+            .chain_spec
+            .is_fermi_active_at_timestamp(header.number, header.timestamp);
         let is_maxwell = self
             .chain_spec
             .is_maxwell_active_at_timestamp(header.number, header.timestamp);
-        let valid = if is_maxwell {
+        let valid = if is_fermi {
+            tl == 1 || (3..=64).contains(&tl)
+        } else if is_maxwell {
             tl == 1 || (3..=16).contains(&tl)
         } else {
             tl == 1 || (3..=9).contains(&tl)

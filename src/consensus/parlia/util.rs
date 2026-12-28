@@ -40,20 +40,23 @@ pub fn encode_header_with_chain_id(header: &BlockHeader, chain_id: u64) -> Vec<u
         .encode_field(&header.timestamp)
         .encode_bytes(stripped_extra)
         .encode_field(&header.prev_randao)
-        .encode_field(&header.nonce);
+        .encode_field(&header.nonce.to_be_bytes());
 
     // BEP-402 (Bohr+): post-London optional fields are included in SealHash iff
-    // `parent_beacon_block_root == Some(H256::zero())`.
-    if header.parent_beacon_block_root == Some(H256::zero()) {
+    // `parent_beacon_block_root == Some(H256::zero())`, matching `go-bsc` `types.EncodeSigHeader`
+    // and `reth-bsc` `encode_header_with_chain_id`.
+    if let Some(parent_beacon_block_root) = header.parent_beacon_block_root
+        && parent_beacon_block_root == H256::zero()
+    {
         enc = enc
-            .encode_optional_field(&header.base_fee_per_gas)
-            .encode_optional_field(&header.withdrawals_root)
-            .encode_optional_field(&header.blob_gas_used)
-            .encode_optional_field(&header.excess_blob_gas)
-            .encode_optional_field(&header.parent_beacon_block_root)
-            .encode_optional_field(&header.requests_hash)
-            .encode_optional_field(&header.block_access_list_hash)
-            .encode_optional_field(&header.slot_number);
+            .encode_field(&header.base_fee_per_gas.unwrap_or_default())
+            .encode_field(&header.withdrawals_root.unwrap_or_default())
+            .encode_field(&header.blob_gas_used.unwrap_or_default())
+            .encode_field(&header.excess_blob_gas.unwrap_or_default())
+            .encode_field(&parent_beacon_block_root);
+        if let Some(ref requests_hash) = header.requests_hash {
+            enc = enc.encode_field(requests_hash);
+        }
     }
 
     enc.finish();
@@ -194,5 +197,57 @@ mod tests {
         assert!(!is_breathe_block(0, 86_400));
         assert!(!is_breathe_block(86_398, 86_399));
         assert!(is_breathe_block(86_399, 86_400));
+    }
+
+    #[test]
+    fn test_mainnet_block_141892001_header_hash_and_proposer_recovery() {
+        use std::str::FromStr;
+        use std::sync::Arc;
+        use ethereum_types::Bloom;
+        use crate::chainspec::bsc_mainnet;
+        use crate::consensus::parlia::Parlia;
+
+        let extra_hex = "db8301080388353162633061313189676f312e32352e3134836c696e23d35e07f8b5831fffffb860a08a17205aa070f3a429201309d8d9c790380611157168db916334d6ad3785c3902113109c266c2e2ef051fee16a74f80dee328e50d4b57c47af16d2da87aff7c1028f8b35ab4ad7d1e9558d0f7154ef8542f8e75082b26fc694df5bd348cc1ff84c840875199fa005c011de6028f3bb8661cf1d250b273edaf4eb939925366eada87120990ae7a584087519a0a08d4a669f80855528f7c5c685d114dc089496d3480ea3ca64043dfbf32a4d1805807ed18b1ac736559849797313559f03b5b9373f478a9d14fc56ea0adf53c60cca61054fe50f47464c83d720729e84561bd246b83afa3a225f603c9f80dcba089301";
+        let bloom_hex = "00ee8b00812e063048a4106081718457004c1100002423600020061285b028840582127060408802515b881d80270002c08a480814c120042495520860247288078f0a5440c2401c110014f90200462260760483a0a52a2dc944102c8405a0d1141800a9033a0920004090401428aa8018199305550000106010567a2018408a40503090090a024285801808006261c289b55c4b000878394200a97604a00922960100008124203a6fa000842380c0221060804a520e04c0a02c28281161c43090890032a020022020422c04201006006635a489609a53bd705040b6b82af01008502ee13956404c39430085a084c14e224481030022b741c100381001891392";
+
+        let expected_miner = Address::from_str("0x5cf810ab8c718ac065b45f892a5badab2b2946b9").unwrap();
+        let expected_hash = H256::from_str("0x5d69969839e4283fea7bb0c8f1b5bb0b01eaa7eb3b16c76b3c34190b89e13f51").unwrap();
+
+        let header = BlockHeader {
+            parent_hash: H256::from_str("0x8d4a669f80855528f7c5c685d114dc089496d3480ea3ca64043dfbf32a4d1805").unwrap(),
+            ommers_hash: H256::from_str("0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347").unwrap(),
+            coinbase: expected_miner,
+            state_root: H256::from_str("0x957e945e71516ff6543795fb6cf4567d16ad6b57aea8e5a965737aaa561b0162").unwrap(),
+            transactions_root: H256::from_str("0x403e1a65f419615b33ffbf8e8b6bf15f6b2151fe5b034954ad8e84e777230f44").unwrap(),
+            receipts_root: H256::from_str("0xb4f666200c2a3c100e85541489502ee3a8cac0bedbf00fb2cfe93e6c7f8432e5").unwrap(),
+            logs_bloom: Bloom::from_slice(&hex::decode(bloom_hex).unwrap()),
+            difficulty: U256::from(2u64),
+            number: 0x87519a1,
+            gas_limit: 0x4c4b400,
+            gas_used: 0x646bb3,
+            timestamp: 0x6b31b39c,
+            extra_data: Bytes::from(hex::decode(extra_hex).unwrap()),
+            prev_randao: H256::from_str("0x000000000000000000000000000000000000000000000000000000000000028a").unwrap(),
+            nonce: 0,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(H256::from_str("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421").unwrap()),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(H256::zero()),
+            requests_hash: Some(H256::from_str("0x000000000000000000000002367774398f52fd5169a10e0f5b3b2577fd4d166c").unwrap()),
+            ..Default::default()
+        };
+
+        assert_eq!(header.hash(), expected_hash);
+        let parlia = Parlia::new(Arc::new(bsc_mainnet()));
+        let recovered = parlia.recover_proposer(&header).expect("recover proposer");
+        assert_eq!(recovered, expected_miner);
+
+        let att = parlia
+            .get_vote_attestation_from_header(&header, 1_000)
+            .expect("decode vote attestation")
+            .expect("present vote attestation");
+        assert_eq!(att.data.source_number, 0x875199f);
+        assert_eq!(att.data.target_number, 0x87519a0);
     }
 }

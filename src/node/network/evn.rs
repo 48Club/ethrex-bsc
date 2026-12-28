@@ -8,11 +8,11 @@ use std::{
 };
 
 use ethereum_types::{H256, U256};
-use ethrex_common::types::Block;
+use ethrex_common::types::{Block, BlockHeader};
 use ethrex_p2p::{
     rlpx::{
         connection::server::PeerConnection,
-        eth::blocks::{NewBlockHashes, NewBlockMessage},
+        eth::blocks::{BlockHeaders, GetBlockHeaders, NewBlockHashes, NewBlockMessage},
         message::Message,
     },
     types::Node,
@@ -283,5 +283,61 @@ impl BscPeerRegistry {
                 None
             }
         }
+    }
+
+    /// Requests up to `limit` contiguous headers starting at `start` (`NewToOld` when `reverse`
+    /// is `true`) directly from `preferred_peer` (falling back to another connected peer if
+    /// `preferred_peer` is unavailable), verifying hash anchoring and parent-hash linkage.
+    pub async fn request_headers_from_peer(
+        &self,
+        preferred_peer: Option<H256>,
+        start: H256,
+        limit: u64,
+        reverse: bool,
+        timeout: Duration,
+    ) -> Option<Vec<BlockHeader>> {
+        let mut candidates: Vec<ConnectedBscPeer> = Vec::new();
+        {
+            let guard = self.peers.read();
+            if let Some(pid) = preferred_peer
+                && let Some(p) = guard.get(&pid)
+            {
+                candidates.push(p.clone());
+            }
+            for p in guard.values() {
+                if Some(p.peer_id) != preferred_peer && candidates.len() < 4 {
+                    candidates.push(p.clone());
+                }
+            }
+        }
+
+        for mut peer in candidates {
+            let req = Message::GetBlockHeaders(GetBlockHeaders {
+                id: rand::random(),
+                startblock: start.into(),
+                limit,
+                skip: 0,
+                reverse,
+            });
+            if let Ok(Message::BlockHeaders(BlockHeaders { block_headers, .. })) =
+                peer.connection.outgoing_request(req, timeout).await
+                && !block_headers.is_empty()
+                && block_headers[0].hash() == start
+            {
+                let chained = block_headers.windows(2).all(|pair| {
+                    if reverse {
+                        pair[0].parent_hash == pair[1].hash()
+                            && pair[0].number == pair[1].number.saturating_add(1)
+                    } else {
+                        pair[1].parent_hash == pair[0].hash()
+                            && pair[1].number == pair[0].number.saturating_add(1)
+                    }
+                });
+                if chained {
+                    return Some(block_headers);
+                }
+            }
+        }
+        None
     }
 }
