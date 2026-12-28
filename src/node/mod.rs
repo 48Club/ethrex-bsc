@@ -233,7 +233,10 @@ impl BscNodeHandle {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let spec = &self.ctx.chain_spec;
-            let est_num = self.ctx.store.get_latest_block_number().unwrap_or(u64::MAX / 2);
+            let est_num = match self.ctx.store.get_latest_block_number().unwrap_or(0) {
+                0 => u64::MAX / 2,
+                n => n,
+            };
             let interval_ms = block_interval_ms(
                 spec.is_lorentz_active_at_timestamp(est_num, now_ts),
                 spec.is_maxwell_active_at_timestamp(est_num, now_ts),

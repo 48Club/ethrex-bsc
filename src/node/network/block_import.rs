@@ -321,6 +321,7 @@ impl BscBlockImporter {
                             .await?;
                     }
 
+                    ethrex_p2p::snap::constants::set_snap_block_time_ms(snap.block_interval);
                     effective_target = collected_desc
                         .get(SNAP_TARGET_SETTLE_LAG_BLOCKS)
                         .unwrap_or(tip_hdr)
