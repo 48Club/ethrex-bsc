@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -32,6 +33,15 @@ pub const VOTE_RATE_WINDOW: Duration = Duration::from_secs(30);
 pub const MAX_VOTES_PER_WINDOW: usize = 68 * 30;
 /// Maximum per-peer known vote hash cache size (`go-bsc` `maxKnownVotes = 5376`).
 pub const MAX_KNOWN_VOTES_PER_PEER: usize = 5_376;
+
+/// Returns `true` for loopback, RFC1918 private LAN, link-local, or IPv6 ULA addresses.
+#[inline]
+pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
 
 #[derive(Clone)]
 pub struct ConnectedBscPeer {
@@ -285,18 +295,27 @@ impl BscPeerRegistry {
         let count = count.clamp(1, MAX_REQUEST_RANGE_BLOCKS_COUNT);
         let candidates: Vec<ConnectedBscPeer> = {
             let guard = self.peers.read();
-            let mut list = Vec::with_capacity(4);
+            let mut list = Vec::with_capacity(5);
             if let Some(pid) = preferred_peer
                 && let Some(p) = guard.get(&pid)
                 && p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
             {
                 list.push(p.clone());
             }
+            // Prioritize sub-millisecond loopback / private-LAN `bsc/2` peers next.
+            for p in guard.values() {
+                if p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
+                    && is_local_or_private_ip(p.node.ip)
+                    && !list.iter().any(|c| c.peer_id == p.peer_id)
+                {
+                    list.push(p.clone());
+                }
+            }
             let others: Vec<ConnectedBscPeer> = guard
                 .values()
                 .filter(|p| {
-                    Some(p.peer_id) != preferred_peer
-                        && p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
+                    p.negotiated_bsc_version == Some(BSC_PROTO_V2 as u8)
+                        && !list.iter().any(|c| c.peer_id == p.peer_id)
                 })
                 .cloned()
                 .collect();
@@ -304,7 +323,7 @@ impl BscPeerRegistry {
                 let offset =
                     (self.next_request_id.load(Ordering::Relaxed) as usize) % others.len();
                 for idx in 0..others.len() {
-                    if list.len() >= 4 {
+                    if list.len() >= 5 {
                         break;
                     }
                     list.push(others[(offset + idx) % others.len()].clone());
@@ -316,7 +335,7 @@ impl BscPeerRegistry {
             return None;
         }
 
-        let per_peer_timeout = timeout.min(Duration::from_millis(1_200));
+        let per_peer_timeout = timeout.min(Duration::from_millis(800));
         for peer in candidates {
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
@@ -374,7 +393,14 @@ impl BscPeerRegistry {
                 candidates.push(p.clone());
             }
             for p in guard.values() {
-                if Some(p.peer_id) != preferred_peer && candidates.len() < 4 {
+                if is_local_or_private_ip(p.node.ip)
+                    && !candidates.iter().any(|c| c.peer_id == p.peer_id)
+                {
+                    candidates.push(p.clone());
+                }
+            }
+            for p in guard.values() {
+                if !candidates.iter().any(|c| c.peer_id == p.peer_id) && candidates.len() < 5 {
                     candidates.push(p.clone());
                 }
             }
