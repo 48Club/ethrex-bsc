@@ -139,6 +139,16 @@ impl BscBlockImporter {
             .is_some_and(|h| h.syncer.is_active())
     }
 
+    /// Returns `true` right after a RocksDB restart when `canonical_head` on disk lies ahead of the
+    /// persisted `state_head` (`128`-block in-memory diff window), requiring one `SyncManager`
+    /// `FullSync` pass to rebuild the extendable head state before interactive single-block imports.
+    fn needs_head_state_recovery(&self) -> bool {
+        let Ok(hdr) = self.ctx.store.try_get_latest_block_header() else {
+            return false;
+        };
+        !self.ctx.store.can_extend_block_state(&hdr).unwrap_or(true)
+    }
+
     /// Triggered when an `eth/68` peer completes handshake and reports `(best_hash, total_difficulty)`.
     pub fn on_peer_status(&self, peer_id: H256, best_hash: H256, total_difficulty: U256) {
         if best_hash.is_zero() || best_hash == self.ctx.chain_spec.genesis_hash() {
@@ -170,7 +180,7 @@ impl BscBlockImporter {
 
         let this = self.clone();
         tokio::spawn(async move {
-            if local_num == 0 || this.is_snap_pending() {
+            if local_num == 0 || this.is_snap_pending() || this.needs_head_state_recovery() {
                 if let Err(err) = this
                     .trigger_deep_sync(peer_id, best_hash, Some(total_difficulty))
                     .await
@@ -499,7 +509,7 @@ impl BscBlockImporter {
                     let Some(ev) = maybe_ev else { break; };
                     match ev {
                         ImportEvent::PeerBlock { peer_id, block } => {
-                            if self.is_snap_pending() {
+                            if self.is_snap_pending() || self.needs_head_state_recovery() {
                                 let _ = self
                                     .trigger_deep_sync(peer_id, block.header.hash(), None)
                                     .await;
@@ -530,7 +540,7 @@ impl BscBlockImporter {
                             }
                         }
                         ImportEvent::PeerHashes { peer_id, hashes } => {
-                            if self.is_snap_pending() {
+                            if self.is_snap_pending() || self.needs_head_state_recovery() {
                                 if let Some(&(hash, _)) = hashes.last() {
                                     let _ = self.trigger_deep_sync(peer_id, hash, None).await;
                                 }
@@ -611,7 +621,10 @@ impl BscBlockImporter {
         let gap = target_height.saturating_sub(local_head);
         // Cap single interactive `bsc/2` catch-up burst to `MAX_INTERACTIVE_BSC_RANGE_GAP` (1_024
         // blocks); delegate deeper gaps or active SnapSync to `SyncManager::sync_to_fcu_head`.
-        if gap > MAX_INTERACTIVE_BSC_RANGE_GAP || self.is_snap_pending() {
+        if gap > MAX_INTERACTIVE_BSC_RANGE_GAP
+            || self.is_snap_pending()
+            || self.needs_head_state_recovery()
+        {
             let _ = self
                 .trigger_deep_sync(preferred_peer, target_hash, None)
                 .await;

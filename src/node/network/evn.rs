@@ -335,7 +335,7 @@ impl BscPeerRegistry {
             return None;
         }
 
-        let per_peer_timeout = timeout.min(Duration::from_millis(800));
+        let per_peer_timeout = timeout.min(Duration::from_millis(1_600));
         for peer in candidates {
             let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
