@@ -70,7 +70,21 @@ Every single request queries a **unique SHA-256 pseudo-random address/slot never
 | Cold random `eth_call WBNB.balanceOf` (308,263 unique slots) | `c = 64` | **88,053 QPS** (`P50 0.56ms / P99 2.35ms`) | 81,355 QPS (`P50 0.59ms / P99 2.63ms`) | **1.08×** |
 | Cold random `0xca52..` `eth_getCAS20TokenInfoBatch` | `c = 64` | **130,092 QPS** (`P50 0.44ms / P99 1.41ms`) | 108,186 QPS (`P50 0.49ms / P99 1.97ms`) | **1.20×** |
 
-> **Block Execution Throughput**: During `FullSync` catch-up on post-Jenner BSC Mainnet blocks (~100–160 txs / 20–36 Mgas per 450ms block), `ethrex-bsc` executes and commits **`~10–16 blocks/s`** (`~4.5×–7×` faster than BSC's 2.22 blocks/s live block production rate). For ultra-low-latency HFT / MEV block building, [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) (`revm` + MDBX `mmap` flat state) remains faster on raw block replay, while `ethrex-bsc` provides a compact, independent Rust protocol & `LEVM` implementation with strong JSON-RPC and log-query performance.
+### 3. Steady-State Resource Footprint & Hardware Requirements (`ethrex-bsc` vs `go-bsc`)
+
+Measured over **13+ hours of continuous live `450ms` BSC Mainnet tracking (`138,000+` post-Jenner blocks)** on the same Linux host, compared against production `go-bsc` / `reth-bsc` baselines:
+
+| Metric | **`ethrex-bsc` Full Node** *(Full MPT + `stateRoot`)* | **`go-bsc` Full Node** *(`--tries-verify-mode=local`)* | `go-bsc` FastNode *(`--tries-verify-mode=none`, no trie)* | `reth-bsc` Full Node *(`--minimal` MDBX)* | `go-bsc` Archive Node *(PBSS)* |
+| --- | --- | --- | --- | --- | --- |
+| **State Trie & `stateRoot` Verification** | **✅ Full 870M-acct / 8.92B-slot MPT** | ✅ Full PBSS Trie + Snapshot | ❌ No State Trie | ✅ Flat + Hashed + Trie tables | ✅ Full State + History |
+| **Steady-State Process RSS** | **`~16.7 GiB`** *(no GC; OS page cache uses free RAM)* | `~90–100 GiB` | `~14.4 GiB` | `mmap`-backed | `~90–120 GiB` |
+| **Recommended Server RAM** | **`64 GiB`** *(128 GiB ideal)* | `128–256 GiB` | `64 GiB` | `128 GiB+` | `128–256 GiB` |
+| **Steady-State `450ms` Sync CPU** | **`~0.29` core (`28.6%`)** | `1.5–3+` cores | `~1.05` cores (`105%`) | `~0.4–0.8` core | `1.5–3+` cores |
+| **Disk Footprint** | **`~867 GiB`** *(`~894 GiB` after 17h; fits single `2 TB` NVMe)* | `~1.9+ TB` *(`3–4 TB` NVMe)* | `~586 GiB` | `~2.5–3.5+ TB` | `~13–15+ TB` |
+
+- **Lower Hardware Barrier for True Full Nodes**: A single **`8–16 core / 64 GiB RAM / 2 TB NVMe`** server comfortably runs a full `stateRoot`-verifying `ethrex-bsc` BSC Mainnet node (`~16.7 GiB` process RSS and `< 0.3` CPU core in steady state — **`3.6×` less CPU** than even a `go-bsc` FastNode that skips state-trie verification). *(Initial `5h 21m` `SnapSync` + Trie Healing bursts multi-core CPU and scales RocksDB/healing caches up to the configured `MemoryMax`.)*
+
+> **Block Execution Throughput**: During `FullSync` catch-up on post-Jenner BSC Mainnet blocks (~100–160 txs / 20–36 Mgas per 450ms block), `ethrex-bsc` executes and commits **`~10–16 blocks/s`** (`~4.5×–7×` faster than BSC's 2.22 blocks/s live block production rate). For ultra-low-latency HFT / MEV block building, [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) (`revm` + MDBX `mmap` flat state) remains faster on raw block replay, while `ethrex-bsc` provides a compact, low-resource, independent Rust `LEVM` implementation with strong JSON-RPC and log-query performance.
 
 ---
 
@@ -80,9 +94,9 @@ Every single request queries a **unique SHA-256 pseudo-random address/slot never
 
 - **OS**: Linux (`x86_64` or `aarch64`) or macOS (for development / testnet / local devnet).
 - **Hardware (BSC Mainnet)**:
-  - **CPU**: 16+ cores recommended.
-  - **Memory**: 64 GiB+ RAM recommended (128 GiB ideal so Linux page cache holds hot compressed SST blocks; **keep swap disabled** for predictable latency).
-  - **Disk**: Fast local **NVMe SSD with `>= 1.5 TB` free space** (initial Zstd-compressed `SnapSync` state is `~867 GiB`).
+  - **CPU**: `8–16+` cores (`16+` cores recommended for faster initial `5.3h` `SnapSync`; steady-state `450ms` block tracking uses only `~0.29` core).
+  - **Memory**: **`64 GiB+` RAM** (`ethrex-bsc` steady-state process RSS is only `~16.7 GiB`, vs `128–256 GiB` typically required by a `go-bsc` Full Node; `128 GiB` ideal for maximum Linux page-cache hit rate under heavy RPC load; **keep swap disabled** for predictable latency).
+  - **Disk**: Fast local **NVMe SSD with `>= 1.5–2 TB` space** (initial Zstd-compressed `SnapSync` state is `~867 GiB`, fitting comfortably on a single `2 TB` NVMe drive).
 - **Build Dependencies**:
   - Rust **`nightly`** toolchain (`rust-toolchain.toml` selects `nightly` automatically).
   - `clang`, `cmake`, `pkg-config`, `libssl-dev` (Ubuntu/Debian: `apt-get install -y build-essential clang libclang-dev cmake pkg-config libssl-dev`).
@@ -246,7 +260,7 @@ WantedBy=multi-user.target
 
 - **32 KiB Zstd RocksDB State Compression**: Enabled by default on `STATE_TRIE_NODES_CF`, `STORAGE_TRIE_NODES_CF`, and `CODES_CF`, compressing full BSC Mainnet state (870M accounts + 8.92B slots) to **`~867 GiB`** after `SnapSync` without sacrificing read throughput.
 - **`FlatKeyValue` Secondary Duplication Disabled by Default**: Upstream `ethrex` optionally builds a secondary flat key-value copy of all storage slots in the background; on BSC Mainnet's 8.92B slots that would consume an extra `~700+ GiB`. `ethrex-bsc` disables `FlatKeyValue` by default (set `ETHREX_FLATKEYVALUE=1` only if you explicitly want it on multi-TB storage).
-- **Historical State-Trie Growth**: Under `EngineType::RocksDB`, new MPT path nodes committed after the `SnapSync` pivot are appended per commit batch without historical MPT garbage collection (`~8–10 GiB/hour` under live 450ms Mainnet traffic), while the pinned RPC state window serves the latest `128` blocks. Provision sufficient NVMe headroom (`>= 1.5 TB`) and monitor disk usage on long-running Mainnet deployments.
+- **Historical State-Trie Growth**: Under `EngineType::RocksDB`, new MPT path nodes committed after the `SnapSync` pivot are appended per commit batch without historical MPT garbage collection. Once RocksDB background L0→L6 Zstd compaction reaches steady state, measured net disk growth under live `450ms` Mainnet traffic is **`~1.3 GiB/hour` (`~32 GiB/day`)**, while the pinned in-memory RPC state window serves the latest `128` blocks. Provision sufficient NVMe headroom (`>= 1.5–2 TB`) and monitor disk usage on long-running Mainnet deployments.
 
 ---
 

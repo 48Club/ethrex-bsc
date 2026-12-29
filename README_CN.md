@@ -70,7 +70,21 @@
 | 冷随机槽 `eth_call WBNB.balanceOf`（30.8 万唯一槽） | `c = 64` | **88,053 QPS** (`P50 0.56ms / P99 2.35ms`) | 81,355 QPS (`P50 0.59ms / P99 2.63ms`) | **1.08×** |
 | 冷随机 `0xca52..` `eth_getCAS20TokenInfoBatch` | `c = 64` | **130,092 QPS** (`P50 0.44ms / P99 1.41ms`) | 108,186 QPS (`P50 0.49ms / P99 1.97ms`) | **1.20×** |
 
-> **区块执行吞吐与选型说明**：在 Jenner 后的 BSC 主网重块（每 450ms 约 100–160 笔交易、20–36 Mgas）上，`ethrex-bsc` `FullSync` 执行落盘速度约为 **`10–16 blocks/s`**（约为 BSC 实时出块速率的 `4.5×–7×`）。对于极致微秒级 MEV 模拟与封块场景，[`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc)（`revm` + MDBX `mmap` 平铺表）仍是更高吞吐的选择；而 `ethrex-bsc` 提供了完全异构的纯 Rust `LEVM` 客户端多样性、极简代码库以及优异的 `eth_getLogs` / 收据 / RPC 服务性能。
+### 3. 稳态资源占用与服务器硬件门槛对比（`ethrex-bsc` vs `go-bsc`）
+
+在连续跟踪 BSC 主网 `450ms` 实时出块 **13 小时+（累计实时导入 `13.8 万+` 个区块）** 的实测基础上，横向对比各类 BSC 主网节点的资源需求：
+
+| 指标维度 | **`ethrex-bsc` Full Node** *（带完整 MPT 状态树）* | **`go-bsc` Full Node** *（`--tries-verify-mode=local`）* | `go-bsc` FastNode *（`--tries-verify-mode=none`，无 Trie）* | `reth-bsc` Full Node *（`--minimal` MDBX）* | `go-bsc` Archive Node *（PBSS 归档）* |
+| --- | --- | --- | --- | --- | --- |
+| **完整状态树与逐块 `stateRoot` 校验** | **✅ 完整 8.7 亿账户 / 89.2 亿槽 MPT** | ✅ 完整 PBSS Trie + Snapshot | ❌ 无状态树校验 | ✅ 平铺表 + Hashed + Trie 表 | ✅ 全量状态 + 历史状态索引 |
+| **稳态进程常驻内存 (RSS)** | **`~16.7 GiB`** *（无 GC；空闲内存由内核 Page Cache 弹性缓存 SST）* | `~90–100 GiB` | `~14.4 GiB` | `mmap` 映射为主 | `~90–120 GiB` |
+| **推荐服务器内存** | **`64 GiB` 即可流畅运行** *(128 GiB 更佳)* | `128–256 GiB` | `64 GiB` | `128 GiB+` | `128–256 GiB` |
+| **稳态 `450ms` 实时追块 CPU** | **`~0.29` 核 (`28.6%`)** | `1.5–3+` 核 | `~1.05` 核 (`105%`) | `~0.4–0.8` 核 | `1.5–3+` 核 |
+| **磁盘占用** | **`~867 GiB`** *（跑 17h 后约 `894 GiB`，单盘 `2 TB` NVMe 够用）* | `~1.9+ TB` 起 *（需 `3–4 TB` NVMe）* | `~586 GiB` | `~2.5–3.5+ TB` | `~13–15+ TB` |
+
+- **显著降低全节点硬件门槛**：一台常规 **`8–16 核 / 64 GiB 内存 / 单块 2 TB NVMe`** 服务器即可稳定运行带完整 `stateRoot` 校验的 `ethrex-bsc` BSC 主网全节点（稳态仅占 **`~16.7 GiB` RSS** 与 **不到 `0.3` 个 CPU 核**，甚至比同机**关闭状态树校验**的 `go-bsc` FastNode `1.05` 核还要省 **`3.6×` CPU**）。*（注：首次 `5 小时 21 分钟` `SnapSync` 建树与 Healing 阶段会并发吃满多核 CPU，并按系统内存或 `MemoryMax` 自动缩放缓存。）*
+
+> **区块执行吞吐与选型说明**：在 Jenner 后的 BSC 主网重块（每 450ms 约 100–160 笔交易、20–36 Mgas）上，`ethrex-bsc` `FullSync` 执行落盘速度约为 **`10–16 blocks/s`**（约为 BSC 实时出块速率的 `4.5×–7×`）。对于极致微秒级 MEV 模拟与封块场景，[`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc)（`revm` + MDBX `mmap` 平铺表）仍是更高吞吐的选择；而 `ethrex-bsc` 提供了低资源门槛、完全异构的纯 Rust `LEVM` 客户端多样性、极简代码库以及优异的 `eth_getLogs` / 收据 / RPC 服务性能。
 
 ---
 
@@ -80,9 +94,9 @@
 
 - **操作系统**：Linux (`x86_64` / `aarch64`) 或 macOS（开发 / 测试网 / 本地 Devnet）。
 - **BSC 主网推荐配置**：
-  - **CPU**：建议 16 核以上；
-  - **内存**：建议 64 GiB 以上（128 GiB 更佳，便于系统 Page Cache 缓存高频压缩 SST 块；生产环境建议关闭 Swap）；
-  - **磁盘**：本地高速 **NVMe SSD，可用空间 `>= 1.5 TB`**（`SnapSync` 完成后初始 Zstd 状态库约 `867 GiB`）。
+  - **CPU**：`8–16+` 核（推荐 16 核以上以加速首次 `5.3 小时` `SnapSync` 并发建树；追平后稳态 `450ms` 实时追块仅占 `~0.29` 核）；
+  - **内存**：**`64 GiB` 以上即可流畅运行**（稳态进程常驻内存 RSS 仅 `~16.7 GiB`，显著低于 `go-bsc` Full Node 所需的 `128–256 GiB`；高并发 RPC 场景推荐 `128 GiB` 以便系统 Page Cache 缓存更多压缩 SST 块；生产环境建议关闭 Swap）；
+  - **磁盘**：本地高速 **NVMe SSD，容量 `>= 1.5–2 TB`**（`SnapSync` 完成后初始 Zstd 状态库约 `867 GiB`，单块 `2 TB` NVMe 即可容纳）。
 - **编译依赖**：
   - Rust **`nightly`** 工具链（仓库内 `rust-toolchain.toml` 会自动选择 `nightly`）；
   - 系统库：`clang`、`cmake`、`pkg-config`、`libssl-dev`（Ubuntu/Debian：`apt-get install -y build-essential clang libclang-dev cmake pkg-config libssl-dev`）。
@@ -230,7 +244,7 @@ WantedBy=multi-user.target
 
 - **默认开启 32 KiB Zstd 状态压缩**：对账户状态树、存储状态树与合约字节码列族默认启用 Zstd 压缩，主网 8.70 亿账户 + 89.2 亿存储槽初始状态仅约 **`867 GiB`**，同时借助高密度 OS Page Cache 保持优异读取性能。
 - **默认关闭 `FlatKeyValue` 二级冗余表**：上游 `ethrex` 默认会在后台把全部存储槽再平铺复制一份，在 BSC 主网上会额外消耗 `700+ GiB` 空间；`ethrex-bsc` 默认已关闭该冗余任务（如在多 TB 磁盘上确需开启，可设环境变量 `ETHREX_FLATKEYVALUE=1`）。
-- **历史状态树节点增长提示**：当前 RocksDB MPT 模式在 `SnapSync` 之后提交新区块时按批次追加新状态树路径节点、暂未做历史旧 MPT 节点在线裁剪（主网 450ms 实时流量下约增长 `8–10 GiB/小时`，RPC 状态窗口默认固定保留最近 `128` 块）。长期运行主网节点请预留 `>= 1.5 TB` NVMe 空间并配置磁盘监控。
+- **历史状态树节点增长提示**：当前 RocksDB MPT 模式在 `SnapSync` 之后提交新区块时按批次追加新状态树路径节点、暂未做历史旧 MPT 节点在线裁剪。在 RocksDB 后台 L0→L6 Zstd 压缩合并进入稳态后，主网 `450ms` 实时流量下实测净磁盘增速约为 **`~1.3 GiB/小时`（约 `32 GiB/天`）**，内存 RPC 状态窗口默认固定保留最近 `128` 块。长期运行主网节点请预留 `>= 1.5–2 TB` NVMe 空间并配置磁盘监控。
 
 ---
 
