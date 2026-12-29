@@ -27,19 +27,26 @@ pub mod pq;
 pub mod tendermint;
 pub mod tm_secp256k1;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
-use ethereum_types::{Address, H160};
+use ethereum_types::{Address, H160, H256};
+use ethrex_common::types::{BlockHeader, Transaction};
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_levm::errors::{ExceptionalHalt, PrecompileError, VMError};
+use ethrex_levm::{
+    Environment,
+    errors::{ExceptionalHalt, InternalError, PrecompileError, VMError},
+};
 use ethrex_vm::{
     CustomPrecompiles, StatefulPrecompileHost, StatefulPrecompileInput, StatefulPrecompileOutcome,
 };
 
 use crate::{
     chainspec::BscChainSpec,
+    consensus::parlia::util::calculate_millisecond_timestamp,
+    evm::{blacklist, executor::bsc_opcode_44_prev_randao},
     hardforks::{BscHardfork, bsc::active_bsc_hardfork_at},
+    system_contracts::{SYSTEM_ADDRESS, is_system_transaction},
 };
 
 use self::compat::{PrecompileFn, into_levm_result};
@@ -68,6 +75,8 @@ pub const HABER_P256VERIFY_GAS: u64 = 3_450;
 /// Fork-resolved BSC custom precompile set for a specific block header.
 #[derive(Debug, Clone)]
 pub struct BscCustomPrecompiles {
+    chain_spec: Option<Arc<BscChainSpec>>,
+    explicit_prev_randao: Option<H256>,
     spec: BscHardfork,
     milli_timestamp: u64,
     timestamp_secs: u64,
@@ -84,6 +93,21 @@ impl BscCustomPrecompiles {
     ) -> Self {
         let spec = active_bsc_hardfork_at(chain_spec, timestamp_secs, block_number);
         Self::new(spec, timestamp_secs, milli_timestamp)
+    }
+
+    /// Like [`Self::for_block`], retaining `Arc<BscChainSpec>` so RPC simulation/tracing paths
+    /// (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `debug_trace*`, `eth_simulateV1`)
+    /// dynamically re-resolve forks, `0x70` `MILLI_TIMESTAMP`, and BSC `Environment` rules against
+    /// any target historical or block-overridden header.
+    pub fn for_chain_block(
+        chain_spec: Arc<BscChainSpec>,
+        block_number: u64,
+        timestamp_secs: u64,
+        milli_timestamp: u64,
+    ) -> Self {
+        let mut out = Self::for_block(&chain_spec, block_number, timestamp_secs, milli_timestamp);
+        out.chain_spec = Some(chain_spec);
+        out
     }
 
     pub fn new(spec: BscHardfork, timestamp_secs: u64, milli_timestamp: u64) -> Self {
@@ -113,6 +137,8 @@ impl BscCustomPrecompiles {
         }
 
         Self {
+            chain_spec: None,
+            explicit_prev_randao: None,
             spec,
             milli_timestamp,
             timestamp_secs,
@@ -288,6 +314,69 @@ impl CustomPrecompiles for BscCustomPrecompiles {
             return None;
         }
         cas20::execute_cas20_stateful(input, host)
+    }
+
+    fn for_header(&self, header: &BlockHeader) -> Option<Arc<dyn CustomPrecompiles>> {
+        let chain_spec = self.chain_spec.as_ref()?;
+        let ms = calculate_millisecond_timestamp(header);
+        let mut next = Self::for_chain_block(
+            chain_spec.clone(),
+            header.number,
+            header.timestamp,
+            ms,
+        );
+        next.explicit_prev_randao = self.explicit_prev_randao;
+        Some(Arc::new(next))
+    }
+
+    fn with_explicit_prev_randao(
+        &self,
+        prev_randao: Option<H256>,
+    ) -> Option<Arc<dyn CustomPrecompiles>> {
+        let mut cloned = self.clone();
+        cloned.explicit_prev_randao = prev_randao;
+        Some(Arc::new(cloned))
+    }
+
+    fn configure_environment(
+        &self,
+        env: &mut Environment,
+        header: &BlockHeader,
+        tx: Option<&Transaction>,
+        tx_to: Option<Address>,
+        is_onchain_replay: bool,
+    ) -> Result<(), VMError> {
+        let is_nano = match &self.chain_spec {
+            Some(spec) => spec.is_nano_active_at_block(header.number),
+            None => self.spec >= BscHardfork::Nano,
+        };
+        env.fee_sink_override = Some(SYSTEM_ADDRESS);
+        env.prev_randao = Some(
+            self.explicit_prev_randao
+                .unwrap_or_else(|| bsc_opcode_44_prev_randao(header.difficulty)),
+        );
+        env.eip7702_skip_authority = is_nano.then_some(blacklist::is_blacklisted);
+
+        if is_onchain_replay
+            && let Some(onchain_tx) = tx
+            && is_system_transaction(onchain_tx, env.origin, header.coinbase)
+        {
+            env.is_bsc_system_tx = true;
+            env.prohibit_coinbase_execution = false;
+            return Ok(());
+        }
+
+        // Matches `go-bsc v1.8.3` `EVM.Run` (`ErrCoinbaseAsContract`) and `StateTransition`
+        // (`NanoBlackList` sender/recipient check).
+        env.prohibit_coinbase_execution = true;
+        if !is_onchain_replay
+            && is_nano
+            && (blacklist::is_blacklisted(&env.origin)
+                || tx_to.is_some_and(|to| blacklist::is_blacklisted(&to)))
+        {
+            return Err(InternalError::Custom("block blacklist account".to_string()).into());
+        }
+        Ok(())
     }
 }
 

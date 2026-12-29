@@ -375,11 +375,19 @@ async fn test_e2e_posa_mining_fee_distribution_precompiles_verifier_and_rpc() {
     assert_eq!(blk2_res["result"]["totalDifficulty"], json!("0x5")); // 1 + 2 + 2 = 5
     assert_eq!(blk2_res["result"]["transactions"].as_array().unwrap().len(), 3);
 
-    // `eth_getHeaderByNumber("0x4")` and `eth_getFinalizedBlock(2, false)`
+    // `eth_getHeaderByNumber("0x4")` and `eth_getFinalizedBlock` (`go-bsc` range `[1, len(vals)]` / `[-3, -1]`)
     let hdr4_res = rpc_post(rpc_addr, "eth_getHeaderByNumber", json!(["0x4"])).await;
     assert_eq!(hdr4_res["result"]["hash"], json!(format!("{:#x}", b4.header.hash())));
-    let fin_blk_res = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([2, false])).await;
-    assert_eq!(fin_blk_res["result"]["number"], json!("0x3")); // 5 - 2 = 3
+    let fin_err_res = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([2, false])).await;
+    assert!(
+        fin_err_res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("neither within the range [1,1] nor the range [-3,-1]"),
+        "expected go-bsc validator range error, got: {fin_err_res}"
+    );
+    let fin_blk_res = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([-2, false])).await;
+    assert_eq!(fin_blk_res["result"]["number"], json!("0x5"));
 
     // `parlia_getValidators`, `parlia_getSnapshot`, `parlia_getJustifiedNumberAndHash`, `parlia_getFinalizedNumberAndHash`
     let vals_res = rpc_post(rpc_addr, "parlia_getValidators", json!(["latest"])).await;

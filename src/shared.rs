@@ -12,6 +12,7 @@ use std::{
 use bytes::Bytes;
 use ethereum_types::{Address, H256, U256};
 use ethrex_blockchain::Blockchain;
+use ethrex_common::types::BlockHeader;
 use ethrex_storage::Store;
 use parking_lot::RwLock;
 
@@ -20,6 +21,10 @@ use crate::{
     consensus::parlia::{BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VotePool},
     evm::BscBlockExecutor,
 };
+
+/// Callback notified whenever a new canonical head header is committed (used to feed WebSocket
+/// `eth_subscribe("newHeads" / "logs")`).
+pub type HeadNotifier = Arc<dyn Fn(BlockHeader) + Send + Sync>;
 
 /// Live mutable configuration for the local PoSA miner, controllable via CLI flags and `miner_*` RPCs.
 #[derive(Debug)]
@@ -134,6 +139,17 @@ impl EvnConfig {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct HeadNotifierSlot(Arc<RwLock<Option<HeadNotifier>>>);
+
+impl std::fmt::Debug for HeadNotifierSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeadNotifierSlot")
+            .field(&self.0.read().is_some())
+            .finish()
+    }
+}
+
 /// Central shared context for a running `ethrex-bsc` node instance.
 #[derive(Debug, Clone)]
 pub struct BscNodeContext {
@@ -150,6 +166,7 @@ pub struct BscNodeContext {
     pub evn: Arc<EvnConfig>,
     /// Global async mutex serializing fork-choice updates (`apply_fork_choice`) across P2P import and local miner.
     pub forkchoice_lock: Arc<tokio::sync::Mutex<()>>,
+    head_notifier: HeadNotifierSlot,
 }
 
 impl BscNodeContext {
@@ -180,6 +197,18 @@ impl BscNodeContext {
             mining,
             evn,
             forkchoice_lock: Arc::new(tokio::sync::Mutex::new(())),
+            head_notifier: HeadNotifierSlot::default(),
+        }
+    }
+
+    pub fn set_head_notifier(&self, notifier: HeadNotifier) {
+        *self.head_notifier.0.write() = Some(notifier);
+    }
+
+    pub fn notify_new_head(&self, header: BlockHeader) {
+        let maybe_cb = self.head_notifier.0.read().clone();
+        if let Some(cb) = maybe_cb {
+            cb(header);
         }
     }
 }

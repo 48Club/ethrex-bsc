@@ -1,13 +1,14 @@
 //! `ethrex-bsc` command-line interface (`clap`) modeled after `ethrex` and `reth-bsc`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{Read, Write},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     str::FromStr,
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -16,6 +17,7 @@ use ethereum_types::{Address, H256, U256};
 use ethrex_common::types::Block;
 use ethrex_p2p::{sync::SyncMode, types::Node};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_rpc::RpcNamespace;
 
 use crate::{
     chainspec::{BscChainSpec, parser::chain_value_parser},
@@ -24,6 +26,11 @@ use crate::{
         BscNodeConfig, BscNodeHandle,
         miner::MinerSigner,
         network::DEFAULT_BSC_P2P_PORT,
+    },
+    rpc::gpo::{
+        BscGpoConfig, DEFAULT_BSC_MIN_GAS_PRICE_WEI, DEFAULT_GPO_BLOCKS,
+        DEFAULT_GPO_IGNORE_PRICE_WEI, DEFAULT_GPO_MAX_PRICE_WEI, DEFAULT_GPO_ORACLE_THRESHOLD,
+        DEFAULT_GPO_PERCENTILE,
     },
     shared::EvnConfig,
 };
@@ -85,6 +92,16 @@ pub struct NodeOpts {
     #[arg(long = "http.port", default_value_t = 8545)]
     pub http_port: u16,
 
+    /// Comma-separated JSON-RPC APIs offered over the HTTP-RPC interface
+    /// (`eth`, `net`, `web3`, `txpool`, `debug`, `admin`, `parlia`, `miner`).
+    #[arg(long = "http.api", default_value = "eth,net,web3", value_delimiter = ',')]
+    pub http_api: Vec<String>,
+
+    /// Comma-separated `Origin` list from which cross-domain HTTP-RPC requests are accepted
+    /// (e.g. `*` or `https://bscscan.com`).
+    #[arg(long = "http.corsdomain", value_delimiter = ',')]
+    pub http_corsdomain: Vec<String>,
+
     /// Enable WebSocket JSON-RPC server.
     #[arg(long = "ws.enabled", alias = "ws", default_value_t = false)]
     pub ws_enabled: bool,
@@ -96,6 +113,62 @@ pub struct NodeOpts {
     /// WebSocket JSON-RPC listen port.
     #[arg(long = "ws.port", default_value_t = 8546)]
     pub ws_port: u16,
+
+    /// Comma-separated JSON-RPC APIs offered over the WebSocket-RPC interface.
+    #[arg(long = "ws.api", default_value = "eth,net,web3", value_delimiter = ',')]
+    pub ws_api: Vec<String>,
+
+    /// Global gas cap for `eth_call`, `eth_estimateGas`, `eth_createAccessList`, and `eth_simulateV1`
+    /// (`0` = no cap; matches `go-bsc` `RPCGasCap = 50_000_000`).
+    #[arg(long = "rpc.gascap", default_value_t = 50_000_000)]
+    pub rpc_gascap: u64,
+
+    /// Timeout for EVM calls/traces (`5s` or integer seconds; matches `go-bsc` `RPCEVMTimeout = 5s`).
+    #[arg(long = "rpc.evmtimeout", default_value = "5s")]
+    pub rpc_evmtimeout: String,
+
+    /// Global transaction fee cap (in BNB) for `eth_sendRawTransaction` (`0` = no cap; matches
+    /// `go-bsc` `RPCTxFeeCap = 1` BNB).
+    #[arg(long = "rpc.txfeecap", default_value_t = 1.0)]
+    pub rpc_txfeecap: f64,
+
+    /// Allow unprotected (pre-EIP-155) transactions to be submitted via `eth_sendRawTransaction`.
+    #[arg(long = "rpc.allow-unprotected-txs", default_value_t = false)]
+    pub rpc_allow_unprotected_txs: bool,
+
+    /// Maximum block range (`toBlock - fromBlock`) allowed in `eth_getLogs` / filter queries
+    /// (`0` = no limit; matches `go-bsc` `RangeLimit = 5000`).
+    #[arg(long = "rpc.max-blocks-per-filter", default_value_t = 5_000)]
+    pub rpc_max_blocks_per_filter: u64,
+
+    /// Maximum number of log entries returned by a single `eth_getLogs` response (`0` = no limit).
+    #[arg(long = "rpc.max-logs-per-response", default_value_t = 20_000)]
+    pub rpc_max_logs_per_response: u64,
+
+    /// Minimum transaction priority-fee/gas-price floor (in wei) enforced by the mempool
+    /// (matches `go-bsc` `--txpool.pricelimit`, default `1` wei).
+    #[arg(long = "txpool.pricelimit", default_value_t = 1)]
+    pub txpool_pricelimit: u64,
+
+    /// Number of recent blocks sampled by the GasPrice Oracle (`FullNodeGPO.Blocks = 20`).
+    #[arg(long = "gpo.blocks", default_value_t = DEFAULT_GPO_BLOCKS)]
+    pub gpo_blocks: usize,
+
+    /// Suggested gas price percentile of sampled transactions (`FullNodeGPO.Percentile = 60`).
+    #[arg(long = "gpo.percentile", default_value_t = DEFAULT_GPO_PERCENTILE)]
+    pub gpo_percentile: usize,
+
+    /// Maximum gas price (in wei) recommended by the GasPrice Oracle (`FullNodeGPO.MaxPrice = 100 Gwei`).
+    #[arg(long = "gpo.maxprice", default_value_t = DEFAULT_GPO_MAX_PRICE_WEI)]
+    pub gpo_maxprice: u64,
+
+    /// Minimum transaction tip (in wei) sampled by the GasPrice Oracle (`FullNodeGPO.IgnorePrice = 4 wei`).
+    #[arg(long = "gpo.ignoreprice", default_value_t = DEFAULT_GPO_IGNORE_PRICE_WEI)]
+    pub gpo_ignoreprice: u64,
+
+    /// Minimum sampled transaction count required before overriding `defaultPrice` (`FullNodeGPO.OracleThreshold = 1000`).
+    #[arg(long = "gpo.threshold", default_value_t = DEFAULT_GPO_ORACLE_THRESHOLD)]
+    pub gpo_threshold: usize,
 
     /// Engine AuthRPC listen address.
     #[arg(long = "authrpc.addr", default_value = "127.0.0.1")]
@@ -342,6 +415,31 @@ impl NodeOpts {
         } else {
             self.mining_gas_limit
         };
+        let http_api = parse_rpc_namespaces(&self.http_api, "--http.api")?;
+        let ws_api = parse_rpc_namespaces(&self.ws_api, "--ws.api")?;
+        let rpc_evm_timeout = parse_duration_arg(&self.rpc_evmtimeout, "--rpc.evmtimeout")?;
+        let rpc_tx_fee_cap_wei = bnb_float_to_wei_opt(self.rpc_txfeecap)?;
+        let gpo_default_price = if self.mining_gas_price == 0 {
+            U256::from(DEFAULT_BSC_MIN_GAS_PRICE_WEI)
+        } else {
+            U256::from(self.mining_gas_price)
+        };
+        let gpo = BscGpoConfig {
+            blocks: self.gpo_blocks,
+            percentile: self.gpo_percentile,
+            max_price: U256::from(self.gpo_maxprice),
+            ignore_price: U256::from(self.gpo_ignoreprice),
+            oracle_threshold: self.gpo_threshold,
+            default_price: gpo_default_price,
+        }
+        .sanitized();
+        let http_cors_domains = (!self.http_corsdomain.is_empty()).then(|| {
+            self.http_corsdomain
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
 
         Ok(BscNodeConfig {
             chain_spec,
@@ -349,11 +447,22 @@ impl NodeOpts {
             in_memory,
             syncmode: self.syncmode.into(),
             http_addr: SocketAddr::new(self.http_addr, self.http_port),
+            http_api,
+            http_cors_domains,
             ws_addr: self
                 .ws_enabled
                 .then(|| SocketAddr::new(self.ws_addr, self.ws_port)),
+            ws_api,
             authrpc_addr: SocketAddr::new(self.authrpc_addr, self.authrpc_port),
             jwt_secret,
+            rpc_gas_cap: self.rpc_gascap,
+            rpc_evm_timeout,
+            rpc_tx_fee_cap_wei,
+            rpc_allow_unprotected_txs: self.rpc_allow_unprotected_txs,
+            rpc_max_blocks_per_filter: self.rpc_max_blocks_per_filter,
+            rpc_max_logs_per_response: self.rpc_max_logs_per_response,
+            txpool_price_limit: self.txpool_pricelimit,
+            gpo,
             p2p_enabled,
             p2p_addr: self.p2p_addr,
             p2p_port: self.p2p_port,
@@ -372,6 +481,70 @@ impl NodeOpts {
             evn,
         })
     }
+}
+
+pub fn parse_rpc_namespaces(
+    items: &[String],
+    flag_name: &str,
+) -> eyre::Result<HashSet<RpcNamespace>> {
+    let mut set = HashSet::new();
+    for raw in items {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "rpc" {
+            // `rpc` (`rpc_modules`) is built-in and always enabled on HTTP/WS endpoints.
+            continue;
+        }
+        let ns = RpcNamespace::from_prefix(&lower).ok_or_else(|| {
+            eyre::eyre!(
+                "unknown RPC namespace '{raw}' in {flag_name} (valid: eth, net, web3, txpool, debug, admin, parlia, miner, rpc)"
+            )
+        })?;
+        if ns == RpcNamespace::Engine {
+            return Err(eyre::eyre!(
+                "the 'engine' namespace cannot be served on public {flag_name}; use AuthRPC (--authrpc.port)"
+            ));
+        }
+        set.insert(ns);
+    }
+    Ok(set)
+}
+
+fn parse_duration_arg(raw: &str, flag_name: &str) -> eyre::Result<Duration> {
+    let trimmed = raw.trim();
+    if let Some(ms_str) = trimmed.strip_suffix("ms") {
+        let ms: u64 = ms_str
+            .trim()
+            .parse()
+            .map_err(|e| eyre::eyre!("invalid duration '{raw}' in {flag_name}: {e}"))?;
+        return Ok(Duration::from_millis(ms));
+    }
+    if let Some(sec_str) = trimmed.strip_suffix('s') {
+        let secs: u64 = sec_str
+            .trim()
+            .parse()
+            .map_err(|e| eyre::eyre!("invalid duration '{raw}' in {flag_name}: {e}"))?;
+        return Ok(Duration::from_secs(secs));
+    }
+    let secs: u64 = trimmed
+        .parse()
+        .map_err(|e| eyre::eyre!("invalid duration '{raw}' in {flag_name}: {e}"))?;
+    Ok(Duration::from_secs(secs))
+}
+
+fn bnb_float_to_wei_opt(cap_bnb: f64) -> eyre::Result<Option<U256>> {
+    if !cap_bnb.is_finite() || cap_bnb < 0.0 {
+        return Err(eyre::eyre!(
+            "invalid --rpc.txfeecap {cap_bnb}: must be finite and >= 0"
+        ));
+    }
+    if cap_bnb == 0.0 {
+        return Ok(None);
+    }
+    let wei_f = cap_bnb * 1e18_f64;
+    if wei_f >= (u128::MAX as f64) {
+        return Ok(Some(U256::MAX));
+    }
+    Ok(Some(U256::from(wei_f.round() as u128)))
 }
 
 /// Executes the parsed [`Cli`] command.

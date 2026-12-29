@@ -1310,20 +1310,65 @@ impl SystemTxExecCtx<'_, '_> {
     }
 }
 
+/// Maximum allowed big-endian `prevRandao` override on BSC (`MaxBSCMilliRemainder = 1000` in `go-bsc`).
+pub const MAX_BSC_MILLI_REMAINDER: u64 = 1_000;
+/// Default `go-bsc` `--rpc.txfeecap` (`1.0` BNB = `10^18` wei).
+pub const DEFAULT_RPC_TX_FEE_CAP_WEI: u128 = 1_000_000_000_000_000_000;
+
 /// [`ethrex_blockchain::ChainExtension`] implementation wiring Parlia validation, BSC precompiles,
-/// and 3-phase system contract execution into `ethrex_blockchain::Blockchain`.
+/// RPC override/fee/mempool rules, and 3-phase system contract execution into `ethrex_blockchain::Blockchain`.
 #[derive(Debug, Clone)]
 pub struct BscChainExtension {
     executor: Arc<BscBlockExecutor>,
+    rpc_tx_fee_cap_wei: Option<U256>,
+    allow_unprotected_txs: bool,
 }
 
 impl BscChainExtension {
     pub fn new(executor: Arc<BscBlockExecutor>) -> Self {
-        Self { executor }
+        Self::with_rpc_policy(
+            executor,
+            Some(U256::from(DEFAULT_RPC_TX_FEE_CAP_WEI)),
+            false,
+        )
+    }
+
+    pub fn with_rpc_policy(
+        executor: Arc<BscBlockExecutor>,
+        rpc_tx_fee_cap_wei: Option<U256>,
+        allow_unprotected_txs: bool,
+    ) -> Self {
+        Self {
+            executor,
+            rpc_tx_fee_cap_wei: rpc_tx_fee_cap_wei.filter(|c| !c.is_zero()),
+            allow_unprotected_txs,
+        }
     }
 
     pub fn executor(&self) -> &Arc<BscBlockExecutor> {
         &self.executor
+    }
+}
+
+fn format_ether_2dp(wei: U256) -> String {
+    let one_ether = U256::from(1_000_000_000_000_000_000u64);
+    let centi_ether = U256::from(10_000_000_000_000_000u64);
+    let whole = wei / one_ether;
+    let frac = ((wei % one_ether) + (centi_ether / 2)) / centi_ether;
+    if frac >= U256::from(100u64) {
+        format!("{}.00", whole + 1)
+    } else {
+        format!("{whole}.{:02}", frac.low_u64())
+    }
+}
+
+fn is_eip155_protected(tx: &Transaction) -> bool {
+    match tx {
+        Transaction::LegacyTransaction(legacy) => {
+            let v = legacy.v;
+            v != U256::from(27u64) && v != U256::from(28u64) && !v.is_zero() && v != U256::one()
+        }
+        _ => true,
     }
 }
 
@@ -1369,12 +1414,172 @@ impl ChainExtension for BscChainExtension {
             .flatten()
             .map(|h| (h.timestamp, calculate_millisecond_timestamp(&h)))
             .unwrap_or((self.executor.chain_spec().genesis.timestamp, 0));
-        evm.db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
-            self.executor.chain_spec(),
+        evm.db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_chain_block(
+            self.executor.chain_spec().clone(),
             latest_num,
             ts,
             ms,
         )));
+    }
+
+    fn apply_block_overrides(
+        &self,
+        header: &mut BlockHeader,
+        has_time_override: bool,
+        explicit_prev_randao: Option<H256>,
+    ) -> Result<(), String> {
+        if let Some(randao) = explicit_prev_randao {
+            let val = U256::from_big_endian(randao.as_bytes());
+            if val >= U256::from(MAX_BSC_MILLI_REMAINDER) {
+                return Err(format!(
+                    "block override \"prevRandao\" on BSC must be less than {MAX_BSC_MILLI_REMAINDER}, got {val}"
+                ));
+            }
+            let remainder = val.low_u64();
+            if header
+                .timestamp
+                .checked_mul(1_000)
+                .and_then(|ms| ms.checked_add(remainder))
+                .is_none()
+            {
+                return Err(format!(
+                    "block override milliTimestamp overflow: time={}, remainder={remainder}",
+                    header.timestamp
+                ));
+            }
+            let mut mix = [0u8; 32];
+            mix[24..32].copy_from_slice(&remainder.to_be_bytes());
+            header.prev_randao = H256::from(mix);
+            header.hash = Default::default();
+        } else if has_time_override {
+            if header.timestamp.checked_mul(1_000).is_none() {
+                return Err(format!(
+                    "block override milliTimestamp overflow: time={}",
+                    header.timestamp
+                ));
+            }
+            // Matches `go-bsc` `BlockOverrides.Apply` / `MakeHeader`: overriding `Time` without
+            // `PrevRandao` resets `MixDigest` so `MilliTimestamp = Time * 1000`.
+            header.prev_randao = H256::zero();
+            header.hash = Default::default();
+        }
+        Ok(())
+    }
+
+    fn is_custom_precompile(&self, address: &Address, header: &BlockHeader) -> Option<bool> {
+        use ethrex_vm::CustomPrecompiles;
+        BscCustomPrecompiles::for_block(
+            self.executor.chain_spec(),
+            header.number,
+            header.timestamp,
+            calculate_millisecond_timestamp(header),
+        )
+        .is_precompile(address)
+    }
+
+    fn calc_next_base_fee(
+        &self,
+        _parent: &BlockHeader,
+        _chain_config: &ethrex_common::types::ChainConfig,
+        _gas_ceil: u64,
+    ) -> Option<u64> {
+        // `go-bsc` `eip1559.CalcBaseFee` always returns `0` when `config.IsInBSC()`.
+        Some(0)
+    }
+
+    fn calc_next_excess_blob_gas(
+        &self,
+        parent: &BlockHeader,
+        child_timestamp: u64,
+        _chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Option<u64> {
+        crate::consensus::eip4844::next_block_excess_blob_gas_with_mendel(
+            self.executor.chain_spec(),
+            parent.number,
+            parent.timestamp,
+            parent.excess_blob_gas,
+            parent.blob_gas_used,
+            parent.number.saturating_add(1),
+            child_timestamp,
+        )
+    }
+
+    fn default_simulated_difficulty(&self, parent: &BlockHeader) -> Option<U256> {
+        Some(if parent.difficulty.is_zero() {
+            DIFF_INTURN
+        } else {
+            parent.difficulty
+        })
+    }
+
+    fn validate_mempool_transaction(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        head_header: &BlockHeader,
+    ) -> Result<(), String> {
+        let tx_to = match tx.to() {
+            TxKind::Call(a) => Some(a),
+            TxKind::Create => None,
+        };
+        if self
+            .executor
+            .chain_spec()
+            .is_nano_active_at_block(head_header.number)
+            && (blacklist::is_blacklisted(&sender)
+                || tx_to.is_some_and(|to| blacklist::is_blacklisted(&to)))
+        {
+            return Err("sender or to in black list".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_rpc_transaction(&self, tx: &Transaction) -> Result<(), String> {
+        if let Some(cap) = self.rpc_tx_fee_cap_wei {
+            let fee = tx.gas_fee_cap().saturating_mul(U256::from(tx.gas_limit()));
+            if fee > cap {
+                return Err(format!(
+                    "tx fee ({} ether) exceeds the configured cap ({} ether)",
+                    format_ether_2dp(fee),
+                    format_ether_2dp(cap)
+                ));
+            }
+        }
+        if !self.allow_unprotected_txs && !is_eip155_protected(tx) {
+            return Err(
+                "only replay-protected (EIP-155) transactions allowed over RPC".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn rpc_header_extras(
+        &self,
+        header: &BlockHeader,
+        block_hash: H256,
+        store: &Store,
+    ) -> (Option<U256>, Option<u64>) {
+        let td = store
+            .get_block_total_difficulty(block_hash)
+            .ok()
+            .flatten()
+            .or(Some(header.difficulty));
+        let ms = Some(calculate_millisecond_timestamp(header));
+        (td, ms)
+    }
+
+    fn simulated_header_extras(
+        &self,
+        header: &BlockHeader,
+        parent_total_difficulty: Option<U256>,
+    ) -> (Option<U256>, Option<u64>) {
+        let td = Some(
+            parent_total_difficulty
+                .unwrap_or_default()
+                .saturating_add(header.difficulty),
+        );
+        let ms = Some(calculate_millisecond_timestamp(header));
+        (td, ms)
     }
 }
 

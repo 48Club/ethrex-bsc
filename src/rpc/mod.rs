@@ -1,19 +1,24 @@
 //! BSC JSON-RPC handler (`BscRpcHandler`) implementing [`ethrex_rpc::CustomRpcHandler`].
 
 pub mod eth_ext;
+pub mod gpo;
 pub mod miner;
 pub mod parlia;
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
-use ethrex_rpc::{CustomRpcHandler, RpcApiContext, RpcErr, utils::RpcRequest};
-use serde_json::Value;
+use ethrex_rpc::{CustomRpcHandler, RpcApiContext, RpcErr, RpcNamespace, utils::RpcRequest};
+use serde_json::{Value, json};
 
 use crate::shared::BscNodeContext;
 
-use self::eth_ext::{
-    Cas20InfoCache, handle_get_cas20_token_info_batch_raw, handle_get_cas20_token_info_raw,
+use self::{
+    eth_ext::{
+        Cas20InfoCache, handle_get_cas20_token_info_batch_raw, handle_get_cas20_token_info_raw,
+        handle_get_uncle_null_raw,
+    },
+    gpo::{BscGasPriceOracle, BscGpoConfig},
 };
 
 /// Intercepts `parlia_*`, `miner_*`, and BSC-extended `eth_*` / `admin_*` JSON-RPC calls, falling
@@ -23,13 +28,28 @@ use self::eth_ext::{
 pub struct BscRpcHandler {
     ctx: BscNodeContext,
     cas20_cache: Arc<Cas20InfoCache>,
+    gpo: Arc<BscGasPriceOracle>,
+    ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
+    cors_domains: Option<Vec<String>>,
 }
 
 impl BscRpcHandler {
     pub fn new(ctx: BscNodeContext) -> Self {
+        Self::with_options(ctx, BscGpoConfig::default(), None, None)
+    }
+
+    pub fn with_options(
+        ctx: BscNodeContext,
+        gpo_cfg: BscGpoConfig,
+        ws_allowed_namespaces: Option<HashSet<RpcNamespace>>,
+        cors_domains: Option<Vec<String>>,
+    ) -> Self {
         Self {
             ctx,
             cas20_cache: Arc::new(Cas20InfoCache::new()),
+            gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
+            ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
+            cors_domains,
         }
     }
 }
@@ -53,6 +73,10 @@ impl CustomRpcHandler for BscRpcHandler {
                 &self.cas20_cache,
             )),
             "eth_health" => Some(Ok(Bytes::from_static(b"true"))),
+            "eth_accounts" => Some(Ok(Bytes::from_static(b"[]"))),
+            "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
+                Some(handle_get_uncle_null_raw(req))
+            }
             _ => None,
         }
     }
@@ -66,13 +90,12 @@ impl CustomRpcHandler for BscRpcHandler {
             method,
             "eth_mining"
                 | "eth_coinbase"
+                | "eth_etherbase"
+                | "eth_gasPrice"
+                | "eth_maxPriorityFeePerGas"
                 | "eth_config"
-                | "eth_getHeaderByNumber"
-                | "eth_getHeaderByHash"
                 | "eth_getFinalizedHeader"
                 | "eth_getFinalizedBlock"
-                | "eth_getBlockByNumber"
-                | "eth_getBlockByHash"
                 | "admin_nodeInfo"
         )
     }
@@ -89,7 +112,52 @@ impl CustomRpcHandler for BscRpcHandler {
             if req.method.starts_with("miner_") || req.method == "eth_mining" {
                 return Some(miner::handle_miner_rpc(req, &self.ctx));
             }
+            match req.method.as_str() {
+                "eth_gasPrice" => {
+                    if let Some(params) = req.params.as_deref()
+                        && !params.is_empty()
+                    {
+                        return Some(Err(RpcErr::BadParams(format!(
+                            "Expected no params and {} were provided",
+                            params.len()
+                        ))));
+                    }
+                    return Some(
+                        self.gpo
+                            .suggest_gas_price(&self.ctx)
+                            .await
+                            .map(|p| json!(format!("{p:#x}")))
+                            .map_err(RpcErr::Internal),
+                    );
+                }
+                "eth_maxPriorityFeePerGas" => {
+                    if let Some(params) = req.params.as_deref()
+                        && !params.is_empty()
+                    {
+                        return Some(Err(RpcErr::BadParams(format!(
+                            "Expected no params and {} were provided",
+                            params.len()
+                        ))));
+                    }
+                    return Some(
+                        self.gpo
+                            .suggest_tip_cap(&self.ctx)
+                            .await
+                            .map(|p| json!(format!("{p:#x}")))
+                            .map_err(RpcErr::Internal),
+                    );
+                }
+                _ => {}
+            }
             eth_ext::handle_bsc_eth_or_admin_rpc(req, api_ctx, &self.ctx).await
         })
+    }
+
+    fn ws_allowed_namespaces(&self) -> Option<&Arc<HashSet<RpcNamespace>>> {
+        self.ws_allowed_namespaces.as_ref()
+    }
+
+    fn cors_domains(&self) -> Option<&[String]> {
+        self.cors_domains.as_deref()
     }
 }

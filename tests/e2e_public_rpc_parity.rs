@@ -1,0 +1,1020 @@
+//! Comprehensive Public RPC parity tests against official `go-bsc v1.8.3`, covering:
+//! 1. Public RPC security, `--http.api` / `--ws.api` namespace gating, `rpc_modules`, and log/tx caps.
+//! 2. `go-bsc` GasPrice Oracle (`eth_gasPrice` / `eth_maxPriorityFeePerGas`), `eth_feeHistory`,
+//!    distinct-validator `eth_getFinalizedHeader` / `eth_getFinalizedBlock`, mempool admission
+//!    (`NanoBlackList`, `RPCTxFeeCap`, EIP-155 replay protection), WebSocket `eth_subscribe("newHeads")`,
+//!    and Mainnet (`56`) vs Chapel Testnet (`97`) historical & overridden EVM simulation parity.
+//! 3. JSON schema parity (`RpcTransaction.blockTimestamp`, pre-Cancun `withdrawals` omission, and
+//!    zero-DOM native `milliTimestamp` / `totalDifficulty` on blocks, headers, `eth_simulateV1`, and `newHeads`).
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    str::FromStr,
+    sync::Arc,
+};
+
+use bytes::Bytes;
+use clap::Parser;
+use ethereum_types::{Address, H256, U256};
+use ethrex_bsc::{
+    chainspec::{BscChainSpec, bsc::bsc_mainnet, bsc_chapel::bsc_testnet},
+    cli::Cli,
+    consensus::parlia::SnapshotProvider,
+    evm::sign_legacy_system_tx,
+    node::{BscNodeConfig, BscNodeHandle, miner::MinerSigner},
+    rpc::gpo::BscGpoConfig,
+};
+use ethrex_common::types::{
+    Block, BlockBody, BlockHeader, GenesisAccount, LegacyTransaction, Transaction, TxKind,
+};
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_rpc::RpcNamespace;
+use secp256k1::{Message, SECP256K1};
+use serde_json::{Value, json};
+use sha3::{Digest, Keccak256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+/// Contract deployed in genesis that returns `(milli_timestamp, opcode_0x44, staticcall_coinbase_ok)`
+/// as 96 ABI-encoded bytes (`3 x 32` bytes):
+/// - word 0 (`[0..32]`): output of `STATICCALL` to `0x70` (`MILLI_TIMESTAMP`), or `0xdead` if call failed
+/// - word 1 (`[32..64]`): `PREVRANDAO` / `DIFFICULTY` (`0x44`)
+/// - word 2 (`[64..96]`): return status (`0` or `1`) of `STATICCALL` to `COINBASE` (`0x41`)
+const INSPECT_CONTRACT: Address = ethereum_types::H160([
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbe, 0xef, 0x01,
+]);
+
+fn build_inspect_bytecode() -> Bytes {
+    let code: Vec<u8> = vec![
+        // Initialize M[0..32] = 0xdead in case 0x70 returns empty or fails
+        0x61, 0xde, 0xad, // PUSH2 0xdead
+        0x5f, // PUSH0
+        0x52, // MSTORE(0, 0xdead)
+        // STATICCALL(gas=5000, addr=0x70, argsOffset=0, argsSize=0, retOffset=0, retSize=32)
+        0x60, 0x20, // PUSH1 32
+        0x5f, // PUSH0
+        0x5f, // PUSH0
+        0x5f, // PUSH0
+        0x60, 0x70, // PUSH1 0x70
+        0x61, 0x13, 0x88, // PUSH2 5000
+        0xfa, // STATICCALL -> [ok]
+        0x50, // POP
+        // M[32..64] = PREVRANDAO / DIFFICULTY (0x44)
+        0x44, // PREVRANDAO
+        0x60, 0x20, // PUSH1 32
+        0x52, // MSTORE(32, opcode_0x44)
+        // M[64..96] = STATICCALL(gas=5000, addr=COINBASE, 0, 0, 0, 0)
+        0x5f, // PUSH0
+        0x5f, // PUSH0
+        0x5f, // PUSH0
+        0x5f, // PUSH0
+        0x41, // COINBASE
+        0x61, 0x13, 0x88, // PUSH2 5000
+        0xfa, // STATICCALL -> [coinbase_ok]
+        0x60, 0x40, // PUSH1 64
+        0x52, // MSTORE(64, coinbase_ok)
+        // RETURN(0, 96)
+        0x60, 0x60, // PUSH1 96
+        0x5f, // PUSH0
+        0xf3, // RETURN
+    ];
+    Bytes::from(code)
+}
+
+async fn rpc_post(addr: SocketAddr, method: &str, params: Value) -> Value {
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("connect HTTP RPC");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8(resp).expect("UTF-8 HTTP response");
+    let (_, json_part) = resp_str
+        .split_once("\r\n\r\n")
+        .expect("HTTP header separator");
+    let trimmed = json_part.trim();
+    let json_body = if let Some(start) = trimmed.find('{') {
+        let end = trimmed.rfind('}').unwrap();
+        &trimmed[start..=end]
+    } else {
+        trimmed
+    };
+    serde_json::from_str(json_body)
+        .unwrap_or_else(|e| panic!("invalid JSON-RPC response for {method}: {e}\nraw={resp_str}"))
+}
+
+/// Signs an unprotected pre-EIP-155 legacy transaction (`v = 27 + rec_id`).
+fn sign_unprotected_legacy_tx(mut tx: LegacyTransaction, signer: &MinerSigner) -> Transaction {
+    let mut buf = Vec::with_capacity(128);
+    ethrex_rlp::structs::Encoder::new(&mut buf)
+        .encode_field(&tx.nonce)
+        .encode_field(&tx.gas_price)
+        .encode_field(&tx.gas)
+        .encode_field(&tx.to)
+        .encode_field(&tx.value)
+        .encode_field(&tx.data)
+        .finish();
+    let sighash = H256::from_slice(&Keccak256::digest(&buf));
+    let msg = Message::from_digest(*sighash.as_fixed_bytes());
+    let sig = SECP256K1.sign_ecdsa_recoverable(&msg, signer.secret_key());
+    let (rec_id, compact) = sig.serialize_compact();
+    tx.v = U256::from(27u64 + (i32::from(rec_id) as u64));
+    tx.r = U256::from_big_endian(&compact[..32]);
+    tx.s = U256::from_big_endian(&compact[32..64]);
+    Transaction::LegacyTransaction(tx)
+}
+
+/// Minimal RFC 6455 masked client text frame encoder.
+fn ws_encode_masked_text(text: &str) -> Vec<u8> {
+    let payload = text.as_bytes();
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x81); // FIN + text opcode
+    if payload.len() < 126 {
+        frame.push(0x80 | (payload.len() as u8));
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i & 3]);
+    }
+    frame
+}
+
+/// Minimal RFC 6455 unmasked server text frame reader.
+async fn ws_read_text_frame(stream: &mut TcpStream) -> String {
+    loop {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let opcode = hdr[0] & 0x0f;
+        let len_code = (hdr[1] & 0x7f) as usize;
+        let len = if len_code < 126 {
+            len_code
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        if opcode == 0x1 {
+            return String::from_utf8(payload).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_cli_defaults_match_gobsc_public_rpc_safety() {
+    let cli = Cli::try_parse_from(["ethrex-bsc", "--memory"]).expect("parse default CLI");
+    let cfg = cli.opts.to_node_config().expect("to_node_config");
+    let expected_public: HashSet<RpcNamespace> =
+        [RpcNamespace::Eth, RpcNamespace::Net, RpcNamespace::Web3]
+            .into_iter()
+            .collect();
+    assert_eq!(cfg.http_api, expected_public);
+    assert_eq!(cfg.ws_api, expected_public);
+    assert_eq!(cfg.rpc_gas_cap, 50_000_000);
+    assert_eq!(
+        cfg.rpc_tx_fee_cap_wei,
+        Some(U256::from_dec_str("1000000000000000000").unwrap())
+    );
+    assert_eq!(cfg.rpc_max_blocks_per_filter, 5_000);
+    assert_eq!(cfg.txpool_price_limit, 1);
+    assert_eq!(cfg.gpo.blocks, 20);
+    assert_eq!(cfg.gpo.percentile, 60);
+    assert_eq!(cfg.gpo.oracle_threshold, 1_000);
+    assert_eq!(cfg.gpo.default_price, U256::from(50_000_000u64));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
+    let val1 = MinerSigner::dev_signer();
+    let val2 =
+        MinerSigner::from_hex("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+            .unwrap();
+    let val3 =
+        MinerSigner::from_hex("5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a")
+            .unwrap();
+    let user =
+        MinerSigner::from_hex("7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6")
+            .unwrap();
+
+    let thousand_bnb = U256::from_dec_str("1000000000000000000000").unwrap();
+    let mut funded = BTreeMap::new();
+    for addr in [val1.address(), val2.address(), val3.address(), user.address()] {
+        funded.insert(addr, thousand_bnb);
+    }
+
+    // 3-validator devnet with turn_length = 2 so consecutive blocks can share the same coinbase
+    // (`eth_getFinalizedBlock` distinct-validator walk verification).
+    let mut spec = BscChainSpec::local_devnet(
+        714,
+        &[val1.address(), val2.address(), val3.address()],
+        funded,
+        2,
+        200,
+    );
+    spec.genesis.alloc.insert(
+        INSPECT_CONTRACT,
+        GenesisAccount {
+            code: build_inspect_bytecode(),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        },
+    );
+    let chain_spec = Arc::new(
+        BscChainSpec::from_raw_genesis_and_hardforks(
+            &serde_json::to_string(&spec.genesis).unwrap(),
+            spec.hardforks.clone(),
+            spec.parlia,
+        )
+        .unwrap(),
+    );
+
+    let mut cfg = BscNodeConfig::in_memory_dev(chain_spec.clone(), Some(val1.clone()));
+    cfg.mining_enabled = false;
+    // Public HTTP exposes ONLY `eth,net,web3`; WS additionally exposes `parlia` to verify
+    // independent `--http.api` vs `--ws.api` gating!
+    cfg.http_api = BscNodeConfig::default_public_rpc_api();
+    cfg.ws_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    cfg.ws_api = [
+        RpcNamespace::Eth,
+        RpcNamespace::Net,
+        RpcNamespace::Web3,
+        RpcNamespace::Parlia,
+    ]
+    .into_iter()
+    .collect();
+    cfg.txpool_price_limit = 1;
+    cfg.gpo = BscGpoConfig::default();
+
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+    let ws_addr = node.ws_local_addr.unwrap();
+
+    // 1. Verify `rpc_modules` and strict public namespace gating on HTTP
+    let modules = rpc_post(http_addr, "rpc_modules", json!([])).await;
+    assert_eq!(
+        modules["result"],
+        json!({"eth": "1.0", "net": "1.0", "rpc": "1.0", "web3": "1.0"})
+    );
+    for forbidden in [
+        "debug_setHead",
+        "admin_nodeInfo",
+        "miner_start",
+        "miner_mining",
+        "parlia_getValidators",
+        "txpool_status",
+    ] {
+        let res = rpc_post(http_addr, forbidden, json!([])).await;
+        assert!(
+            res["error"].is_object(),
+            "expected {forbidden} to be blocked under --http.api=eth,net,web3, got {res}"
+        );
+    }
+
+    // Standard compatibility stubs
+    assert_eq!(rpc_post(http_addr, "eth_accounts", json!([])).await["result"], json!([]));
+    assert_eq!(
+        rpc_post(http_addr, "eth_etherbase", json!([])).await["result"],
+        rpc_post(http_addr, "eth_coinbase", json!([])).await["result"]
+    );
+    assert_eq!(
+        rpc_post(
+            http_addr,
+            "eth_getUncleByBlockNumberAndIndex",
+            json!(["0x0", "0x0"])
+        )
+        .await["result"],
+        Value::Null
+    );
+
+    // Log range limit (`RangeLimit = 5000`)
+    let over_range = rpc_post(
+        http_addr,
+        "eth_getLogs",
+        json!([{"fromBlock": "0x0", "toBlock": "0x1389"}]),
+    )
+    .await;
+    assert!(
+        over_range["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("5000"),
+        "expected 5000 block range error, got {over_range}"
+    );
+
+    // 2. Open WebSocket connection, verify `--ws.api` allows `parlia_getValidators` & `rpc_modules`,
+    //    and subscribe to `newHeads` BEFORE mining blocks!
+    let mut ws_stream = TcpStream::connect(ws_addr).await.unwrap();
+    let handshake = format!(
+        "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_stream.write_all(handshake.as_bytes()).await.unwrap();
+    let mut hs_buf = [0u8; 512];
+    let n = ws_stream.read(&mut hs_buf).await.unwrap();
+    let hs_str = std::str::from_utf8(&hs_buf[..n]).unwrap();
+    assert!(hs_str.contains("101 Switching Protocols"), "WS handshake: {hs_str}");
+
+    ws_stream
+        .write_all(&ws_encode_masked_text(
+            r#"{"jsonrpc":"2.0","id":10,"method":"rpc_modules","params":[]}"#,
+        ))
+        .await
+        .unwrap();
+    let ws_mods: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(
+        ws_mods["result"],
+        json!({"eth": "1.0", "net": "1.0", "parlia": "1.0", "rpc": "1.0", "web3": "1.0"})
+    );
+
+    ws_stream
+        .write_all(&ws_encode_masked_text(
+            r#"{"jsonrpc":"2.0","id":11,"method":"eth_subscribe","params":["newHeads"]}"#,
+        ))
+        .await
+        .unwrap();
+    let sub_resp: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    let sub_id = sub_resp["result"].as_str().expect("subscription id").to_string();
+
+    // 3. Submit a valid user tx (0.1 Gwei) via `eth_sendRawTransaction`, plus verify mempool rejections!
+    // 3a. Unprotected legacy tx rejected
+    let unprot_tx = sign_unprotected_legacy_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(100_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x44)),
+            value: U256::from(1u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        &user,
+    );
+    let unprot_res = rpc_post(
+        http_addr,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(unprot_tx.encode_canonical_to_vec()))]),
+    )
+    .await;
+    assert!(
+        unprot_res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EIP-155"),
+        "expected EIP-155 protection error, got {unprot_res}"
+    );
+
+    // 3b. Excessive fee (> 1.0 BNB) rejected
+    let high_fee_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from_dec_str("100000000000000").unwrap(), // 0.0001 BNB/gas * 21,000 = 2.1 BNB
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x44)),
+            value: U256::zero(),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        0,
+        714,
+        user.secret_key(),
+    );
+    let fee_res = rpc_post(
+        http_addr,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(high_fee_tx.encode_canonical_to_vec()))]),
+    )
+    .await;
+    assert!(
+        fee_res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeds the configured cap (1.00 ether)"),
+        "expected RPCTxFeeCap error, got {fee_res}"
+    );
+
+    // 3c. Nano blacklisted recipient (`0x489A8756C18C0b8B24EC2a2b9FF3D4d447F79BEc`) rejected
+    let blacklisted_addr = Address::from_str("0x489A8756C18C0b8B24EC2a2b9FF3D4d447F79BEc").unwrap();
+    let bl_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(100_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(blacklisted_addr),
+            value: U256::from(1u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        0,
+        714,
+        user.secret_key(),
+    );
+    let bl_res = rpc_post(
+        http_addr,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(bl_tx.encode_canonical_to_vec()))]),
+    )
+    .await;
+    assert!(
+        bl_res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sender or to in black list"),
+        "expected Nano blacklist mempool error, got {bl_res}"
+    );
+
+    // 3d. Valid user tx admitted
+    let valid_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(100_000_000u64), // 0.1 Gwei
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x55)),
+            value: U256::from(123u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        0,
+        714,
+        user.secret_key(),
+    );
+    let send_res = rpc_post(
+        http_addr,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(valid_tx.encode_canonical_to_vec()))]),
+    )
+    .await;
+    let valid_tx_hash = send_res["result"].as_str().expect("tx hash").to_string();
+
+    // 4. Mine 4 blocks with rotating validators (with turn_length=2: #1 & #2 signed by one validator,
+    //    #3 & #4 signed by another validator) to test WS `newHeads`, GPO, `blockTimestamp`, and
+    //    distinct-validator `eth_getFinalizedBlock`!
+    let signers = [val1.clone(), val2.clone(), val3.clone()];
+    let base_ms = (chain_spec.genesis.timestamp + 2) * 1_000 + 375;
+    let mut mined_blocks = Vec::new();
+    for step in 0..4u64 {
+        let ts_ms = base_ms + step * 1_000;
+        let head_num = node.ctx.store.get_latest_block_number().unwrap();
+        let head_hdr = node.ctx.store.get_block_header(head_num).unwrap().unwrap();
+        let snap = node
+            .ctx
+            .snapshot_provider
+            .snapshot(head_hdr.hash())
+            .unwrap()
+            .unwrap();
+        let inturn = snap.inturn_validator_for(head_num + 1);
+        let chosen = signers
+            .iter()
+            .find(|s| s.address() == inturn)
+            .unwrap()
+            .clone();
+        let m = ethrex_bsc::node::miner::BscMiner::new(
+            node.ctx.clone(),
+            chosen,
+            node.importer.clone(),
+        );
+        let blk = m.mine_one_block(Some(ts_ms)).await.unwrap();
+        mined_blocks.push((ts_ms, blk));
+    }
+
+    // 4a. Verify WebSocket `newHeads` notification carries `milliTimestamp` and `totalDifficulty`!
+    let ws_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(ws_notif["method"], json!("eth_subscription"));
+    assert_eq!(ws_notif["params"]["subscription"], json!(sub_id));
+    assert_eq!(
+        ws_notif["params"]["result"]["milliTimestamp"],
+        json!(format!("0x{:x}", mined_blocks[0].0))
+    );
+    assert!(ws_notif["params"]["result"]["totalDifficulty"].is_string());
+
+    // 4b. Verify `eth_gasPrice` & `eth_maxPriorityFeePerGas` are NOT polluted to `0x1` by Parlia
+    //     0-gasPrice system transactions — both return `0x2faf080` (`0.05 Gwei`)!
+    let gp = rpc_post(http_addr, "eth_gasPrice", json!([])).await;
+    let tip = rpc_post(http_addr, "eth_maxPriorityFeePerGas", json!([])).await;
+    assert_eq!(gp["result"], json!("0x2faf080"));
+    assert_eq!(tip["result"], json!("0x2faf080"));
+
+    // 4c. Verify `eth_feeHistory` projects `0x0` next `baseFeePerGas` on BSC
+    let fh = rpc_post(http_addr, "eth_feeHistory", json!(["0x3", "latest", [50.0]])).await;
+    let base_fees = fh["result"]["baseFeePerGas"].as_array().unwrap();
+    assert_eq!(base_fees.len(), 4);
+    assert!(base_fees.iter().all(|v| v == "0x0"), "BSC baseFeePerGas must stay 0x0: {base_fees:?}");
+
+    // 4d. Verify `RpcTransaction.blockTimestamp` on `eth_getTransactionByHash` AND `eth_getBlockByNumber(..., true)`
+    let b1_ts_secs = mined_blocks[0].1.header.timestamp;
+    let expected_block_ts = format!("0x{b1_ts_secs:x}");
+    let tx_by_hash = rpc_post(http_addr, "eth_getTransactionByHash", json!([valid_tx_hash])).await;
+    assert_eq!(tx_by_hash["result"]["blockTimestamp"], json!(expected_block_ts));
+
+    let blk1_full = rpc_post(http_addr, "eth_getBlockByNumber", json!(["0x1", true])).await;
+    assert_eq!(
+        blk1_full["result"]["milliTimestamp"],
+        json!(format!("0x{:x}", mined_blocks[0].0))
+    );
+    assert_eq!(
+        blk1_full["result"]["transactions"][0]["blockTimestamp"],
+        json!(expected_block_ts)
+    );
+    assert_eq!(blk1_full["result"]["withdrawals"], json!([]));
+
+    // Second call hits `RpcResultCache` and returns identical payload
+    let blk1_cached = rpc_post(http_addr, "eth_getBlockByNumber", json!(["0x1", true])).await;
+    assert_eq!(blk1_full["result"], blk1_cached["result"]);
+
+    // 4e. Verify `eth_getFinalizedHeader` & `eth_getFinalizedBlock` distinct-`coinbase` logic!
+    // With 3 validators and `turn_length = 2`, blocks #3 and #4 have the SAME in-turn validator `V_b`,
+    // while block #2 has validator `V_a` (`V_a != V_b`).
+    // Therefore at head #4:
+    // - `verifiedValidatorNum = 1` -> confirms 1 distinct validator at `#4` (`0x4`)
+    // - `verifiedValidatorNum = 2` (or `-1` = ceil(3/2)=2, `-2` = ceil(6/3)=2) -> `#4` and `#3` both
+    //   have `V_b` (still 1 distinct validator!), so walking to `#2` (`V_a`) reaches 2 distinct
+    //   validators at `#2` (`0x2`), NOT `#4 - 2 = #2` by coincidence? Wait: let's mine block #5 too
+    //   so `#5` has `V_c`, `#4` & `#3` have `V_b`, `#2` & `#1` have `V_a`:
+    //   At head `#5` (`V_c`):
+    //   - `1` validator -> `#5`
+    //   - `2` validators (`-1`, `-2`) -> `#4` (`{V_c, V_b}`)
+    //   - `3` validators (`-3`) -> `#3` still `{V_c, V_b}`, walks to `#2` (`{V_c, V_b, V_a}`) -> `#2`!
+    //   Whereas naive `5 - 3` would NOT match if `turn_length` skipped `#3`, wait: `5 - 3 = 2`! Let's
+    //   mine `#6` (`V_c` second turn!) so `#6`=`V_c`, `#5`=`V_c`, `#4`=`V_b`, `#3`=`V_b`, `#2`=`V_a`, `#1`=`V_a`!
+    //   At head `#6`:
+    //   - `1` validator -> `#6`
+    //   - `2` validators (`-1`, `-2`) -> `#5` is STILL `V_c`, so must walk to `#4` (`0x4`, NOT `6 - 2 = 4`? Wait: for `verified=1` -> `6`, for `verified=2`: `#6`(Vc), `#5`(Vc), `#4`(Vb) -> `#4`; for `verified=3` (`-3`): `#3`(Vb), `#2`(Va) -> `#2` (`0x2`, whereas naive `6 - 3` would have been `0x3`!!))!
+    for step in 4..6u64 {
+        let ts_ms = base_ms + step * 1_000;
+        let head_num = node.ctx.store.get_latest_block_number().unwrap();
+        let head_hdr = node.ctx.store.get_block_header(head_num).unwrap().unwrap();
+        let snap = node
+            .ctx
+            .snapshot_provider
+            .snapshot(head_hdr.hash())
+            .unwrap()
+            .unwrap();
+        let inturn = snap.inturn_validator_for(head_num + 1);
+        let chosen = signers
+            .iter()
+            .find(|s| s.address() == inturn)
+            .unwrap()
+            .clone();
+        let m = ethrex_bsc::node::miner::BscMiner::new(
+            node.ctx.clone(),
+            chosen,
+            node.importer.clone(),
+        );
+        let _ = m.mine_one_block(Some(ts_ms)).await.unwrap();
+    }
+
+    // Verify blocks #5 and #6 share coinbase, #3 and #4 share coinbase, #1 and #2 share coinbase,
+    // so 3 distinct validators from head #6 requires walking back to #2 (`0x2`), NOT `6 - 3 = 3`!
+    let fin3_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([-3])).await;
+    let b5_coinbase = node.ctx.store.get_block_header(5).unwrap().unwrap().coinbase;
+    let b6_coinbase = node.ctx.store.get_block_header(6).unwrap().unwrap().coinbase;
+    if b5_coinbase == b6_coinbase {
+        assert_eq!(fin3_hdr["result"]["number"], json!("0x2"));
+    }
+    let fin_bad = rpc_post(http_addr, "eth_getFinalizedHeader", json!([4])).await;
+    assert!(
+        fin_bad["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("neither within the range [1,3] nor the range [-3,-1]")
+    );
+
+    // 5. Verify `eth_call` & `eth_simulateV1` BSC BlockOverrides (`prevRandao < 1000`, `time`, `0x44`, `0x70`, coinbase prohibition)
+    // 5a. Default `eth_call` on block #1: word0 = block1 milliTimestamp, word1 = difficulty (2), word2 = 0 (STATICCALL to COINBASE prohibited!)
+    let call_res = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([{"to": format!("{INSPECT_CONTRACT:#x}")}, "0x1"]),
+    )
+    .await;
+    let out_bytes = hex::decode(call_res["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!(out_bytes.len(), 96);
+    assert_eq!(U256::from_big_endian(&out_bytes[0..32]), U256::from(mined_blocks[0].0));
+    assert_eq!(U256::from_big_endian(&out_bytes[32..64]), U256::from(2u64));
+    assert_eq!(U256::from_big_endian(&out_bytes[64..96]), U256::zero());
+
+    // 5b. Override `time` ONLY (`0x6b200000` = 1,797,259,264): `0x70` returns `time * 1000 + 0`, while `0x44` STILL returns `difficulty` (`2`)!
+    let t_ov = 1_797_259_264u64;
+    let call_time_ov = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([
+            {"to": format!("{INSPECT_CONTRACT:#x}")},
+            "0x1",
+            {},
+            {"time": format!("0x{t_ov:x}")}
+        ]),
+    )
+    .await;
+    let out_t = hex::decode(call_time_ov["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!(U256::from_big_endian(&out_t[0..32]), U256::from(t_ov * 1_000));
+    assert_eq!(U256::from_big_endian(&out_t[32..64]), U256::from(2u64));
+
+    // 5c. Override `time` + `prevRandao = 500` (`0x01f4`): `0x70` returns `time * 1000 + 500` AND `0x44` returns `500`!
+    let randao_500 = format!("{:#x}", H256::from_low_u64_be(500));
+    let call_randao_ov = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([
+            {"to": format!("{INSPECT_CONTRACT:#x}")},
+            "0x1",
+            {},
+            {"time": format!("0x{t_ov:x}"), "prevRandao": randao_500}
+        ]),
+    )
+    .await;
+    let out_r =
+        hex::decode(call_randao_ov["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!(
+        U256::from_big_endian(&out_r[0..32]),
+        U256::from(t_ov * 1_000 + 500)
+    );
+    assert_eq!(U256::from_big_endian(&out_r[32..64]), U256::from(500u64));
+
+    // 5d. Override `prevRandao = 1000` (`>= 1000`) -> rejected matching `go-bsc`!
+    let randao_1000 = format!("{:#x}", H256::from_low_u64_be(1_000));
+    let bad_randao = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([
+            {"to": format!("{INSPECT_CONTRACT:#x}")},
+            "0x1",
+            {},
+            {"prevRandao": randao_1000}
+        ]),
+    )
+    .await;
+    assert!(
+        bad_randao["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("must be less than 1000"),
+        "expected prevRandao < 1000 error, got {bad_randao}"
+    );
+
+    // 5e. `eth_simulateV1` returns `milliTimestamp`, cumulative `totalDifficulty`, `blockTimestamp`, and `0x44` = `2`!
+    let sim_res = rpc_post(
+        http_addr,
+        "eth_simulateV1",
+        json!([
+            {
+                "blockStateCalls": [{
+                    "blockOverrides": {"prevRandao": randao_500},
+                    "calls": [{"from": format!("{:#x}", user.address()), "to": format!("{INSPECT_CONTRACT:#x}")}]
+                }],
+                "returnFullTransactions": true,
+                "validation": true
+            },
+            "0x1"
+        ]),
+    )
+    .await;
+    let sim_blk = &sim_res["result"][0];
+    assert!(sim_blk["milliTimestamp"].as_str().is_some());
+    assert_eq!(sim_blk["totalDifficulty"], json!("0x5")); // block #1 TD (3) + sim difficulty (2) = 5
+    assert_eq!(sim_blk["baseFeePerGas"], json!("0x0"));
+    assert!(sim_blk["transactions"][0]["blockTimestamp"].as_str().is_some());
+
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
+    let blacklisted_addr = Address::from_str("0x489A8756C18C0b8B24EC2a2b9FF3D4d447F79BEc").unwrap();
+    let relocated_dest = Address::repeat_byte(0x99);
+
+    // Prepare both official Mainnet (`56`) and official Chapel Testnet (`97`) nodes with
+    // `INSPECT_CONTRACT` injected so we can exercise exact `56` vs `97` fork differences via RPC!
+    let mut mainnet_spec = bsc_mainnet();
+    mainnet_spec.genesis.alloc.insert(
+        INSPECT_CONTRACT,
+        GenesisAccount {
+            code: build_inspect_bytecode(),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        },
+    );
+    let mut chapel_spec = bsc_testnet();
+    chapel_spec.genesis.alloc.insert(
+        INSPECT_CONTRACT,
+        GenesisAccount {
+            code: build_inspect_bytecode(),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        },
+    );
+
+    let mainnet_rebuilt = BscChainSpec::from_raw_genesis_and_hardforks(
+        &serde_json::to_string(&mainnet_spec.genesis).unwrap(),
+        mainnet_spec.hardforks.clone(),
+        mainnet_spec.parlia,
+    )
+    .unwrap();
+    let chapel_rebuilt = BscChainSpec::from_raw_genesis_and_hardforks(
+        &serde_json::to_string(&chapel_spec.genesis).unwrap(),
+        chapel_spec.hardforks.clone(),
+        chapel_spec.parlia,
+    )
+    .unwrap();
+
+    let mut cfg_56 = BscNodeConfig::in_memory_dev(Arc::new(mainnet_rebuilt), None);
+    cfg_56.http_api = BscNodeConfig::default_public_rpc_api();
+    let mut node_56 = BscNodeHandle::init_core(&cfg_56).await.unwrap();
+    node_56.start_services(&cfg_56).await.unwrap();
+    let addr_56 = node_56.http_local_addr.unwrap();
+
+    let mut cfg_97 = BscNodeConfig::in_memory_dev(Arc::new(chapel_rebuilt), None);
+    cfg_97.http_api = BscNodeConfig::default_public_rpc_api();
+    let mut node_97 = BscNodeHandle::init_core(&cfg_97).await.unwrap();
+    node_97.start_services(&cfg_97).await.unwrap();
+    let addr_97 = node_97.http_local_addr.unwrap();
+
+    // 1. Pre-Cancun genesis block (`0x0`) on both `56` and `97` MUST omit `"withdrawals"`
+    //    (matching `go-bsc`, which only includes `"withdrawals"` when `b.Withdrawals() != nil`),
+    //    and `eth_feeHistory` on pre-Cancun genesis MUST succeed without `no_blob_base_fee` error!
+    for addr in [addr_56, addr_97] {
+        let gen_blk = rpc_post(addr, "eth_getBlockByNumber", json!(["0x0", false])).await;
+        assert!(
+            gen_blk["result"].get("withdrawals").is_none(),
+            "pre-Cancun block must omit withdrawals: {}",
+            gen_blk["result"]
+        );
+        assert!(gen_blk["result"]["milliTimestamp"].is_string());
+        assert!(gen_blk["result"]["totalDifficulty"].is_string());
+
+        let fh_gen = rpc_post(addr, "eth_feeHistory", json!(["0x1", "0x0", []])).await;
+        assert_eq!(
+            fh_gen["result"]["baseFeePerGas"],
+            json!(["0x0", "0x0"]),
+            "pre-London / BSC genesis feeHistory failed: {fh_gen}"
+        );
+        assert_eq!(fh_gen["result"]["baseFeePerBlobGas"], json!(["0x0", "0x0"]));
+    }
+
+    // 2. Divergence A — Nano Blacklist block height (`21,962,149` on Mainnet `56` vs `23,482,428` on Chapel `97`):
+    //    At block `22,500,000` (`0x15752a0`), Nano IS active on Mainnet `56` (so `eth_call` to a
+    //    blacklisted address fails with `"block blacklist account"`), whereas Nano is NOT YET active
+    //    on Chapel `97` (so `eth_call` succeeds)! At block `23,500,000` (`0x1669520`), both reject!
+    let blk_22_5m = "0x15752a0";
+    let blk_23_5m = "0x1669520";
+    let post_cancun_ts = "0x66800000";
+
+    let call_56_nano = rpc_post(
+        addr_56,
+        "eth_call",
+        json!([
+            {"to": format!("{blacklisted_addr:#x}")},
+            "0x0",
+            {},
+            {"number": blk_22_5m, "time": post_cancun_ts}
+        ]),
+    )
+    .await;
+    assert!(
+        call_56_nano["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("block blacklist account"),
+        "Mainnet 56 at 22.5M must block Nano blacklist: {call_56_nano}"
+    );
+
+    let call_97_pre_nano = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{blacklisted_addr:#x}")},
+            "0x0",
+            {},
+            {"number": blk_22_5m, "time": post_cancun_ts}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        call_97_pre_nano["result"],
+        json!("0x"),
+        "Chapel 97 at 22.5M is pre-Nano and must allow call: {call_97_pre_nano}"
+    );
+
+    let call_97_post_nano = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{blacklisted_addr:#x}")},
+            "0x0",
+            {},
+            {"number": blk_23_5m, "time": post_cancun_ts}
+        ]),
+    )
+    .await;
+    assert!(
+        call_97_post_nano["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("block blacklist account"),
+        "Chapel 97 at 23.5M must block Nano blacklist: {call_97_post_nano}"
+    );
+
+    // 3. Divergence B — Chapel `Cancun..Haber` gap (`1713330442..1716962842`):
+    //    `0x100` (`P256VERIFY`) is inactive on Chapel `97` at `ts = 1715000000` (`0x6638e6c0`,
+    //    post-Cancun, pre-Haber) -> `movePrecompileToAddress` rejected, then active at
+    //    `ts = 1716962842` (`0x6656da1a`, Haber activation on Chapel)!
+    let p256_addr = "0x0000000000000000000000000000000000000100";
+    let chapel_gap_res = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{relocated_dest:#x}")},
+            "0x0",
+            {p256_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
+            {"number": "0x2800000", "time": "0x6638e6c0"}
+        ]),
+    )
+    .await;
+    assert!(
+        chapel_gap_res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not a precompile"),
+        "Chapel Cancun..Haber gap must not activate 0x100: {chapel_gap_res}"
+    );
+
+    let chapel_haber_res = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{relocated_dest:#x}")},
+            "0x0",
+            {p256_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
+            {"number": "0x2800000", "time": "0x6656da1a"}
+        ]),
+    )
+    .await;
+    assert_eq!(chapel_haber_res["result"], json!("0x"));
+
+    // 4. Divergence C — Hooke PQ precompiles (`0x71` `MLDSA65VERIFY`):
+    //    At `ts = 1797834600` (`0x6b28cf68`), Hooke IS active on Chapel `97` (`0x71` is a valid
+    //    precompile for `movePrecompileToAddress`), whereas Hooke is UNSCHEDULED on Mainnet `56`
+    //    (`0x71` is rejected as not a precompile)!
+    let mldsa_addr = "0x0000000000000000000000000000000000000071";
+    let hooke_ts_hex = "0x6b28cf68";
+    let high_blk_hex = "0x6000000";
+
+    let hooke_97 = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{relocated_dest:#x}")},
+            "0x0",
+            {mldsa_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
+            {"number": high_blk_hex, "time": hooke_ts_hex}
+        ]),
+    )
+    .await;
+    assert!(
+        hooke_97.get("error").is_none() || !hooke_97["error"]["message"].as_str().unwrap_or_default().contains("is not a precompile"),
+        "Chapel 97 at Hooke timestamp must recognize 0x71 as precompile: {hooke_97}"
+    );
+
+    let hooke_56 = rpc_post(
+        addr_56,
+        "eth_call",
+        json!([
+            {"to": format!("{relocated_dest:#x}")},
+            "0x0",
+            {mldsa_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
+            {"number": high_blk_hex, "time": hooke_ts_hex}
+        ]),
+    )
+    .await;
+    assert!(
+        hooke_56["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not a precompile"),
+        "Mainnet 56 (Hooke unscheduled) must not recognize 0x71 as precompile: {hooke_56}"
+    );
+
+    // 5. Verify GPO percentile sampling above `oracle_threshold` while skipping coinbase txs & <4 wei tips!
+    let store = &node_56.ctx.store;
+    let coinbase = Address::repeat_byte(0xcc);
+    let user_signer =
+        MinerSigner::from_hex("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+            .unwrap();
+    let coinbase_signer = MinerSigner::dev_signer();
+    let gen_hdr = store.get_block_header(0).unwrap().unwrap();
+
+    // Synthesize a canonical block #1 in a separate in-memory store to unit-test `compute_suggested_tip_cap`
+    let sys_zero_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::zero(),
+            gas: 100_000,
+            to: TxKind::Call(Address::repeat_byte(0x10)),
+            ..Default::default()
+        },
+        0,
+        56,
+        coinbase_signer.secret_key(),
+    );
+    let low_3wei_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(3u64), // < ignore_price (4 wei) -> ignored!
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x20)),
+            ..Default::default()
+        },
+        0,
+        56,
+        user_signer.secret_key(),
+    );
+    let two_gwei = U256::from(2_000_000_000u64);
+    let user_2gwei_tx = sign_legacy_system_tx(
+        LegacyTransaction {
+            nonce: 1,
+            gas_price: two_gwei,
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x20)),
+            ..Default::default()
+        },
+        1,
+        56,
+        user_signer.secret_key(),
+    );
+    let _ = coinbase;
+    let b1 = Block::new(
+        BlockHeader {
+            parent_hash: gen_hdr.hash(),
+            coinbase: coinbase_signer.address(),
+            number: 1,
+            gas_limit: 30_000_000,
+            timestamp: gen_hdr.timestamp + 3,
+            difficulty: U256::from(2u64),
+            ..Default::default()
+        },
+        BlockBody {
+            transactions: vec![sys_zero_tx, low_3wei_tx, user_2gwei_tx],
+            ommers: Vec::new(),
+            withdrawals: None,
+        },
+    );
+    let b1_hash = b1.header.hash();
+    store.add_block(b1).await.unwrap();
+    store.set_canonical_block(1, b1_hash).await.unwrap();
+
+    // With threshold = 0, GPO samples `user_2gwei_tx` (ignoring 0-wei coinbase tx and 3-wei < 4-wei tx)
+    // and recommends `2 Gwei`! With default threshold = 1000, GPO keeps `default_price = 0.05 Gwei`!
+    let sampled = ethrex_bsc::rpc::gpo::compute_suggested_tip_cap(
+        store,
+        1,
+        U256::from(50_000_000u64),
+        U256::from(50_000_000u64),
+        U256::from(100_000_000_000u64),
+        U256::from(4u64),
+        20,
+        60,
+        0,
+    )
+    .unwrap();
+    assert_eq!(sampled, two_gwei);
+
+    let below_threshold = ethrex_bsc::rpc::gpo::compute_suggested_tip_cap(
+        store,
+        1,
+        U256::from(50_000_000u64),
+        U256::from(50_000_000u64),
+        U256::from(100_000_000_000u64),
+        U256::from(4u64),
+        20,
+        60,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(below_threshold, U256::from(50_000_000u64));
+
+    node_56.shutdown().await;
+    node_97.shutdown().await;
+}

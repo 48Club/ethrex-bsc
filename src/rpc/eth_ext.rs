@@ -7,8 +7,7 @@
 //! - `admin_nodeInfo` `protocols.bsc` enrichment
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    str::FromStr,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -24,7 +23,7 @@ use serde_json::{Value, json, value::RawValue};
 
 use crate::{
     chainspec::BscChainSpec,
-    consensus::parlia::{SnapshotProvider, util::calculate_millisecond_timestamp},
+    consensus::parlia::SnapshotProvider,
     evm::precompiles::{
         active_eth_config_precompiles,
         cas20::{
@@ -37,7 +36,7 @@ use crate::{
     shared::BscNodeContext,
 };
 
-use super::parlia::{latest_canonical_hash, parse_hash_param, resolve_block_param_hash};
+use super::parlia::{latest_canonical_hash, resolve_block_param_hash};
 
 /// Maximum number of CAS20 tokens queried in one `eth_getCAS20TokenInfoBatch` call.
 pub const CAS20_BATCH_LIMIT: usize = 20;
@@ -116,8 +115,11 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     bsc_ctx: &BscNodeContext,
 ) -> Option<Result<Value, RpcErr>> {
     match req.method.as_str() {
-        "eth_coinbase" => Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase())))),
+        "eth_coinbase" | "eth_etherbase" => {
+            Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase()))))
+        }
         "eth_health" => Some(Ok(json!(true))),
+        "eth_accounts" => Some(Ok(json!([]))),
         "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
         "eth_getCAS20TokenInfo" => {
             let cache = Cas20InfoCache::new();
@@ -135,13 +137,8 @@ pub async fn handle_bsc_eth_or_admin_rpc(
                 }),
             )
         }
-        "eth_getHeaderByNumber" => Some(handle_get_header_by_number(req, bsc_ctx)),
-        "eth_getHeaderByHash" => Some(handle_get_header_by_hash(req, bsc_ctx)),
-        "eth_getFinalizedHeader" => Some(handle_get_finalized_header(req, bsc_ctx)),
+        "eth_getFinalizedHeader" => Some(handle_get_finalized_header(req, api_ctx, bsc_ctx).await),
         "eth_getFinalizedBlock" => Some(handle_get_finalized_block(req, api_ctx, bsc_ctx).await),
-        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
-            Some(enrich_block_response_with_milli_timestamp(req, api_ctx, bsc_ctx).await)
-        }
         "admin_nodeInfo" => Some(enrich_admin_node_info(req, api_ctx, bsc_ctx).await),
         _ => None,
     }
@@ -352,47 +349,47 @@ fn read_cas20_token_infos_raw(
 #[allow(dead_code)]
 fn _assert_token_info_type_used(_: Option<TokenInfo>) {}
 
-fn handle_get_header_by_number(req: &RpcRequest, bsc_ctx: &BscNodeContext) -> Result<Value, RpcErr> {
-    let hash = match resolve_block_param_hash(req, 0, bsc_ctx) {
-        Ok(h) => h,
-        Err(_) => return Ok(Value::Null),
-    };
-    let Some(header) = bsc_ctx
-        .store
-        .get_block_header_by_hash(hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-    else {
-        return Ok(Value::Null);
-    };
-    Ok(header_to_rpc_json(&header, hash, bsc_ctx))
+/// Returns `null` for `eth_getUncleByBlockNumberAndIndex` / `eth_getUncleByBlockHashAndIndex`
+/// (PoSA BSC blocks never carry ommers).
+pub fn handle_get_uncle_null_raw(req: &RpcRequest) -> Result<Bytes, RpcErr> {
+    let params = req
+        .params
+        .as_ref()
+        .ok_or_else(|| RpcErr::BadParams("No params provided".into()))?;
+    if params.len() != 2 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 2 params and {} were provided",
+            params.len()
+        )));
+    }
+    Ok(Bytes::from_static(b"null"))
 }
 
-fn handle_get_header_by_hash(req: &RpcRequest, bsc_ctx: &BscNodeContext) -> Result<Value, RpcErr> {
-    let hash = parse_hash_param(req, 0)?;
-    let Some(header) = bsc_ctx
-        .store
-        .get_block_header_by_hash(hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-    else {
-        return Ok(Value::Null);
-    };
-    Ok(header_to_rpc_json(&header, hash, bsc_ctx))
-}
+/// Maxwell/Fermi epoch lookback cap (`epochLength = 1000`) used by `go-bsc`
+/// `BlockChainAPI.getFinalizedNumber`.
+const FINALIZED_LOOKBACK_EPOCH_LENGTH: usize = 1_000;
 
-fn handle_get_finalized_header(
+async fn handle_get_finalized_header(
     req: &RpcRequest,
+    api_ctx: &RpcApiContext,
     bsc_ctx: &BscNodeContext,
 ) -> Result<Value, RpcErr> {
+    let params_len = req.params.as_ref().map_or(0, Vec::len);
+    if params_len != 1 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 param and {params_len} were provided"
+        )));
+    }
     let verified_num = parse_verified_num_param(req, 0)?;
-    let target_hash = resolve_finalized_at_depth(verified_num, bsc_ctx)?;
-    let Some(header) = bsc_ctx
-        .store
-        .get_block_header_by_hash(target_hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-    else {
-        return Ok(Value::Null);
+    let finalized_num = get_finalized_number_bsc(verified_num, bsc_ctx)?;
+    let num_raw = RawValue::from_string(format!("\"0x{finalized_num:x}\"")).unwrap();
+    let sub_req = RpcRequest {
+        id: req.id.clone(),
+        jsonrpc: req.jsonrpc.clone(),
+        method: "eth_getHeaderByNumber".to_string(),
+        params: Some(vec![num_raw]),
     };
-    Ok(header_to_rpc_json(&header, target_hash, bsc_ctx))
+    dispatch_builtin_request_value(&sub_req, api_ctx).await
 }
 
 async fn handle_get_finalized_block(
@@ -400,52 +397,79 @@ async fn handle_get_finalized_block(
     api_ctx: &RpcApiContext,
     bsc_ctx: &BscNodeContext,
 ) -> Result<Value, RpcErr> {
+    let params_len = req.params.as_ref().map_or(0, Vec::len);
+    if params_len == 0 || params_len > 2 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 or 2 params and {params_len} were provided"
+        )));
+    }
     let verified_num = parse_verified_num_param(req, 0)?;
-    let full_tx = req
-        .params
-        .as_ref()
-        .and_then(|p| p.get(1))
-        .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
-        .unwrap_or(false);
-    let target_hash = resolve_finalized_at_depth(verified_num, bsc_ctx)?;
-
-    let hash_raw = RawValue::from_string(format!("\"{target_hash:#x}\"")).unwrap();
+    let full_tx = match req.params.as_ref().and_then(|p| p.get(1)) {
+        Some(raw) => serde_json::from_str::<bool>(raw.get())
+            .map_err(|e| RpcErr::BadParams(e.to_string()))?,
+        None => false,
+    };
+    let finalized_num = get_finalized_number_bsc(verified_num, bsc_ctx)?;
+    let num_raw = RawValue::from_string(format!("\"0x{finalized_num:x}\"")).unwrap();
     let full_raw = RawValue::from_string(full_tx.to_string()).unwrap();
     let sub_req = RpcRequest {
         id: req.id.clone(),
         jsonrpc: req.jsonrpc.clone(),
-        method: "eth_getBlockByHash".to_string(),
-        params: Some(vec![hash_raw, full_raw]),
+        method: "eth_getBlockByNumber".to_string(),
+        params: Some(vec![num_raw, full_raw]),
     };
-    enrich_block_response_with_milli_timestamp(&sub_req, api_ctx, bsc_ctx).await
+    dispatch_builtin_request_value(&sub_req, api_ctx).await
 }
 
-fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<u64, RpcErr> {
-    let Some(raw) = req.params.as_ref().and_then(|p| p.get(index)) else {
-        return Ok(2);
-    };
+fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<i64, RpcErr> {
+    let raw = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get(index))
+        .ok_or_else(|| RpcErr::BadParams("missing verifiedValidatorNum parameter".into()))?;
     let val: Value =
         serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
     match val {
         Value::Number(n) => n
-            .as_u64()
-            .ok_or_else(|| RpcErr::BadParams("invalid verifiedNum".into())),
+            .as_i64()
+            .ok_or_else(|| RpcErr::BadParams("invalid verifiedValidatorNum".into())),
         Value::String(s) => {
-            if let Some(hex_s) = s.strip_prefix("0x") {
-                u64::from_str_radix(hex_s, 16).map_err(|e| RpcErr::BadParams(e.to_string()))
+            let trimmed = s.trim();
+            if let Some(hex_s) = trimmed.strip_prefix("-0x").or_else(|| trimmed.strip_prefix("-0X"))
+            {
+                i64::from_str_radix(hex_s, 16)
+                    .map(|v| -v)
+                    .map_err(|e| RpcErr::BadParams(e.to_string()))
+            } else if let Some(hex_s) =
+                trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
+            {
+                i64::from_str_radix(hex_s, 16).map_err(|e| RpcErr::BadParams(e.to_string()))
             } else {
-                s.parse::<u64>().map_err(|e| RpcErr::BadParams(e.to_string()))
+                trimmed
+                    .parse::<i64>()
+                    .map_err(|e| RpcErr::BadParams(e.to_string()))
             }
         }
-        _ => Err(RpcErr::BadParams("invalid verifiedNum parameter".into())),
+        _ => Err(RpcErr::BadParams(
+            "invalid verifiedValidatorNum parameter".into(),
+        )),
     }
 }
 
-/// Resolves the highest block guaranteed by at least `verified_num` validator confirmations or
-/// Plato Fast Finality (`max(fast_finalized_height, head_height - verified_num)`).
-fn resolve_finalized_at_depth(verified_num: u64, bsc_ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+/// Exact port of `go-bsc v1.8.3` `BlockChainAPI.getFinalizedNumber` (`internal/ethapi/api.go:589`):
+/// - `-1` -> `ceil(len(validators) / 2)`
+/// - `-2` -> `ceil(len(validators) * 2 / 3)`
+/// - `-3` -> `len(validators)`
+/// - `[1..=len(validators)]` -> literal validator count
+/// - Otherwise returns `"{n} neither within the range [1,{valLen}] nor the range [-3,-1]"`.
+/// Walks backwards up to `1000` parent headers counting **distinct `coinbase` validator addresses**
+/// and returns `max(fastFinalizedHeight, lastHeader.number)`.
+pub fn get_finalized_number_bsc(
+    verified_validator_num: i64,
+    bsc_ctx: &BscNodeContext,
+) -> Result<u64, RpcErr> {
     let head_hash = latest_canonical_hash(bsc_ctx)?;
-    let head_hdr = bsc_ctx
+    let latest_hdr = bsc_ctx
         .store
         .get_block_header_by_hash(head_hash)
         .map_err(|e| RpcErr::Internal(e.to_string()))?
@@ -454,37 +478,50 @@ fn resolve_finalized_at_depth(verified_num: u64, bsc_ctx: &BscNodeContext) -> Re
     let snap = bsc_ctx
         .snapshot_provider
         .snapshot(head_hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?;
-    let ff_num = snap.as_ref().map(|s| s.get_finalized_number()).unwrap_or(0);
-    let prob_num = head_hdr.number.saturating_sub(verified_num);
-    let best_num = ff_num.max(prob_num).min(head_hdr.number);
-
-    let hdr = bsc_ctx
-        .store
-        .get_block_header(best_num)
         .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .ok_or_else(|| RpcErr::Internal(format!("missing canonical header #{best_num}")))?;
-    Ok(hdr.hash())
-}
+        .ok_or_else(|| RpcErr::Internal("missing head Parlia snapshot".into()))?;
 
-async fn enrich_block_response_with_milli_timestamp(
-    req: &RpcRequest,
-    api_ctx: &RpcApiContext,
-    bsc_ctx: &BscNodeContext,
-) -> Result<Value, RpcErr> {
-    let mut val = dispatch_builtin_request_value(req, api_ctx).await?;
-    if let Value::Object(ref mut obj) = val
-        && let Some(Value::String(hash_str)) = obj.get("hash").cloned()
-        && let Ok(hash) = H256::from_str(hash_str.trim_start_matches("0x"))
-        && let Ok(Some(hdr)) = bsc_ctx.store.get_block_header_by_hash(hash)
-    {
-        let ms = calculate_millisecond_timestamp(&hdr);
-        obj.insert("milliTimestamp".to_string(), json!(format!("0x{ms:x}")));
-        if let Ok(Some(td)) = bsc_ctx.store.get_block_total_difficulty(hash) {
-            obj.insert("totalDifficulty".to_string(), json!(format!("{td:#x}")));
-        }
+    let val_len = snap.validators.len();
+    if val_len == 0 {
+        return Err(RpcErr::Internal("empty validator set in Parlia snapshot".into()));
     }
-    Ok(val)
+    let target_validators: usize = match verified_validator_num {
+        -1 => val_len.div_ceil(2),
+        -2 => (val_len * 2).div_ceil(3),
+        -3 => val_len,
+        n if n >= 1 && (n as usize) <= val_len => n as usize,
+        other => {
+            return Err(RpcErr::ServerError(format!(
+                "{other} neither within the range [1,{val_len}] nor the range [-3,-1]"
+            )));
+        }
+    };
+
+    let fast_finalized_num = snap.get_finalized_number();
+    let min_walk_floor = fast_finalized_num.max(1);
+
+    let mut last_hdr = latest_hdr;
+    let mut confirmed_val_set: HashSet<Address> = HashSet::with_capacity(val_len);
+    confirmed_val_set.insert(last_hdr.coinbase);
+
+    let mut count = 1usize;
+    while confirmed_val_set.len() < target_validators
+        && count <= FINALIZED_LOOKBACK_EPOCH_LENGTH
+        && last_hdr.number > min_walk_floor
+    {
+        let Some(parent) = bsc_ctx
+            .store
+            .get_block_header_by_hash(last_hdr.parent_hash)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        else {
+            break;
+        };
+        last_hdr = parent;
+        confirmed_val_set.insert(last_hdr.coinbase);
+        count += 1;
+    }
+
+    Ok(fast_finalized_num.max(last_hdr.number))
 }
 
 async fn enrich_admin_node_info(
@@ -518,63 +555,6 @@ async fn enrich_admin_node_info(
         }
     }
     Ok(val)
-}
-
-fn header_to_rpc_json(header: &BlockHeader, hash: H256, bsc_ctx: &BscNodeContext) -> Value {
-    let ms = calculate_millisecond_timestamp(header);
-    let td = bsc_ctx
-        .store
-        .get_block_total_difficulty(hash)
-        .ok()
-        .flatten()
-        .unwrap_or(header.difficulty);
-    let mut obj = serde_json::Map::new();
-    obj.insert("hash".into(), json!(format!("{hash:#x}")));
-    obj.insert("parentHash".into(), json!(format!("{:#x}", header.parent_hash)));
-    obj.insert("sha3Uncles".into(), json!(format!("{:#x}", header.ommers_hash)));
-    obj.insert("miner".into(), json!(format!("{:#x}", header.coinbase)));
-    obj.insert("stateRoot".into(), json!(format!("{:#x}", header.state_root)));
-    obj.insert(
-        "transactionsRoot".into(),
-        json!(format!("{:#x}", header.transactions_root)),
-    );
-    obj.insert(
-        "receiptsRoot".into(),
-        json!(format!("{:#x}", header.receipts_root)),
-    );
-    obj.insert("logsBloom".into(), json!(format!("{:#x}", header.logs_bloom)));
-    obj.insert("difficulty".into(), json!(format!("{:#x}", header.difficulty)));
-    obj.insert("totalDifficulty".into(), json!(format!("{td:#x}")));
-    obj.insert("number".into(), json!(format!("0x{:x}", header.number)));
-    obj.insert("gasLimit".into(), json!(format!("0x{:x}", header.gas_limit)));
-    obj.insert("gasUsed".into(), json!(format!("0x{:x}", header.gas_used)));
-    obj.insert("timestamp".into(), json!(format!("0x{:x}", header.timestamp)));
-    obj.insert("milliTimestamp".into(), json!(format!("0x{ms:x}")));
-    obj.insert(
-        "extraData".into(),
-        json!(format!("0x{}", hex::encode(&header.extra_data))),
-    );
-    obj.insert("mixHash".into(), json!(format!("{:#x}", header.prev_randao)));
-    obj.insert("nonce".into(), json!(format!("0x{:016x}", header.nonce)));
-    if let Some(bf) = header.base_fee_per_gas {
-        obj.insert("baseFeePerGas".into(), json!(format!("0x{bf:x}")));
-    }
-    if let Some(wr) = header.withdrawals_root {
-        obj.insert("withdrawalsRoot".into(), json!(format!("{wr:#x}")));
-    }
-    if let Some(bgu) = header.blob_gas_used {
-        obj.insert("blobGasUsed".into(), json!(format!("0x{bgu:x}")));
-    }
-    if let Some(ebg) = header.excess_blob_gas {
-        obj.insert("excessBlobGas".into(), json!(format!("0x{ebg:x}")));
-    }
-    if let Some(pbbr) = header.parent_beacon_block_root {
-        obj.insert("parentBeaconBlockRoot".into(), json!(format!("{pbbr:#x}")));
-    }
-    if let Some(rh) = header.requests_hash {
-        obj.insert("requestsHash".into(), json!(format!("{rh:#x}")));
-    }
-    Value::Object(obj)
 }
 
 /// EIP-2935 history storage system contract address (`0x0000F90827F1C53a10cb7A02335B175320002935`)

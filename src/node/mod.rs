@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -29,7 +29,9 @@ use ethrex_p2p::{
     utils::public_key_from_signing_key,
 };
 use ethrex_rpc::{
-    ClientVersion, LogQueryLimits, RpcNamespace, WebSocketConfig, bind_api_with_custom_handler,
+    ClientVersion, DEFAULT_HTTP_API, DEFAULT_LOG_QUERY_WORK_BUDGET, DEFAULT_MAX_LOG_QUERY_WORK,
+    LogQueryLimits, RpcNamespace, SubscriptionManagerProtocol, WebSocketConfig,
+    bind_api_with_custom_handler,
 };
 use ethrex_storage::{EngineType, Store};
 use rand::rngs::OsRng;
@@ -39,8 +41,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     chainspec::BscChainSpec,
     consensus::parlia::{BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VotePool},
-    evm::{BscBlockExecutor, BscChainExtension},
-    rpc::BscRpcHandler,
+    evm::{BscBlockExecutor, BscChainExtension, executor::DEFAULT_RPC_TX_FEE_CAP_WEI},
+    rpc::{BscRpcHandler, gpo::BscGpoConfig},
     shared::{BscNodeContext, EvnConfig, MiningControl},
 };
 
@@ -57,9 +59,20 @@ pub struct BscNodeConfig {
     pub in_memory: bool,
     pub syncmode: SyncMode,
     pub http_addr: SocketAddr,
+    pub http_api: HashSet<RpcNamespace>,
+    pub http_cors_domains: Option<Vec<String>>,
     pub ws_addr: Option<SocketAddr>,
+    pub ws_api: HashSet<RpcNamespace>,
     pub authrpc_addr: SocketAddr,
     pub jwt_secret: Bytes,
+    pub rpc_gas_cap: u64,
+    pub rpc_evm_timeout: Duration,
+    pub rpc_tx_fee_cap_wei: Option<U256>,
+    pub rpc_allow_unprotected_txs: bool,
+    pub rpc_max_blocks_per_filter: u64,
+    pub rpc_max_logs_per_response: u64,
+    pub txpool_price_limit: u64,
+    pub gpo: BscGpoConfig,
     pub p2p_enabled: bool,
     pub p2p_addr: IpAddr,
     pub p2p_port: u16,
@@ -79,19 +92,47 @@ pub struct BscNodeConfig {
 }
 
 impl BscNodeConfig {
+    /// Safe public-facing RPC namespace set (`eth`, `net`, `web3`), matching `go-bsc` defaults.
+    pub fn default_public_rpc_api() -> HashSet<RpcNamespace> {
+        DEFAULT_HTTP_API.iter().copied().collect()
+    }
+
     /// Default configuration for an in-memory test/devnet node bound to ephemeral loopback ports.
     pub fn in_memory_dev(chain_spec: Arc<BscChainSpec>, signer: Option<MinerSigner>) -> Self {
         let etherbase = signer.as_ref().map(|s| s.address());
         let gas_limit = chain_spec.genesis.gas_limit;
+        let dev_api: HashSet<RpcNamespace> = [
+            RpcNamespace::Eth,
+            RpcNamespace::Net,
+            RpcNamespace::Web3,
+            RpcNamespace::Mempool,
+            RpcNamespace::Admin,
+            RpcNamespace::Debug,
+            RpcNamespace::Parlia,
+            RpcNamespace::Miner,
+        ]
+        .into_iter()
+        .collect();
         Self {
             chain_spec,
             datadir: PathBuf::new(),
             in_memory: true,
             syncmode: SyncMode::Full,
             http_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            http_api: dev_api.clone(),
+            http_cors_domains: None,
             ws_addr: None,
+            ws_api: dev_api,
             authrpc_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             jwt_secret: Bytes::from_static(&[0x42; 32]),
+            rpc_gas_cap: 50_000_000,
+            rpc_evm_timeout: Duration::from_secs(5),
+            rpc_tx_fee_cap_wei: Some(U256::from(DEFAULT_RPC_TX_FEE_CAP_WEI)),
+            rpc_allow_unprotected_txs: false,
+            rpc_max_blocks_per_filter: 5_000,
+            rpc_max_logs_per_response: 20_000,
+            txpool_price_limit: 0,
+            gpo: BscGpoConfig::default(),
             p2p_enabled: false,
             p2p_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             p2p_port: DEFAULT_BSC_P2P_PORT,
@@ -119,6 +160,7 @@ pub struct BscNodeHandle {
     pub importer: BscBlockImporter,
     pub miner: Option<BscMiner>,
     pub http_local_addr: Option<SocketAddr>,
+    pub ws_local_addr: Option<SocketAddr>,
     pub authrpc_local_addr: Option<SocketAddr>,
     pub cancel_token: CancellationToken,
     pub tracker: TaskTracker,
@@ -173,12 +215,17 @@ impl BscNodeHandle {
             snapshot_provider.clone(),
             store.clone(),
         ));
-        let chain_ext = Arc::new(BscChainExtension::new(executor.clone()));
+        let chain_ext = Arc::new(BscChainExtension::with_rpc_policy(
+            executor.clone(),
+            cfg.rpc_tx_fee_cap_wei,
+            cfg.rpc_allow_unprotected_txs,
+        ));
 
         let bc_opts = BlockchainOptions {
             chain_extension: Some(chain_ext),
             r#type: BlockchainType::L1,
             max_blobs_per_block: Some(6),
+            min_tip_wei: cfg.txpool_price_limit,
             ..BlockchainOptions::default()
         };
         let blockchain = Arc::new(Blockchain::new(store.clone(), bc_opts));
@@ -224,6 +271,7 @@ impl BscNodeHandle {
             importer,
             miner,
             http_local_addr: None,
+            ws_local_addr: None,
             authrpc_local_addr: None,
             cancel_token,
             tracker,
@@ -352,21 +400,22 @@ impl BscNodeHandle {
         )
         .await;
 
-        let ws_cfg = cfg.ws_addr.map(|addr| WebSocketConfig {
-            addr,
-            subscription_manager: ethrex_rpc::SubscriptionManager::spawn(self.ctx.store.clone()),
+        let ws_cfg = cfg.ws_addr.map(|addr| {
+            let sub_mgr = ethrex_rpc::SubscriptionManager::spawn_with_extension(
+                self.ctx.store.clone(),
+                self.ctx.blockchain.options.chain_extension.clone(),
+            );
+            let notify_mgr = sub_mgr.clone();
+            self.ctx.set_head_notifier(Arc::new(move |hdr| {
+                let _ = notify_mgr.new_head(hdr);
+            }));
+            WebSocketConfig {
+                addr,
+                subscription_manager: sub_mgr,
+            }
         });
 
-        let allowed_namespaces: HashSet<RpcNamespace> = [
-            RpcNamespace::Eth,
-            RpcNamespace::Net,
-            RpcNamespace::Web3,
-            RpcNamespace::Mempool,
-            RpcNamespace::Admin,
-            RpcNamespace::Debug,
-        ]
-        .into_iter()
-        .collect();
+        let allowed_namespaces = cfg.http_api.clone();
 
         let client_version = ClientVersion::new(
             "ethrex-bsc".to_string(),
@@ -377,7 +426,19 @@ impl BscNodeHandle {
             "nightly".to_string(),
         );
 
-        let rpc_handler = Arc::new(BscRpcHandler::new(self.ctx.clone()));
+        let log_query_limits = LogQueryLimits::new(
+            cfg.rpc_max_blocks_per_filter,
+            cfg.rpc_max_logs_per_response,
+            DEFAULT_MAX_LOG_QUERY_WORK,
+            DEFAULT_LOG_QUERY_WORK_BUDGET,
+        );
+
+        let rpc_handler = Arc::new(BscRpcHandler::with_options(
+            self.ctx.clone(),
+            cfg.gpo.clone(),
+            Some(cfg.ws_api.clone()),
+            cfg.http_cors_domains.clone(),
+        ));
         let bound_rpc = bind_api_with_custom_handler(
             self.cancel_token.clone(),
             cfg.http_addr,
@@ -392,10 +453,10 @@ impl BscNodeHandle {
             client_version,
             None,
             cfg.target_gas_limit,
-            50_000_000,
+            cfg.rpc_gas_cap,
             String::from_utf8_lossy(&cfg.extra_data).into_owned(),
             allowed_namespaces,
-            LogQueryLimits::default(),
+            log_query_limits,
             128 * 1024 * 1024,
             Default::default(),
             None,
@@ -408,7 +469,11 @@ impl BscNodeHandle {
                 .attach_p2p_sync(shared_syncer, peer_handler);
         }
 
-        self.http_local_addr = Some(bound_rpc.http_local_addr()?);
+        let http_bound_addr = bound_rpc.http_local_addr()?;
+        self.http_local_addr = Some(http_bound_addr);
+        self.ws_local_addr = bound_rpc
+            .ws_local_addr()?
+            .or_else(|| (cfg.ws_addr == Some(cfg.http_addr)).then_some(http_bound_addr));
         self.authrpc_local_addr = Some(bound_rpc.authrpc_local_addr()?);
         self.tracker.spawn(async move {
             let _ = bound_rpc.serve().await;

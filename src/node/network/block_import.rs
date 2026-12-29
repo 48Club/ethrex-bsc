@@ -818,6 +818,7 @@ impl BscBlockImporter {
         }
 
         self.ctx.vote_pool.on_new_head(block_number, 256);
+        self.ctx.notify_new_head(block.header.clone());
 
         // Cast & gossip a Fast Finality BLS vote if this node has an active validator BLS signer.
         if self.ctx.chain_spec.is_luban_active_at_block(block_number)
