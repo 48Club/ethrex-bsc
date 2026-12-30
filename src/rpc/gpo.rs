@@ -238,12 +238,7 @@ pub fn compute_suggested_tip_cap(
         let idx = (results.len() - 1) * percentile / 100;
         price = results[idx];
     }
-    if price < default_price {
-        price = default_price;
-    }
-    if price > max_price {
-        price = max_price;
-    }
+    price = price.max(default_price).min(max_price);
     Ok(price)
 }
 

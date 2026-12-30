@@ -116,9 +116,27 @@ pub async fn handle_bsc_eth_or_admin_rpc(
 ) -> Option<Result<Value, RpcErr>> {
     match req.method.as_str() {
         "eth_coinbase" | "eth_etherbase" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Some(Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                ))));
+            }
             Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase()))))
         }
-        "eth_health" => Some(Ok(json!(true))),
+        "eth_health" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Some(Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                ))));
+            }
+            Some(Ok(json!(true)))
+        }
         "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
         "eth_getCAS20TokenInfo" => {
             let cache = Cas20InfoCache::new();
@@ -434,15 +452,32 @@ fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<i64, RpcEr
             .ok_or_else(|| RpcErr::BadParams("invalid verifiedValidatorNum".into())),
         Value::String(s) => {
             let trimmed = s.trim();
-            if let Some(hex_s) = trimmed.strip_prefix("-0x").or_else(|| trimmed.strip_prefix("-0X"))
+            if let Some(hex_s) = trimmed
+                .strip_prefix("-0x")
+                .or_else(|| trimmed.strip_prefix("-0X"))
             {
-                i64::from_str_radix(hex_s, 16)
-                    .map(|v| -v)
-                    .map_err(|e| RpcErr::BadParams(e.to_string()))
+                if hex_s.starts_with('+') {
+                    return Err(RpcErr::BadParams("invalid verifiedValidatorNum".into()));
+                }
+                let mag = u64::from_str_radix(hex_s, 16)
+                    .map_err(|e| RpcErr::BadParams(e.to_string()))?;
+                if mag == (i64::MAX as u64) + 1 {
+                    Ok(i64::MIN)
+                } else {
+                    i64::try_from(mag).map(|v| -v).map_err(|_| {
+                        RpcErr::BadParams("verifiedValidatorNum out of i64 range".into())
+                    })
+                }
             } else if let Some(hex_s) =
                 trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
             {
-                i64::from_str_radix(hex_s, 16).map_err(|e| RpcErr::BadParams(e.to_string()))
+                if hex_s.starts_with('+') {
+                    return Err(RpcErr::BadParams("invalid verifiedValidatorNum".into()));
+                }
+                let mag = u64::from_str_radix(hex_s, 16)
+                    .map_err(|e| RpcErr::BadParams(e.to_string()))?;
+                i64::try_from(mag)
+                    .map_err(|_| RpcErr::BadParams("verifiedValidatorNum out of i64 range".into()))
             } else {
                 trimmed
                     .parse::<i64>()

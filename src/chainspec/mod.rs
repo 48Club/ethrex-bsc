@@ -379,7 +379,10 @@ impl BscChainSpec {
         turn_length: u8,
     ) -> Self {
         assert!(!validators.is_empty(), "at least one validator required");
-        assert!(turn_length >= 1, "turn_length must be >= 1");
+        assert!(
+            turn_length == 1 || (3..=64).contains(&turn_length),
+            "Parlia turn_length must be 1 or in 3..=64"
+        );
         let mut sorted_validators = validators.to_vec();
         sorted_validators.sort();
 

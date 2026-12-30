@@ -666,12 +666,22 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
         json!(format!("{:#x}", b1.header.hash()))
     );
 
-    // `eth_getFinalizedBlock(10, false)`: probabilistic `3 - 10 = 0`, Plato BLS finalized = `1` -> max = `1`!
-    let fin_blk = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([10, false])).await;
+    // `eth_getFinalizedBlock(-3, false)`: 3 validators (`[-3, -1]` / `[1, 3]`), Plato BLS finalized = `#1`!
+    let fin_blk = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([-3, false])).await;
     assert_eq!(fin_blk["result"]["number"], json!("0x1"));
     assert_eq!(
         fin_blk["result"]["hash"],
         json!(format!("{:#x}", b1.header.hash()))
+    );
+
+    // Out-of-range `verifiedValidatorNum = 10` (`> len(validators) = 3`) must return an error per `go-bsc`.
+    let fin_oob = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([10, false])).await;
+    assert!(
+        fin_oob["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("neither within the range [1,3] nor the range [-3,-1]"),
+        "unexpected out-of-range response: {fin_oob}"
     );
 
     for n in nodes {

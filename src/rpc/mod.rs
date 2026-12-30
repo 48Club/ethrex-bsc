@@ -81,8 +81,28 @@ impl CustomRpcHandler for BscRpcHandler {
                 &self.ctx,
                 &self.cas20_cache,
             )),
-            "eth_health" => Some(Ok(Bytes::from_static(b"true"))),
-            "eth_accounts" => Some(Ok(Bytes::from_static(b"[]"))),
+            "eth_health" => {
+                if let Some(params) = req.params.as_deref()
+                    && !params.is_empty()
+                {
+                    return Some(Err(RpcErr::BadParams(format!(
+                        "Expected no params and {} were provided",
+                        params.len()
+                    ))));
+                }
+                Some(Ok(Bytes::from_static(b"true")))
+            }
+            "eth_accounts" => {
+                if let Some(params) = req.params.as_deref()
+                    && !params.is_empty()
+                {
+                    return Some(Err(RpcErr::BadParams(format!(
+                        "Expected no params and {} were provided",
+                        params.len()
+                    ))));
+                }
+                Some(Ok(Bytes::from_static(b"[]")))
+            }
             "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
                 Some(handle_get_uncle_null_raw(req))
             }

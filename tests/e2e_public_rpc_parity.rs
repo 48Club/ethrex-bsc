@@ -5,7 +5,8 @@
 //!    (`NanoBlackList`, `RPCTxFeeCap`, EIP-155 replay protection), WebSocket `eth_subscribe("newHeads")`,
 //!    and Mainnet (`56`) vs Chapel Testnet (`97`) historical & overridden EVM simulation parity.
 //! 3. JSON schema parity (`RpcTransaction.blockTimestamp`, pre-Cancun `withdrawals` omission, and
-//!    zero-DOM native `milliTimestamp` / `totalDifficulty` on blocks, headers, `eth_simulateV1`, and `newHeads`).
+//!    zero-DOM native `milliTimestamp` / `totalDifficulty` on blocks, headers, and `eth_simulateV1`,
+//!    plus `milliTimestamp` on `newHeads`).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -28,7 +29,6 @@ use ethrex_bsc::{
 use ethrex_common::types::{
     Block, BlockBody, BlockHeader, GenesisAccount, LegacyTransaction, Transaction, TxKind,
 };
-use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::RpcNamespace;
 use secp256k1::{Message, SECP256K1};
 use serde_json::{Value, json};
@@ -233,7 +233,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         funded,
         1,
         200,
-        2,
+        3,
     );
     spec.genesis.alloc.insert(
         INSPECT_CONTRACT,
@@ -470,8 +470,8 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     .await;
     let valid_tx_hash = send_res["result"].as_str().expect("tx hash").to_string();
 
-    // 4. Mine 4 blocks with rotating validators (`turn_length = 2`: #1 signed by V0, #2 & #3 signed
-    //    by V1, #4 signed by V2) to test WS `newHeads`, GPO, `blockTimestamp`, and finality!
+    // 4. Mine 4 blocks with rotating validators (`turn_length = 3`: #1 & #2 signed by V0, #3 & #4 signed
+    //    by V1) to test WS `newHeads`, GPO, `blockTimestamp`, and finality!
     let signers = [val1.clone(), val2.clone(), val3.clone()];
     let base_ms = (chain_spec.genesis.timestamp + 2) * 1_000 + 375;
     let mut mined_blocks = Vec::new();
@@ -500,7 +500,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         mined_blocks.push((ts_ms, blk));
     }
 
-    // 4a. Verify WebSocket `newHeads` notification carries `milliTimestamp` and `totalDifficulty`!
+    // 4a. Verify WebSocket `newHeads` notification carries `milliTimestamp` without blocking DB `totalDifficulty`!
     let ws_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
     assert_eq!(ws_notif["method"], json!("eth_subscription"));
     assert_eq!(ws_notif["params"]["subscription"], json!(sub_id));
@@ -508,7 +508,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         ws_notif["params"]["result"]["milliTimestamp"],
         json!(format!("0x{:x}", mined_blocks[0].0))
     );
-    assert!(ws_notif["params"]["result"]["totalDifficulty"].is_string());
+    assert!(ws_notif["params"]["result"].get("totalDifficulty").is_none());
 
     // 4b. Verify `eth_gasPrice` & `eth_maxPriorityFeePerGas` are NOT polluted to `0x1` by Parlia
     //     0-gasPrice system transactions — both return `0x2faf080` (`0.05 Gwei`)!
@@ -545,14 +545,14 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     assert_eq!(blk1_full["result"], blk1_cached["result"]);
 
     // 4e. Verify `eth_getFinalizedHeader` & `eth_getFinalizedBlock` distinct-`coinbase` walk!
-    // With 3 sorted validators `[V0, V1, V2]` and `turn_length = 2`, Parlia's in-turn schedule
-    // `validators[(n / 2) % 3]` assigns:
-    //   #1 -> V0, #2..=#3 -> V1, #4..=#5 -> V2, #6..=#7 -> V0.
-    // Mining through head #7 produces consecutive pairs sharing coinbases (`#6 == #7`, `#4 == #5`,
-    // `#2 == #3`), so from head #7:
+    // With 3 sorted validators `[V0, V1, V2]` and `turn_length = 3`, Parlia's in-turn schedule
+    // `validators[(n / 3) % 3]` assigns:
+    //   #1..=#2 -> V0, #3..=#5 -> V1, #6..=#7 -> V2.
+    // Mining through head #7 produces multi-block runs sharing coinbases (`#6 == #7`, `#3 == #4 == #5`,
+    // `#1 == #2`), so from head #7:
     //   - 1 distinct validator (`1`) -> #7 (`0x7`)
-    //   - 2 distinct validators (`-1`, `-2`) -> skips #6 (still V0) and lands on #5 (`0x5`)
-    //   - 3 distinct validators (`-3`) -> skips #6 (V0) and #4 (V2) and lands on #3 (`0x3`, NOT `7 - 3 = 4`)
+    //   - 2 distinct validators (`-1`, `-2`) -> skips #6 (still V2) and lands on #5 (`0x5`)
+    //   - 3 distinct validators (`-3`) -> skips #6 (V2) and #5..=#3 (V1) and lands on #2 (`0x2`, NOT `7 - 3 = 4`)
     for step in 4..7u64 {
         let ts_ms = base_ms + step * 1_000;
         let head_num = node.ctx.store.get_latest_block_number().unwrap();
@@ -578,20 +578,21 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     }
 
     let cb = |n: u64| node.ctx.store.get_block_header(n).unwrap().unwrap().coinbase;
-    assert_eq!(cb(2), cb(3));
+    assert_eq!(cb(1), cb(2));
+    assert_eq!(cb(3), cb(4));
     assert_eq!(cb(4), cb(5));
     assert_eq!(cb(6), cb(7));
     assert_ne!(cb(5), cb(6));
-    assert_ne!(cb(3), cb(4));
+    assert_ne!(cb(2), cb(3));
 
     let fin1_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([1])).await;
     assert_eq!(fin1_hdr["result"]["number"], json!("0x7"));
     let fin2_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([-1])).await;
     assert_eq!(fin2_hdr["result"]["number"], json!("0x5"));
     let fin3_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([-3])).await;
-    assert_eq!(fin3_hdr["result"]["number"], json!("0x3"));
+    assert_eq!(fin3_hdr["result"]["number"], json!("0x2"));
     let fin3_blk = rpc_post(http_addr, "eth_getFinalizedBlock", json!([-3, false])).await;
-    assert_eq!(fin3_blk["result"]["number"], json!("0x3"));
+    assert_eq!(fin3_blk["result"]["number"], json!("0x2"));
 
     // Drain remaining `newHeads` frames (#2..=#7) and verify `Blockchain::notify_canonical_head_advanced`
     // (used by SnapSync and deep FullSync) also delivers `newHeads` notifications with deduplication!

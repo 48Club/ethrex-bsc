@@ -157,18 +157,22 @@ impl HeadNotifierSlot {
     /// notified canonical head, deduplicating notifications across `BscBlockImporter` and
     /// `SyncManager` / `Blockchain::notify_canonical_head_advanced`.
     pub fn notify(&self, header: BlockHeader) {
+        if self.0.read().callback.is_none() {
+            return;
+        }
         let hash = header.hash();
-        let maybe_cb = {
+        let cb = {
             let mut guard = self.0.write();
+            let Some(cb) = guard.callback.clone() else {
+                return;
+            };
             if guard.last_notified_hash == Some(hash) {
                 return;
             }
             guard.last_notified_hash = Some(hash);
-            guard.callback.clone()
+            cb
         };
-        if let Some(cb) = maybe_cb {
-            cb(header);
-        }
+        cb(header);
     }
 }
 

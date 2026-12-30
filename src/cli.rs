@@ -546,7 +546,7 @@ fn bnb_float_to_wei_opt(cap_bnb: f64) -> eyre::Result<Option<U256>> {
     if wei_f >= (u128::MAX as f64) {
         return Ok(Some(U256::MAX));
     }
-    Ok(Some(U256::from(wei_f.round() as u128)))
+    Ok(Some(U256::from((wei_f.round() as u128).max(1))))
 }
 
 /// Executes the parsed [`Cli`] command.

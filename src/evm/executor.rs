@@ -1598,6 +1598,10 @@ impl ChainExtension for BscChainExtension {
         (td, ms)
     }
 
+    fn new_head_header_extras(&self, header: &BlockHeader) -> (Option<U256>, Option<u64>) {
+        (None, Some(calculate_millisecond_timestamp(header)))
+    }
+
     fn on_canonical_head_advanced(&self, _version: u64, head: &BlockHeader) {
         self.head_notifier.notify(head.clone());
     }
