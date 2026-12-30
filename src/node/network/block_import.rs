@@ -7,13 +7,14 @@ use std::{
 };
 
 use ethereum_types::{H256, U256};
-use ethrex_blockchain::{error::ChainError, fork_choice::apply_fork_choice};
+use ethrex_blockchain::{error::ChainError, fork_choice::apply_fork_choice_for_blockchain};
 use ethrex_common::types::{Block, BlockHeader};
 use ethrex_crypto::NativeCrypto;
 use ethrex_p2p::{
     peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler},
     sync_manager::SyncManager,
 };
+use ethrex_storage::Store;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -324,6 +325,10 @@ impl BscBlockImporter {
                     let mut seed_headers: Vec<BlockHeader> =
                         collected_desc[anchor_idx..].to_vec();
                     seed_headers.reverse();
+                    let seed_canonical: Vec<(u64, H256)> = seed_headers
+                        .iter()
+                        .map(|h| (h.number, h.hash()))
+                        .collect();
                     self.ctx.store.add_block_headers(seed_headers).await?;
 
                     // Verify Parlia 2-epoch snapshot bootstrap succeeds at `anchor_hash`!
@@ -338,17 +343,30 @@ impl BscBlockImporter {
                             )
                         })?;
 
+                    let (anchor_safe, anchor_finalized) = self
+                        .ctx
+                        .blockchain
+                        .options
+                        .chain_extension
+                        .as_ref()
+                        .map_or((None, None), |ext| {
+                            ext.sync_safe_and_finalized_numbers(
+                                anchor_hash,
+                                &seed_canonical,
+                                &self.ctx.store,
+                            )
+                        });
                     {
                         let fcu_guard = self.ctx.store.lock_fcu().await;
                         self.ctx
                             .store
                             .forkchoice_update_from_sync_locked(
                                 fcu_guard,
-                                vec![(anchor_hdr.number, anchor_hash)],
+                                seed_canonical,
                                 anchor_hdr.number,
                                 anchor_hash,
-                                None,
-                                None,
+                                anchor_safe,
+                                anchor_finalized,
                             )
                             .await?;
                     }
@@ -779,19 +797,18 @@ impl BscBlockImporter {
             });
         }
 
-        let safe_hash = if new_snap.vote_data.target_hash.is_zero() {
-            self.ctx.chain_spec.genesis_hash()
-        } else {
-            new_snap.vote_data.target_hash
-        };
-        let finalized_hash = if new_snap.vote_data.source_hash.is_zero() {
-            self.ctx.chain_spec.genesis_hash()
-        } else {
-            new_snap.vote_data.source_hash
-        };
-
-        apply_fork_choice(
+        let (safe_hash, finalized_hash) = resolve_fcu_safe_and_finalized(
             &self.ctx.store,
+            self.ctx.chain_spec.genesis_hash(),
+            cur_head_hash,
+            &block.header,
+            block_hash,
+            new_snap.vote_data.target_hash,
+            new_snap.vote_data.source_hash,
+        );
+
+        apply_fork_choice_for_blockchain(
+            &self.ctx.blockchain,
             block_hash,
             safe_hash,
             finalized_hash,
@@ -872,4 +889,74 @@ impl BscBlockImporter {
             hash: block_hash,
         })
     }
+}
+
+/// Resolves `(safe_hash, finalized_hash)` for [`apply_fork_choice_for_blockchain`] while clamping
+/// any Fast Finality target older than the local canonical `SnapSync` horizon to `H256::zero()`
+/// so missing ancient headers never fail `apply_fork_choice` with `ElementNotFound` / `Disconnected`.
+fn resolve_fcu_safe_and_finalized(
+    store: &Store,
+    genesis_hash: H256,
+    cur_head_hash: H256,
+    head_header: &BlockHeader,
+    head_hash: H256,
+    raw_safe_hash: H256,
+    raw_finalized_hash: H256,
+) -> (H256, H256) {
+    let mut branch_blocks: Vec<(u64, H256)> = Vec::new();
+    let mut fork_point = head_header.number.saturating_sub(1);
+    if head_header.parent_hash != cur_head_hash {
+        let mut cursor_hash = head_header.parent_hash;
+        for _ in 0..2_048 {
+            let Some(hdr) = store.get_block_header_by_hash(cursor_hash).ok().flatten() else {
+                fork_point = 0;
+                break;
+            };
+            if store.get_canonical_block_hash_sync(hdr.number).ok().flatten() == Some(cursor_hash) {
+                fork_point = hdr.number;
+                break;
+            }
+            branch_blocks.push((hdr.number, cursor_hash));
+            if hdr.number == 0 {
+                fork_point = 0;
+                break;
+            }
+            cursor_hash = hdr.parent_hash;
+        }
+    }
+
+    let resolve_one = |raw: H256| -> Option<(u64, H256)> {
+        let cand = if raw.is_zero() { genesis_hash } else { raw };
+        if cand.is_zero() {
+            return None;
+        }
+        if cand == head_hash {
+            return Some((head_header.number, head_hash));
+        }
+        let hdr = store.get_block_header_by_hash(cand).ok().flatten()?;
+        if hdr.number > head_header.number {
+            return None;
+        }
+        if branch_blocks.iter().any(|&(n, h)| n == hdr.number && h == cand) {
+            return Some((hdr.number, cand));
+        }
+        if hdr.number <= fork_point
+            && store.get_canonical_block_hash_sync(hdr.number).ok().flatten() == Some(cand)
+        {
+            return Some((hdr.number, cand));
+        }
+        None
+    };
+
+    let safe = resolve_one(raw_safe_hash);
+    let mut finalized = resolve_one(raw_finalized_hash);
+    if let (Some((f_num, _)), Some(s)) = (finalized, safe)
+        && f_num > s.0
+    {
+        finalized = Some(s);
+    }
+    (
+        safe.map_or(H256::zero(), |(_, h)| h),
+        finalized.map_or(H256::zero(), |(_, h)| h),
+    )
 }

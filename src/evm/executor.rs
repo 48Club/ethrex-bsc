@@ -151,6 +151,49 @@ pub fn sign_legacy_system_tx(
     Transaction::LegacyTransaction(legacy)
 }
 
+/// Returns cumulative `totalDifficulty` for `(header, block_hash)` in `O(1)` when persisted,
+/// or walks backward across locally stored parent headers (e.g. post-`SnapSync` `[anchor..=pivot]`)
+/// to backfill and persist cumulative `totalDifficulty` forward from the nearest stored anchor.
+pub fn resolve_or_backfill_total_difficulty(
+    store: &Store,
+    header: &BlockHeader,
+    block_hash: H256,
+) -> U256 {
+    if let Ok(Some(td)) = store.get_block_total_difficulty(block_hash) {
+        return td;
+    }
+    const MAX_TD_BACKFILL_WALK: usize = 16_384;
+    let mut missing: Vec<(H256, U256)> = vec![(block_hash, header.difficulty)];
+    let mut cur_number = header.number;
+    let mut cur_parent = header.parent_hash;
+    let mut base_td = U256::zero();
+
+    while cur_number > 0 && missing.len() < MAX_TD_BACKFILL_WALK {
+        if let Ok(Some(known_td)) = store.get_block_total_difficulty(cur_parent) {
+            base_td = known_td;
+            break;
+        }
+        if let Ok(Some(parent_hdr)) = store.get_block_header_by_hash(cur_parent) {
+            missing.push((cur_parent, parent_hdr.difficulty));
+            cur_number = parent_hdr.number;
+            cur_parent = parent_hdr.parent_hash;
+        } else {
+            base_td = U256::from(cur_number.saturating_sub(1).saturating_mul(2));
+            break;
+        }
+    }
+    if cur_number > 0 && missing.len() >= MAX_TD_BACKFILL_WALK && base_td.is_zero() {
+        base_td = U256::from(cur_number.saturating_sub(1).saturating_mul(2));
+    }
+
+    let mut running = base_td;
+    for (h, diff) in missing.into_iter().rev() {
+        running = running.saturating_add(diff);
+        let _ = store.set_block_total_difficulty(h, running);
+    }
+    running
+}
+
 /// Converts opcode `0x44` (`DIFFICULTY` / `PREVRANDAO`) value for BSC (`header.difficulty` as 32B big-endian).
 #[inline]
 pub fn bsc_opcode_44_prev_randao(difficulty: U256) -> H256 {
@@ -897,15 +940,10 @@ impl BscBlockExecutor {
         if is_import {
             let block_hash = header.hash();
             self.snapshot_provider.insert(child_snap);
-            let parent_td = self
-                .store
-                .get_block_total_difficulty(parent_hash)
-                .ok()
-                .flatten()
-                .unwrap_or(parent_header.difficulty);
-            let _ = self
-                .store
-                .set_block_total_difficulty(block_hash, parent_td + header.difficulty);
+            let parent_td =
+                resolve_or_backfill_total_difficulty(&self.store, parent_header, parent_hash);
+            let new_td = parent_td.saturating_add(header.difficulty);
+            let _ = self.store.set_block_total_difficulty(block_hash, new_td);
         }
 
         Ok(AssembledBlockOutcome {
@@ -1534,14 +1572,38 @@ impl ChainExtension for BscChainExtension {
         sender: Address,
         head_header: &BlockHeader,
     ) -> Result<(), String> {
+        let spec = self.executor.chain_spec();
+        let next_num = head_header.number.saturating_add(1);
+        let head_ts = head_header.timestamp;
+        match tx {
+            Transaction::LegacyTransaction(_) => {}
+            Transaction::EIP2930Transaction(_) => {
+                if !spec.is_berlin_active_at_block(next_num) {
+                    return Err("eip-2930 transaction type is not supported before Berlin".into());
+                }
+            }
+            Transaction::EIP1559Transaction(_) => {
+                if !spec.is_london_active_at_block(next_num) {
+                    return Err("eip-1559 transaction type is not supported before London".into());
+                }
+            }
+            Transaction::EIP4844Transaction(_) => {
+                if !spec.is_cancun_active_at_timestamp(next_num, head_ts) {
+                    return Err("blob transaction type is not supported before Cancun".into());
+                }
+            }
+            Transaction::EIP7702Transaction(_) => {
+                if !spec.is_pascal_active_at_timestamp(next_num, head_ts) {
+                    return Err("eip-7702 transaction type is not supported before Pascal".into());
+                }
+            }
+            _ => return Err("transaction type not supported on BSC".into()),
+        }
         let tx_to = match tx.to() {
             TxKind::Call(a) => Some(a),
             TxKind::Create => None,
         };
-        if self
-            .executor
-            .chain_spec()
-            .is_nano_active_at_block(head_header.number)
+        if spec.is_nano_active_at_block(head_header.number)
             && (blacklist::is_blacklisted(&sender)
                 || tx_to.is_some_and(|to| blacklist::is_blacklisted(&to)))
         {
@@ -1575,11 +1637,9 @@ impl ChainExtension for BscChainExtension {
         block_hash: H256,
         store: &Store,
     ) -> (Option<U256>, Option<u64>) {
-        let td = store
-            .get_block_total_difficulty(block_hash)
-            .ok()
-            .flatten()
-            .or(Some(header.difficulty));
+        let td = Some(resolve_or_backfill_total_difficulty(
+            store, header, block_hash,
+        ));
         let ms = Some(calculate_millisecond_timestamp(header));
         (td, ms)
     }
@@ -1600,6 +1660,55 @@ impl ChainExtension for BscChainExtension {
 
     fn new_head_header_extras(&self, header: &BlockHeader) -> (Option<U256>, Option<u64>) {
         (None, Some(calculate_millisecond_timestamp(header)))
+    }
+
+    fn required_blob_sidecar_version(&self, _fork: Fork) -> Option<u8> {
+        // BSC does not enable EIP-7594 PeerDAS v1 cell proofs even when Osaka EVM opcodes are active.
+        Some(0)
+    }
+
+    fn sync_safe_and_finalized_numbers(
+        &self,
+        head_hash: H256,
+        pending_canonical: &[(u64, H256)],
+        store: &Store,
+    ) -> (Option<u64>, Option<u64>) {
+        let is_known_canonical = |num: u64, hash: H256| -> bool {
+            !hash.is_zero()
+                && (pending_canonical
+                    .iter()
+                    .any(|&(n, h)| n == num && h == hash)
+                    || store.get_canonical_block_hash_sync(num).ok().flatten() == Some(hash))
+        };
+        let genesis_hash = self.executor.chain_spec().genesis_hash();
+        let genesis_ok = is_known_canonical(0, genesis_hash);
+        let Some(snap) = self
+            .executor
+            .snapshot_provider()
+            .snapshot(head_hash)
+            .ok()
+            .flatten()
+        else {
+            let fallback = genesis_ok.then_some(0);
+            return (fallback, fallback);
+        };
+        let resolve_vote = |num: u64, hash: H256| -> Option<u64> {
+            if hash.is_zero() {
+                genesis_ok.then_some(0)
+            } else if is_known_canonical(num, hash) {
+                Some(num)
+            } else {
+                None
+            }
+        };
+        let safe = resolve_vote(snap.vote_data.target_number, snap.vote_data.target_hash);
+        let mut finalized = resolve_vote(snap.vote_data.source_number, snap.vote_data.source_hash);
+        if let (Some(f), Some(s)) = (finalized, safe)
+            && f > s
+        {
+            finalized = Some(s);
+        }
+        (safe, finalized)
     }
 
     fn on_canonical_head_advanced(&self, _version: u64, head: &BlockHeader) {

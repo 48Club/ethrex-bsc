@@ -379,18 +379,21 @@ impl BscNodeHandle {
             .ok()
             .flatten()
             .is_some();
-        let effective_syncmode = if cfg.syncmode == ethrex_p2p::sync::SyncMode::Snap
-            && latest_block_on_disk > 0
+        let already_synced_db = latest_block_on_disk > 0
             && !has_snap_checkpoint
-            && !self.ctx.store.is_snap_sync_active()
-        {
-            tracing::info!(
-                "[bsc_node] database already synced at block={latest_block_on_disk}; auto-switching SyncManager from snap to full"
-            );
-            ethrex_p2p::sync::SyncMode::Full
-        } else {
-            cfg.syncmode.clone()
-        };
+            && !self.ctx.store.is_snap_sync_active();
+        let effective_syncmode =
+            if cfg.syncmode == ethrex_p2p::sync::SyncMode::Snap && already_synced_db {
+                tracing::info!(
+                    "[bsc_node] database already synced at block={latest_block_on_disk}; auto-switching SyncManager from snap to full"
+                );
+                ethrex_p2p::sync::SyncMode::Full
+            } else {
+                cfg.syncmode.clone()
+            };
+        if !cfg.p2p_enabled || already_synced_db {
+            self.ctx.blockchain.set_synced();
+        }
         let syncer = SyncManager::new(
             peer_handler.clone(),
             &effective_syncmode,

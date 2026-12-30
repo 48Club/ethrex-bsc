@@ -18,10 +18,28 @@ pub fn handle_miner_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value,
             Ok(json!(true))
         }
         "miner_stop" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
             ctx.mining.set_mining(false);
             Ok(json!(true))
         }
-        "miner_mining" | "eth_mining" => Ok(json!(ctx.mining.is_mining())),
+        "miner_mining" | "eth_mining" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
+            Ok(json!(ctx.mining.is_mining()))
+        }
         "miner_setEtherbase" => {
             let s = first_string_param(req, "etherbase")?;
             let addr = Address::from_str(s.trim_start_matches("0x"))

@@ -69,6 +69,16 @@ pub fn handle_parlia_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value
 }
 
 fn load_snapshot(hash: H256, ctx: &BscNodeContext) -> Result<Snapshot, RpcErr> {
+    if ctx
+        .store
+        .get_block_header_by_hash(hash)
+        .map_err(|e| RpcErr::Internal(e.to_string()))?
+        .is_none()
+    {
+        return Err(RpcErr::ResourceNotFound(format!(
+            "block {hash:#x} not found"
+        )));
+    }
     ctx.snapshot_provider
         .snapshot(hash)
         .map_err(|e| RpcErr::Internal(e.to_string()))?
@@ -92,9 +102,11 @@ pub(crate) fn parse_hash_param(req: &RpcRequest, index: usize) -> Result<H256, R
         .ok_or_else(|| RpcErr::MissingParam(format!("param[{index}] blockHash")))?;
     let s: String =
         serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
-    H256::from_str(s.trim_start_matches("0x"))
-        .or_else(|_| H256::from_str(&s))
-        .map_err(|e| RpcErr::BadParams(format!("invalid H256 {s}: {e}")))
+    let hex_s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| RpcErr::BadParams(format!("invalid H256 {s}: missing 0x prefix")))?;
+    H256::from_str(hex_s).map_err(|e| RpcErr::BadParams(format!("invalid H256 {s}: {e}")))
 }
 
 pub(crate) fn resolve_optional_block_param_hash(
@@ -129,9 +141,17 @@ pub(crate) fn resolve_block_param_hash(
         }
         Value::String(tag) => resolve_tag_or_hex(&tag, ctx),
         Value::Object(obj) => {
+            if obj.contains_key("blockHash") && obj.contains_key("blockNumber") {
+                return Err(RpcErr::BadParams(
+                    "cannot specify both blockHash and blockNumber".into(),
+                ));
+            }
             if let Some(Value::String(bh)) = obj.get("blockHash") {
-                H256::from_str(bh.trim_start_matches("0x"))
-                    .map_err(|e| RpcErr::BadParams(e.to_string()))
+                let hex_s = bh
+                    .strip_prefix("0x")
+                    .or_else(|| bh.strip_prefix("0X"))
+                    .ok_or_else(|| RpcErr::BadParams("blockHash missing 0x prefix".into()))?;
+                H256::from_str(hex_s).map_err(|e| RpcErr::BadParams(e.to_string()))
             } else if let Some(Value::String(bn)) = obj.get("blockNumber") {
                 resolve_tag_or_hex(bn, ctx)
             } else {
@@ -176,14 +196,29 @@ fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
                 f
             })
         }
-        hex_str if hex_str.starts_with("0x") && hex_str.len() == 66 => {
+        hex_str
+            if (hex_str.starts_with("0x") || hex_str.starts_with("0X")) && hex_str.len() == 66 =>
+        {
             H256::from_str(&hex_str[2..]).map_err(|e| RpcErr::BadParams(e.to_string()))
         }
         hex_or_dec => {
-            let num = if let Some(stripped) = hex_or_dec.strip_prefix("0x") {
+            let num = if let Some(stripped) = hex_or_dec
+                .strip_prefix("0x")
+                .or_else(|| hex_or_dec.strip_prefix("0X"))
+            {
+                if stripped.is_empty() || stripped.starts_with('+') {
+                    return Err(RpcErr::BadParams(format!(
+                        "invalid hex block number: {hex_or_dec}"
+                    )));
+                }
                 u64::from_str_radix(stripped, 16)
                     .map_err(|e| RpcErr::BadParams(format!("invalid hex block number: {e}")))?
             } else {
+                if hex_or_dec.starts_with('+') {
+                    return Err(RpcErr::BadParams(format!(
+                        "invalid block number: {hex_or_dec}"
+                    )));
+                }
                 hex_or_dec
                     .parse::<u64>()
                     .map_err(|e| RpcErr::BadParams(format!("invalid block number: {e}")))?
@@ -206,6 +241,6 @@ pub(crate) fn canonical_hash_at_number(num: u64, ctx: &BscNodeContext) -> Result
         .store
         .get_block_header(num)
         .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .ok_or_else(|| RpcErr::Internal(format!("block #{num} not found")))?;
+        .ok_or_else(|| RpcErr::ResourceNotFound(format!("block #{num} not found")))?;
     Ok(hdr.hash())
 }

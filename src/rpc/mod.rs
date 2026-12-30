@@ -103,6 +103,22 @@ impl CustomRpcHandler for BscRpcHandler {
                 }
                 Some(Ok(Bytes::from_static(b"[]")))
             }
+            "eth_mining" => {
+                if let Some(params) = req.params.as_deref()
+                    && !params.is_empty()
+                {
+                    return Some(Err(RpcErr::BadParams(format!(
+                        "Expected no params and {} were provided",
+                        params.len()
+                    ))));
+                }
+                let out = if self.ctx.mining.is_mining() {
+                    Bytes::from_static(b"true")
+                } else {
+                    Bytes::from_static(b"false")
+                };
+                Some(Ok(out))
+            }
             "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
                 Some(handle_get_uncle_null_raw(req))
             }

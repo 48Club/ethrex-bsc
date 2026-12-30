@@ -348,6 +348,14 @@ impl BscChainSpec {
         store.add_initial_state(block0_genesis).await?;
         store.set_chain_config(&self.genesis.config).await?;
         store.set_block_total_difficulty(self.genesis_hash, self.genesis_header.difficulty)?;
+        if store.get_latest_block_number()? == 0
+            && (store.get_safe_block_number().await?.is_none()
+                || store.get_finalized_block_number().await?.is_none())
+        {
+            store
+                .forkchoice_update(Vec::new(), 0, self.genesis_hash, Some(0), Some(0))
+                .await?;
+        }
         Ok(())
     }
 

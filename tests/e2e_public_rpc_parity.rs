@@ -296,7 +296,25 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         );
     }
 
-    // Standard compatibility stubs
+    // Standard compatibility stubs & genesis safe/finalized/syncing defaults
+    assert_eq!(
+        rpc_post(http_addr, "eth_syncing", json!([])).await["result"],
+        json!(false)
+    );
+    assert_eq!(
+        rpc_post(http_addr, "eth_getBlockByNumber", json!(["safe", false])).await["result"]
+            ["number"],
+        json!("0x0")
+    );
+    assert_eq!(
+        rpc_post(
+            http_addr,
+            "eth_getBlockByNumber",
+            json!(["finalized", false])
+        )
+        .await["result"]["number"],
+        json!("0x0")
+    );
     assert_eq!(rpc_post(http_addr, "eth_accounts", json!([])).await["result"], json!([]));
     assert_eq!(
         rpc_post(http_addr, "eth_etherbase", json!([])).await["result"],
@@ -310,6 +328,15 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         )
         .await["result"],
         Value::Null
+    );
+    assert!(
+        rpc_post(
+            http_addr,
+            "eth_getUncleByBlockNumberAndIndex",
+            json!([123, {}])
+        )
+        .await["error"]
+            .is_object()
     );
 
     // Log range limit (`RangeLimit = 5000`)
@@ -334,9 +361,14 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws_stream.write_all(handshake.as_bytes()).await.unwrap();
-    let mut hs_buf = [0u8; 512];
-    let n = ws_stream.read(&mut hs_buf).await.unwrap();
-    let hs_str = std::str::from_utf8(&hs_buf[..n]).unwrap();
+    let mut hs_buf = Vec::with_capacity(256);
+    while !hs_buf.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        let n = ws_stream.read(&mut byte).await.unwrap();
+        assert!(n == 1 && hs_buf.len() < 4_096, "incomplete WS upgrade headers");
+        hs_buf.push(byte[0]);
+    }
+    let hs_str = std::str::from_utf8(&hs_buf).unwrap();
     assert!(hs_str.contains("101 Switching Protocols"), "WS handshake: {hs_str}");
 
     ws_stream
@@ -746,7 +778,53 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     assert!(sim_blk["milliTimestamp"].as_str().is_some());
     assert_eq!(sim_blk["totalDifficulty"], json!("0x5")); // block #1 TD (3) + sim difficulty (2) = 5
     assert_eq!(sim_blk["baseFeePerGas"], json!("0x0"));
+    assert_eq!(
+        sim_blk["requestsHash"],
+        json!("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
     assert!(sim_blk["transactions"][0]["blockTimestamp"].as_str().is_some());
+
+    // 5f. Verify post-SnapSync `resolve_or_backfill_total_difficulty` reconstructs cumulative TD
+    //     across headers whose per-block TD was not populated during header-only SnapSync!
+    let anchor_hdr = BlockHeader {
+        number: 100,
+        difficulty: U256::from(2u64),
+        ..Default::default()
+    };
+    let anchor_hash = anchor_hdr.hash();
+    let h101 = BlockHeader {
+        parent_hash: anchor_hash,
+        number: 101,
+        difficulty: U256::from(2u64),
+        ..Default::default()
+    };
+    let h101_hash = h101.hash();
+    let h102 = BlockHeader {
+        parent_hash: h101_hash,
+        number: 102,
+        difficulty: U256::from(2u64),
+        ..Default::default()
+    };
+    let h102_hash = h102.hash();
+    node.ctx
+        .store
+        .add_block_headers(vec![anchor_hdr, h101.clone(), h102.clone()])
+        .await
+        .unwrap();
+    node.ctx
+        .store
+        .set_block_total_difficulty(anchor_hash, U256::from(200u64))
+        .unwrap();
+    let backfilled = ethrex_bsc::evm::executor::resolve_or_backfill_total_difficulty(
+        &node.ctx.store,
+        &h102,
+        h102_hash,
+    );
+    assert_eq!(backfilled, U256::from(204u64));
+    assert_eq!(
+        node.ctx.store.get_block_total_difficulty(h101_hash).unwrap(),
+        Some(U256::from(202u64))
+    );
 
     node.shutdown().await;
 }
@@ -1087,7 +1165,7 @@ async fn test_rpc_evm_timeout_aborts_infinite_loop_call() {
         http_addr,
         "eth_call",
         json!([
-            {"to": format!("{loop_target:#x}"), "gas": "0x7fffffff"},
+            {"to": format!("{loop_target:#x}"), "gas": "0x7fffffffffffffff"},
             "0x0",
             {format!("{loop_target:#x}"): {"code": "0x5b5f56"}}
         ]),

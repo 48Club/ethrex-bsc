@@ -207,7 +207,7 @@ fn resolve_cas20_target_header(
                 .get_block_header_by_hash(block_hash)
                 .map_err(|e| RpcErr::Internal(format!("failed to load header: {e}")))?
                 .map(Arc::new)
-                .ok_or_else(|| RpcErr::BadParams("block not found".into()))
+                .ok_or_else(|| RpcErr::ResourceNotFound("block not found".into()))
         }
     }
 }
@@ -367,7 +367,7 @@ fn read_cas20_token_infos_raw(
 fn _assert_token_info_type_used(_: Option<TokenInfo>) {}
 
 /// Returns `null` for `eth_getUncleByBlockNumberAndIndex` / `eth_getUncleByBlockHashAndIndex`
-/// (PoSA BSC blocks never carry ommers).
+/// after validating parameters (PoSA BSC blocks never carry ommers).
 pub fn handle_get_uncle_null_raw(req: &RpcRequest) -> Result<Bytes, RpcErr> {
     let params = req
         .params
@@ -379,7 +379,48 @@ pub fn handle_get_uncle_null_raw(req: &RpcRequest) -> Result<Bytes, RpcErr> {
             params.len()
         )));
     }
+    if req.method == "eth_getUncleByBlockHashAndIndex" {
+        let _ = super::parlia::parse_hash_param(req, 0)?;
+    } else {
+        validate_block_number_or_tag_param(params[0].get())?;
+    }
+    validate_hex_u64_param(params[1].get(), "uncle index")?;
     Ok(Bytes::from_static(b"null"))
+}
+
+fn validate_block_number_or_tag_param(raw_json: &str) -> Result<(), RpcErr> {
+    let s: String =
+        serde_json::from_str(raw_json).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    if matches!(
+        s.as_str(),
+        "earliest" | "finalized" | "safe" | "latest" | "pending"
+    ) {
+        return Ok(());
+    }
+    let hex_s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| RpcErr::BadParams(format!("invalid block number or tag: {s}")))?;
+    if hex_s.is_empty() || hex_s.starts_with('+') {
+        return Err(RpcErr::BadParams(format!("invalid hex block number: {s}")));
+    }
+    u64::from_str_radix(hex_s, 16)
+        .map(|_| ())
+        .map_err(|e| RpcErr::BadParams(format!("invalid hex block number: {e}")))
+}
+
+fn validate_hex_u64_param(raw_json: &str, name: &str) -> Result<u64, RpcErr> {
+    let s: String =
+        serde_json::from_str(raw_json).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    let hex_s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| RpcErr::BadParams(format!("invalid {name}: expected 0x-prefixed hex")))?;
+    if hex_s.is_empty() || hex_s.starts_with('+') {
+        return Err(RpcErr::BadParams(format!("invalid {name}: {s}")));
+    }
+    u64::from_str_radix(hex_s, 16)
+        .map_err(|e| RpcErr::BadParams(format!("invalid {name}: {e}")))
 }
 
 /// Maxwell/Fermi epoch lookback cap (`epochLength = 1000`) used by `go-bsc`
