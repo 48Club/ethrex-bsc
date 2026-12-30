@@ -142,6 +142,7 @@ impl EvnConfig {
 #[derive(Default)]
 struct HeadNotifierState {
     callback: Option<HeadNotifier>,
+    last_version: u64,
     last_notified_hash: Option<H256>,
 }
 
@@ -153,10 +154,29 @@ impl HeadNotifierSlot {
         self.0.write().callback = Some(notifier);
     }
 
-    /// Invokes the registered head notifier if `header.hash()` differs from the most recently
-    /// notified canonical head, deduplicating notifications across `BscBlockImporter` and
-    /// `SyncManager` / `Blockchain::notify_canonical_head_advanced`.
-    pub fn notify(&self, header: BlockHeader) {
+    /// Registers `notifier` and seeds `(initial_version, initial_hash)` from the current
+    /// canonical head so pre-existing startup/genesis blocks are not re-emitted as spurious
+    /// `newHeads` notifications when an idle or failed sync cycle finishes.
+    pub fn set_with_initial_head(
+        &self,
+        notifier: HeadNotifier,
+        initial_version: u64,
+        initial_hash: Option<H256>,
+    ) {
+        let mut guard = self.0.write();
+        guard.callback = Some(notifier);
+        if initial_version > guard.last_version {
+            guard.last_version = initial_version;
+        }
+        if guard.last_notified_hash.is_none() {
+            guard.last_notified_hash = initial_hash;
+        }
+    }
+
+    /// Invokes the registered head notifier for a monotonically versioned canonical head
+    /// snapshot (`version > 0`), discarding out-of-order (`version <= last_version`) or
+    /// duplicate (`header.hash() == last_notified_hash`) notifications.
+    pub fn notify_versioned(&self, version: u64, header: BlockHeader) {
         if self.0.read().callback.is_none() {
             return;
         }
@@ -166,6 +186,12 @@ impl HeadNotifierSlot {
             let Some(cb) = guard.callback.clone() else {
                 return;
             };
+            if version > 0 {
+                if version <= guard.last_version {
+                    return;
+                }
+                guard.last_version = version;
+            }
             if guard.last_notified_hash == Some(hash) {
                 return;
             }
@@ -173,6 +199,10 @@ impl HeadNotifierSlot {
             cb
         };
         cb(header);
+    }
+
+    pub fn notify(&self, header: BlockHeader) {
+        self.notify_versioned(0, header);
     }
 }
 
@@ -268,7 +298,21 @@ impl BscNodeContext {
         self.head_notifier.set(notifier);
     }
 
+    pub fn set_head_notifier_with_initial(
+        &self,
+        notifier: HeadNotifier,
+        initial_version: u64,
+        initial_hash: Option<H256>,
+    ) {
+        self.head_notifier
+            .set_with_initial_head(notifier, initial_version, initial_hash);
+    }
+
     pub fn notify_new_head(&self, header: BlockHeader) {
         self.head_notifier.notify(header);
+    }
+
+    pub fn notify_new_head_versioned(&self, version: u64, header: BlockHeader) {
+        self.head_notifier.notify_versioned(version, header);
     }
 }

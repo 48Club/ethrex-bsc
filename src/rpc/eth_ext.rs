@@ -223,12 +223,17 @@ pub fn handle_get_cas20_token_info_raw(
     bsc_ctx: &BscNodeContext,
     cache: &Cas20InfoCache,
 ) -> Result<Bytes, RpcErr> {
-    let raw_addr = req
+    let params = req
         .params
-        .as_ref()
-        .and_then(|p| p.first())
+        .as_deref()
         .ok_or_else(|| RpcErr::BadParams("missing CAS20 token address".into()))?;
-    let addr = parse_cas20_address_fast(raw_addr.get())?;
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 or 2 params and {} were provided",
+            params.len()
+        )));
+    }
+    let addr = parse_cas20_address_fast(params[0].get())?;
     let mut out = read_cas20_token_infos_raw(&[addr], req, 1, bsc_ctx, cache)?;
     out.pop()
         .flatten()
@@ -241,13 +246,18 @@ pub fn handle_get_cas20_token_info_batch_raw(
     bsc_ctx: &BscNodeContext,
     cache: &Cas20InfoCache,
 ) -> Result<Bytes, RpcErr> {
-    let raw_addrs = req
+    let params = req
         .params
-        .as_ref()
-        .and_then(|p| p.first())
+        .as_deref()
         .ok_or_else(|| RpcErr::BadParams("missing CAS20 token address list".into()))?;
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 or 2 params and {} were provided",
+            params.len()
+        )));
+    }
     let addrs: Vec<alloy_primitives::Address> =
-        serde_json::from_str(raw_addrs.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+        serde_json::from_str(params[0].get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
     if addrs.len() > CAS20_BATCH_LIMIT {
         return Err(RpcErr::BadParams(format!(
             "batch of {} exceeds the limit of {CAS20_BATCH_LIMIT}",

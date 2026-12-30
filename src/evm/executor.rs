@@ -1711,8 +1711,8 @@ impl ChainExtension for BscChainExtension {
         (safe, finalized)
     }
 
-    fn on_canonical_head_advanced(&self, _version: u64, head: &BlockHeader) {
-        self.head_notifier.notify(head.clone());
+    fn on_canonical_head_advanced(&self, version: u64, head: &BlockHeader) {
+        self.head_notifier.notify_versioned(version, head.clone());
     }
 }
 

@@ -19,26 +19,31 @@ use crate::{
 pub fn handle_parlia_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         "parlia_getSnapshot" => {
+            ensure_max_params(req, 1)?;
             let hash = resolve_block_param_hash(req, 0, ctx)?;
             let snap = load_snapshot(hash, ctx)?;
             Ok(snapshot_to_rpc_json(&snap))
         }
         "parlia_getSnapshotAtHash" => {
+            ensure_max_params(req, 1)?;
             let hash = parse_hash_param(req, 0)?;
             let snap = load_snapshot(hash, ctx)?;
             Ok(snapshot_to_rpc_json(&snap))
         }
         "parlia_getValidators" | "parlia_getSigners" => {
+            ensure_max_params(req, 1)?;
             let hash = resolve_block_param_hash(req, 0, ctx)?;
             let snap = load_snapshot(hash, ctx)?;
             Ok(validators_to_rpc_json(&snap))
         }
         "parlia_getValidatorsAtHash" | "parlia_getSignersAtHash" => {
+            ensure_max_params(req, 1)?;
             let hash = parse_hash_param(req, 0)?;
             let snap = load_snapshot(hash, ctx)?;
             Ok(validators_to_rpc_json(&snap))
         }
         "parlia_getJustifiedNumberAndHash" => {
+            ensure_max_params(req, 1)?;
             let hash = resolve_optional_block_param_hash(req, 0, ctx)?;
             let snap = load_snapshot(hash, ctx)?;
             let (num, j_hash) = if snap.vote_data.target_hash.is_zero() {
@@ -52,6 +57,7 @@ pub fn handle_parlia_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value
             }))
         }
         "parlia_getFinalizedNumberAndHash" => {
+            ensure_max_params(req, 1)?;
             let hash = resolve_optional_block_param_hash(req, 0, ctx)?;
             let snap = load_snapshot(hash, ctx)?;
             let (num, f_hash) = if snap.vote_data.source_hash.is_zero() {
@@ -66,6 +72,18 @@ pub fn handle_parlia_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value
         }
         other => Err(RpcErr::MethodNotFound(other.to_string())),
     }
+}
+
+fn ensure_max_params(req: &RpcRequest, max: usize) -> Result<(), RpcErr> {
+    if let Some(params) = req.params.as_deref()
+        && params.len() > max
+    {
+        return Err(RpcErr::BadParams(format!(
+            "Expected at most {max} param(s) and {} were provided",
+            params.len()
+        )));
+    }
+    Ok(())
 }
 
 fn load_snapshot(hash: H256, ctx: &BscNodeContext) -> Result<Snapshot, RpcErr> {
@@ -146,12 +164,42 @@ pub(crate) fn resolve_block_param_hash(
                     "cannot specify both blockHash and blockNumber".into(),
                 ));
             }
+            let require_canonical = match obj.get("requireCanonical") {
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(RpcErr::BadParams(
+                        "EIP-1898 `requireCanonical` must be a boolean".into(),
+                    ));
+                }
+                None => false,
+            };
             if let Some(Value::String(bh)) = obj.get("blockHash") {
                 let hex_s = bh
                     .strip_prefix("0x")
                     .or_else(|| bh.strip_prefix("0X"))
                     .ok_or_else(|| RpcErr::BadParams("blockHash missing 0x prefix".into()))?;
-                H256::from_str(hex_s).map_err(|e| RpcErr::BadParams(e.to_string()))
+                let hash = H256::from_str(hex_s).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+                if require_canonical {
+                    let Some(hdr) = ctx
+                        .store
+                        .get_block_header_by_hash(hash)
+                        .map_err(|e| RpcErr::Internal(e.to_string()))?
+                    else {
+                        return Err(RpcErr::ResourceNotFound(format!(
+                            "block {hash:#x} not found"
+                        )));
+                    };
+                    let canonical = ctx
+                        .store
+                        .get_canonical_block_hash_sync(hdr.number)
+                        .map_err(|e| RpcErr::Internal(e.to_string()))?;
+                    if canonical != Some(hash) {
+                        return Err(RpcErr::ServerError(format!(
+                            "hash {hash:#x} is not currently canonical"
+                        )));
+                    }
+                }
+                Ok(hash)
             } else if let Some(Value::String(bn)) = obj.get("blockNumber") {
                 resolve_tag_or_hex(bn, ctx)
             } else {

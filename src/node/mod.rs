@@ -412,9 +412,19 @@ impl BscNodeHandle {
                 self.ctx.blockchain.options.chain_extension.clone(),
             );
             let notify_mgr = sub_mgr.clone();
-            self.ctx.set_head_notifier(Arc::new(move |hdr| {
-                let _ = notify_mgr.new_head(hdr);
-            }));
+            let (init_ver, init_hdr) = self.ctx.store.canonical_head_snapshot();
+            let init_hash = if init_ver > 0 || latest_block_on_disk > 0 {
+                Some(init_hdr.hash())
+            } else {
+                Some(self.ctx.chain_spec.genesis_hash())
+            };
+            self.ctx.set_head_notifier_with_initial(
+                Arc::new(move |hdr| {
+                    let _ = notify_mgr.new_head(hdr);
+                }),
+                init_ver,
+                init_hash,
+            );
             WebSocketConfig {
                 addr,
                 subscription_manager: sub_mgr,

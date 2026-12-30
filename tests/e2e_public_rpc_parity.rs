@@ -635,14 +635,18 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
             json!(format!("0x{expected_num:x}"))
         );
     }
-    let mut synced_hdr = node.ctx.store.get_block_header(7).unwrap().unwrap();
+    let (base_ver, base_hdr) = node.ctx.store.canonical_head_snapshot();
+    let mut synced_hdr = base_hdr.clone();
     synced_hdr.number = 8;
     synced_hdr.timestamp += 1;
     synced_hdr.hash = Default::default();
     node.ctx
         .blockchain
-        .notify_canonical_head_advanced(8, synced_hdr.clone());
-    // Re-notifying the exact same canonical head via `notify_new_head` must be deduplicated.
+        .notify_canonical_head_advanced(base_ver + 1, synced_hdr.clone());
+    // Both an out-of-order stale version (`base_ver`) and a duplicate hash must be discarded.
+    node.ctx
+        .blockchain
+        .notify_canonical_head_advanced(base_ver, base_hdr);
     node.ctx.notify_new_head(synced_hdr.clone());
     let mut synced_hdr_9 = synced_hdr;
     synced_hdr_9.number = 9;
@@ -650,7 +654,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     synced_hdr_9.hash = Default::default();
     node.ctx
         .blockchain
-        .notify_canonical_head_advanced(9, synced_hdr_9);
+        .notify_canonical_head_advanced(base_ver + 2, synced_hdr_9);
     let sync_frame_8: Value =
         serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
     assert_eq!(sync_frame_8["params"]["result"]["number"], json!("0x8"));
@@ -757,7 +761,9 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         "expected prevRandao < 1000 error, got {bad_randao}"
     );
 
-    // 5e. `eth_simulateV1` returns `milliTimestamp`, cumulative `totalDifficulty`, `blockTimestamp`, and `0x44` = `2`!
+    // 5e. `eth_simulateV1` returns `milliTimestamp`, cumulative `totalDifficulty`,
+    //     `blockTimestamp`, effective `gasPrice` (`0.05 Gwei` rather than `3 Gwei`
+    //     `maxFeePerGas` when `baseFee == 0`), and `0x44` = `2`!
     let sim_res = rpc_post(
         http_addr,
         "eth_simulateV1",
@@ -765,7 +771,12 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
             {
                 "blockStateCalls": [{
                     "blockOverrides": {"prevRandao": randao_500},
-                    "calls": [{"from": format!("{:#x}", user.address()), "to": format!("{INSPECT_CONTRACT:#x}")}]
+                    "calls": [{
+                        "from": format!("{:#x}", user.address()),
+                        "to": format!("{INSPECT_CONTRACT:#x}"),
+                        "maxFeePerGas": "0xb2d05e00",
+                        "maxPriorityFeePerGas": "0x2faf080"
+                    }]
                 }],
                 "returnFullTransactions": true,
                 "validation": true
@@ -783,6 +794,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         json!("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     );
     assert!(sim_blk["transactions"][0]["blockTimestamp"].as_str().is_some());
+    assert_eq!(sim_blk["transactions"][0]["gasPrice"], json!("0x2faf080"));
 
     // 5f. Verify post-SnapSync `resolve_or_backfill_total_difficulty` reconstructs cumulative TD
     //     across headers whose per-block TD was not populated during header-only SnapSync!
@@ -824,6 +836,28 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     assert_eq!(
         node.ctx.store.get_block_total_difficulty(h101_hash).unwrap(),
         Some(U256::from(202u64))
+    );
+
+    // 5g. Verify EIP-1898 `requireCanonical: true` rejects non-canonical stored header `h101_hash`.
+    let non_canon_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "parlia_getValidators",
+        "params": [{"blockHash": format!("{h101_hash:#x}"), "requireCanonical": true}]
+    })
+    .to_string();
+    ws_stream
+        .write_all(&ws_encode_masked_text(&non_canon_req))
+        .await
+        .unwrap();
+    let non_canon_resp: Value =
+        serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert!(
+        non_canon_resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not currently canonical"),
+        "expected non-canonical EIP-1898 rejection, got {non_canon_resp}"
     );
 
     node.shutdown().await;
