@@ -124,7 +124,13 @@ pub async fn handle_bsc_eth_or_admin_rpc(
                     params.len()
                 ))));
             }
-            Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase()))))
+            let eb = bsc_ctx.mining.etherbase();
+            if eb.is_zero() {
+                return Some(Err(RpcErr::ServerError(
+                    "etherbase must be explicitly specified".into(),
+                )));
+            }
+            Some(Ok(json!(format!("{eb:#x}"))))
         }
         "eth_health" => {
             if let Some(params) = req.params.as_deref()

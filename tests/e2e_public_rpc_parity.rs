@@ -936,6 +936,14 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
             "pre-London / BSC genesis feeHistory failed: {fh_gen}"
         );
         assert_eq!(fh_gen["result"]["baseFeePerBlobGas"], json!(["0x0", "0x0"]));
+
+        for method in ["eth_coinbase", "eth_etherbase"] {
+            let eb_res = rpc_post(addr, method, json!([])).await;
+            assert_eq!(
+                eb_res["error"]["message"],
+                json!("etherbase must be explicitly specified")
+            );
+        }
     }
 
     // 2. Divergence A — Nano Blacklist block height (`21,962,149` on Mainnet `56` vs `23,482,428` on Chapel `97`):
