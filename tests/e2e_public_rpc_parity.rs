@@ -636,6 +636,18 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         );
     }
     let (base_ver, base_hdr) = node.ctx.store.canonical_head_snapshot();
+    // Stateless SnapSync anchor header (even after `SnapSyncActiveGuard` drops and
+    // `is_snap_sync_active() == false`) must NOT emit a phantom `newHeads` frame or advance
+    // `HeadNotifierSlot`'s watermark.
+    let mut stateless_anchor_hdr = base_hdr.clone();
+    stateless_anchor_hdr.number = 100_000;
+    stateless_anchor_hdr.state_root = H256::from_low_u64_be(0xdead_beef);
+    stateless_anchor_hdr.hash = Default::default();
+    assert!(!node.ctx.store.is_snap_sync_active());
+    node.ctx
+        .blockchain
+        .notify_canonical_head_advanced(base_ver + 1, stateless_anchor_hdr);
+
     let mut synced_hdr = base_hdr.clone();
     synced_hdr.number = 8;
     synced_hdr.timestamp += 1;

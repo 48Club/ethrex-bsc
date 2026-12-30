@@ -1712,7 +1712,13 @@ impl ChainExtension for BscChainExtension {
     }
 
     fn on_canonical_head_advanced(&self, version: u64, head: &BlockHeader) {
-        if self.executor.store.is_snap_sync_active() {
+        if self.executor.store.is_snap_sync_active()
+            || !self
+                .executor
+                .store
+                .has_state_root_memoized(head.state_root)
+                .unwrap_or(false)
+        {
             return;
         }
         self.head_notifier.notify_versioned(version, head.clone());
