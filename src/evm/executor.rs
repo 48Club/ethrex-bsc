@@ -1573,27 +1573,27 @@ impl ChainExtension for BscChainExtension {
         head_header: &BlockHeader,
     ) -> Result<(), String> {
         let spec = self.executor.chain_spec();
-        let next_num = head_header.number.saturating_add(1);
+        let head_num = head_header.number;
         let head_ts = head_header.timestamp;
         match tx {
             Transaction::LegacyTransaction(_) => {}
             Transaction::EIP2930Transaction(_) => {
-                if !spec.is_berlin_active_at_block(next_num) {
+                if !spec.is_berlin_active_at_block(head_num) {
                     return Err("eip-2930 transaction type is not supported before Berlin".into());
                 }
             }
             Transaction::EIP1559Transaction(_) => {
-                if !spec.is_london_active_at_block(next_num) {
+                if !spec.is_london_active_at_block(head_num) {
                     return Err("eip-1559 transaction type is not supported before London".into());
                 }
             }
             Transaction::EIP4844Transaction(_) => {
-                if !spec.is_cancun_active_at_timestamp(next_num, head_ts) {
+                if !spec.is_cancun_active_at_timestamp(head_num, head_ts) {
                     return Err("blob transaction type is not supported before Cancun".into());
                 }
             }
             Transaction::EIP7702Transaction(_) => {
-                if !spec.is_pascal_active_at_timestamp(next_num, head_ts) {
+                if !spec.is_pascal_active_at_timestamp(head_num, head_ts) {
                     return Err("eip-7702 transaction type is not supported before Pascal".into());
                 }
             }
@@ -1603,7 +1603,7 @@ impl ChainExtension for BscChainExtension {
             TxKind::Call(a) => Some(a),
             TxKind::Create => None,
         };
-        if spec.is_nano_active_at_block(head_header.number)
+        if spec.is_nano_active_at_block(head_num)
             && (blacklist::is_blacklisted(&sender)
                 || tx_to.is_some_and(|to| blacklist::is_blacklisted(&to)))
         {
