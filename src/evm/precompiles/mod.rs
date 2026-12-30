@@ -45,7 +45,7 @@ use crate::{
     chainspec::BscChainSpec,
     consensus::parlia::util::calculate_millisecond_timestamp,
     evm::{blacklist, executor::bsc_opcode_44_prev_randao},
-    hardforks::{BscHardfork, bsc::active_bsc_hardfork_at},
+    hardforks::{BscHardfork, BscHardforks, bsc::active_bsc_hardfork_at},
     system_contracts::{SYSTEM_ADDRESS, is_system_transaction},
 };
 
@@ -366,8 +366,10 @@ impl CustomPrecompiles for BscCustomPrecompiles {
             return Ok(());
         }
 
-        // Matches `go-bsc v1.8.3` `EVM.Run` (`ErrCoinbaseAsContract`) and `StateTransition`
-        // (`NanoBlackList` sender/recipient check).
+        // Matches `go-bsc v1.8.3` `EVM.Run` (`core/vm/interpreter.go:96`:
+        // `if evm.chainConfig.IsInBSC() && evm.Context.Coinbase.Cmp(contract.address) == 0`,
+        // enforced across all Parlia forks identically to `BscBlockExecutor`) and
+        // `StateTransition` (`NanoBlackList` sender/recipient check).
         env.prohibit_coinbase_execution = true;
         if !is_onchain_replay
             && is_nano

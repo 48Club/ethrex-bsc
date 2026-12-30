@@ -5,7 +5,7 @@ pub mod gpo;
 pub mod miner;
 pub mod parlia;
 
-use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use ethrex_rpc::{CustomRpcHandler, RpcApiContext, RpcErr, RpcNamespace, utils::RpcRequest};
@@ -31,11 +31,18 @@ pub struct BscRpcHandler {
     gpo: Arc<BscGasPriceOracle>,
     ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
     cors_domains: Option<Vec<String>>,
+    rpc_evm_timeout: Duration,
 }
 
 impl BscRpcHandler {
     pub fn new(ctx: BscNodeContext) -> Self {
-        Self::with_options(ctx, BscGpoConfig::default(), None, None)
+        Self::with_options(
+            ctx,
+            BscGpoConfig::default(),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
     }
 
     pub fn with_options(
@@ -43,6 +50,7 @@ impl BscRpcHandler {
         gpo_cfg: BscGpoConfig,
         ws_allowed_namespaces: Option<HashSet<RpcNamespace>>,
         cors_domains: Option<Vec<String>>,
+        rpc_evm_timeout: Duration,
     ) -> Self {
         Self {
             ctx,
@@ -50,6 +58,7 @@ impl BscRpcHandler {
             gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
             ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
             cors_domains,
+            rpc_evm_timeout,
         }
     }
 }
@@ -159,5 +168,9 @@ impl CustomRpcHandler for BscRpcHandler {
 
     fn cors_domains(&self) -> Option<&[String]> {
         self.cors_domains.as_deref()
+    }
+
+    fn rpc_evm_timeout(&self) -> Option<Duration> {
+        Some(self.rpc_evm_timeout)
     }
 }

@@ -191,7 +191,9 @@ fn test_cli_defaults_match_gobsc_public_rpc_safety() {
             .collect();
     assert_eq!(cfg.http_api, expected_public);
     assert_eq!(cfg.ws_api, expected_public);
+    assert_eq!(cfg.http_cors_domains, Some(Vec::new()));
     assert_eq!(cfg.rpc_gas_cap, 50_000_000);
+    assert_eq!(cfg.rpc_evm_timeout, std::time::Duration::from_secs(5));
     assert_eq!(
         cfg.rpc_tx_fee_cap_wei,
         Some(U256::from_dec_str("1000000000000000000").unwrap())
@@ -223,14 +225,15 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         funded.insert(addr, thousand_bnb);
     }
 
-    // 3-validator devnet with turn_length = 2 so consecutive blocks can share the same coinbase
-    // (`eth_getFinalizedBlock` distinct-validator walk verification).
-    let mut spec = BscChainSpec::local_devnet(
+    // 3-validator devnet (`period = 1`, `epoch = 200`, `turn_length = 2`) so consecutive blocks
+    // share the same in-turn coinbase (`(number / 2) % 3`), exercising distinct-validator finality.
+    let mut spec = BscChainSpec::local_devnet_with_turn_length(
         714,
         &[val1.address(), val2.address(), val3.address()],
         funded,
-        2,
+        1,
         200,
+        2,
     );
     spec.genesis.alloc.insert(
         INSPECT_CONTRACT,
@@ -467,9 +470,8 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     .await;
     let valid_tx_hash = send_res["result"].as_str().expect("tx hash").to_string();
 
-    // 4. Mine 4 blocks with rotating validators (with turn_length=2: #1 & #2 signed by one validator,
-    //    #3 & #4 signed by another validator) to test WS `newHeads`, GPO, `blockTimestamp`, and
-    //    distinct-validator `eth_getFinalizedBlock`!
+    // 4. Mine 4 blocks with rotating validators (`turn_length = 2`: #1 signed by V0, #2 & #3 signed
+    //    by V1, #4 signed by V2) to test WS `newHeads`, GPO, `blockTimestamp`, and finality!
     let signers = [val1.clone(), val2.clone(), val3.clone()];
     let base_ms = (chain_spec.genesis.timestamp + 2) * 1_000 + 375;
     let mut mined_blocks = Vec::new();
@@ -542,25 +544,16 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     let blk1_cached = rpc_post(http_addr, "eth_getBlockByNumber", json!(["0x1", true])).await;
     assert_eq!(blk1_full["result"], blk1_cached["result"]);
 
-    // 4e. Verify `eth_getFinalizedHeader` & `eth_getFinalizedBlock` distinct-`coinbase` logic!
-    // With 3 validators and `turn_length = 2`, blocks #3 and #4 have the SAME in-turn validator `V_b`,
-    // while block #2 has validator `V_a` (`V_a != V_b`).
-    // Therefore at head #4:
-    // - `verifiedValidatorNum = 1` -> confirms 1 distinct validator at `#4` (`0x4`)
-    // - `verifiedValidatorNum = 2` (or `-1` = ceil(3/2)=2, `-2` = ceil(6/3)=2) -> `#4` and `#3` both
-    //   have `V_b` (still 1 distinct validator!), so walking to `#2` (`V_a`) reaches 2 distinct
-    //   validators at `#2` (`0x2`), NOT `#4 - 2 = #2` by coincidence? Wait: let's mine block #5 too
-    //   so `#5` has `V_c`, `#4` & `#3` have `V_b`, `#2` & `#1` have `V_a`:
-    //   At head `#5` (`V_c`):
-    //   - `1` validator -> `#5`
-    //   - `2` validators (`-1`, `-2`) -> `#4` (`{V_c, V_b}`)
-    //   - `3` validators (`-3`) -> `#3` still `{V_c, V_b}`, walks to `#2` (`{V_c, V_b, V_a}`) -> `#2`!
-    //   Whereas naive `5 - 3` would NOT match if `turn_length` skipped `#3`, wait: `5 - 3 = 2`! Let's
-    //   mine `#6` (`V_c` second turn!) so `#6`=`V_c`, `#5`=`V_c`, `#4`=`V_b`, `#3`=`V_b`, `#2`=`V_a`, `#1`=`V_a`!
-    //   At head `#6`:
-    //   - `1` validator -> `#6`
-    //   - `2` validators (`-1`, `-2`) -> `#5` is STILL `V_c`, so must walk to `#4` (`0x4`, NOT `6 - 2 = 4`? Wait: for `verified=1` -> `6`, for `verified=2`: `#6`(Vc), `#5`(Vc), `#4`(Vb) -> `#4`; for `verified=3` (`-3`): `#3`(Vb), `#2`(Va) -> `#2` (`0x2`, whereas naive `6 - 3` would have been `0x3`!!))!
-    for step in 4..6u64 {
+    // 4e. Verify `eth_getFinalizedHeader` & `eth_getFinalizedBlock` distinct-`coinbase` walk!
+    // With 3 sorted validators `[V0, V1, V2]` and `turn_length = 2`, Parlia's in-turn schedule
+    // `validators[(n / 2) % 3]` assigns:
+    //   #1 -> V0, #2..=#3 -> V1, #4..=#5 -> V2, #6..=#7 -> V0.
+    // Mining through head #7 produces consecutive pairs sharing coinbases (`#6 == #7`, `#4 == #5`,
+    // `#2 == #3`), so from head #7:
+    //   - 1 distinct validator (`1`) -> #7 (`0x7`)
+    //   - 2 distinct validators (`-1`, `-2`) -> skips #6 (still V0) and lands on #5 (`0x5`)
+    //   - 3 distinct validators (`-3`) -> skips #6 (V0) and #4 (V2) and lands on #3 (`0x3`, NOT `7 - 3 = 4`)
+    for step in 4..7u64 {
         let ts_ms = base_ms + step * 1_000;
         let head_num = node.ctx.store.get_latest_block_number().unwrap();
         let head_hdr = node.ctx.store.get_block_header(head_num).unwrap().unwrap();
@@ -584,14 +577,72 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         let _ = m.mine_one_block(Some(ts_ms)).await.unwrap();
     }
 
-    // Verify blocks #5 and #6 share coinbase, #3 and #4 share coinbase, #1 and #2 share coinbase,
-    // so 3 distinct validators from head #6 requires walking back to #2 (`0x2`), NOT `6 - 3 = 3`!
+    let cb = |n: u64| node.ctx.store.get_block_header(n).unwrap().unwrap().coinbase;
+    assert_eq!(cb(2), cb(3));
+    assert_eq!(cb(4), cb(5));
+    assert_eq!(cb(6), cb(7));
+    assert_ne!(cb(5), cb(6));
+    assert_ne!(cb(3), cb(4));
+
+    let fin1_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([1])).await;
+    assert_eq!(fin1_hdr["result"]["number"], json!("0x7"));
+    let fin2_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([-1])).await;
+    assert_eq!(fin2_hdr["result"]["number"], json!("0x5"));
     let fin3_hdr = rpc_post(http_addr, "eth_getFinalizedHeader", json!([-3])).await;
-    let b5_coinbase = node.ctx.store.get_block_header(5).unwrap().unwrap().coinbase;
-    let b6_coinbase = node.ctx.store.get_block_header(6).unwrap().unwrap().coinbase;
-    if b5_coinbase == b6_coinbase {
-        assert_eq!(fin3_hdr["result"]["number"], json!("0x2"));
+    assert_eq!(fin3_hdr["result"]["number"], json!("0x3"));
+    let fin3_blk = rpc_post(http_addr, "eth_getFinalizedBlock", json!([-3, false])).await;
+    assert_eq!(fin3_blk["result"]["number"], json!("0x3"));
+
+    // Drain remaining `newHeads` frames (#2..=#7) and verify `Blockchain::notify_canonical_head_advanced`
+    // (used by SnapSync and deep FullSync) also delivers `newHeads` notifications with deduplication!
+    for expected_num in 2..=7u64 {
+        let frame: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+        assert_eq!(
+            frame["params"]["result"]["number"],
+            json!(format!("0x{expected_num:x}"))
+        );
     }
+    let mut synced_hdr = node.ctx.store.get_block_header(7).unwrap().unwrap();
+    synced_hdr.number = 8;
+    synced_hdr.timestamp += 1;
+    synced_hdr.hash = Default::default();
+    node.ctx
+        .blockchain
+        .notify_canonical_head_advanced(8, synced_hdr.clone());
+    // Re-notifying the exact same canonical head via `notify_new_head` must be deduplicated.
+    node.ctx.notify_new_head(synced_hdr.clone());
+    let mut synced_hdr_9 = synced_hdr;
+    synced_hdr_9.number = 9;
+    synced_hdr_9.timestamp += 1;
+    synced_hdr_9.hash = Default::default();
+    node.ctx
+        .blockchain
+        .notify_canonical_head_advanced(9, synced_hdr_9);
+    let sync_frame_8: Value =
+        serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(sync_frame_8["params"]["result"]["number"], json!("0x8"));
+    let sync_frame_9: Value =
+        serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(sync_frame_9["params"]["result"]["number"], json!("0x9"));
+
+    // Verify default empty `--http.corsdomain` denies cross-origin browser requests (`Origin` header).
+    let cors_probe = format!(
+        "POST / HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 58\r\nConnection: close\r\n\r\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}}"
+    );
+    let mut cors_stream = TcpStream::connect(http_addr).await.unwrap();
+    cors_stream.write_all(cors_probe.as_bytes()).await.unwrap();
+    let mut cors_raw = Vec::new();
+    cors_stream.read_to_end(&mut cors_raw).await.unwrap();
+    let cors_headers = String::from_utf8(cors_raw)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .0
+        .to_ascii_lowercase();
+    assert!(
+        !cors_headers.contains("access-control-allow-origin"),
+        "empty default --http.corsdomain must not emit Access-Control-Allow-Origin: {cors_headers}"
+    );
     let fin_bad = rpc_post(http_addr, "eth_getFinalizedHeader", json!([4])).await;
     assert!(
         fin_bad["error"]["message"]
@@ -837,10 +888,10 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
         "Chapel 97 at 23.5M must block Nano blacklist: {call_97_post_nano}"
     );
 
-    // 3. Divergence B — Chapel `Cancun..Haber` gap (`1713330442..1716962842`):
-    //    `0x100` (`P256VERIFY`) is inactive on Chapel `97` at `ts = 1715000000` (`0x6638e6c0`,
-    //    post-Cancun, pre-Haber) -> `movePrecompileToAddress` rejected, then active at
-    //    `ts = 1716962842` (`0x6656da1a`, Haber activation on Chapel)!
+    // 3. Divergence B — Chapel `Cancun..Haber` gap (`1_713_330_442..1_716_962_820`):
+    //    `0x100` (`P256VERIFY`) is inactive on Chapel `97` at `ts = 1_716_962_819` (`0x6656c603`,
+    //    post-Cancun, 1s pre-Haber) -> `movePrecompileToAddress` rejected, then active at
+    //    `ts = 1_716_962_820` (`0x6656c604`, exact Chapel Haber activation timestamp)!
     let p256_addr = "0x0000000000000000000000000000000000000100";
     let chapel_gap_res = rpc_post(
         addr_97,
@@ -849,7 +900,7 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
             {"to": format!("{relocated_dest:#x}")},
             "0x0",
             {p256_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
-            {"number": "0x2800000", "time": "0x6638e6c0"}
+            {"number": "0x2800000", "time": "0x6656c603"}
         ]),
     )
     .await;
@@ -868,18 +919,18 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
             {"to": format!("{relocated_dest:#x}")},
             "0x0",
             {p256_addr: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
-            {"number": "0x2800000", "time": "0x6656da1a"}
+            {"number": "0x2800000", "time": "0x6656c604"}
         ]),
     )
     .await;
     assert_eq!(chapel_haber_res["result"], json!("0x"));
 
     // 4. Divergence C — Hooke PQ precompiles (`0x71` `MLDSA65VERIFY`):
-    //    At `ts = 1797834600` (`0x6b28cf68`), Hooke IS active on Chapel `97` (`0x71` is a valid
-    //    precompile for `movePrecompileToAddress`), whereas Hooke is UNSCHEDULED on Mainnet `56`
-    //    (`0x71` is rejected as not a precompile)!
+    //    At `ts = 1_797_834_600` (`0x6b28c768`, exact Chapel Hooke activation timestamp), Hooke IS
+    //    active on Chapel `97` (`0x71` is a valid precompile for `movePrecompileToAddress`), whereas
+    //    Hooke is UNSCHEDULED on Mainnet `56` (`0x71` is rejected as not a precompile)!
     let mldsa_addr = "0x0000000000000000000000000000000000000071";
-    let hooke_ts_hex = "0x6b28cf68";
+    let hooke_ts_hex = "0x6b28c768";
     let high_blk_hex = "0x6000000";
 
     let hooke_97 = rpc_post(
@@ -919,7 +970,6 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
 
     // 5. Verify GPO percentile sampling above `oracle_threshold` while skipping coinbase txs & <4 wei tips!
     let store = &node_56.ctx.store;
-    let coinbase = Address::repeat_byte(0xcc);
     let user_signer =
         MinerSigner::from_hex("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
             .unwrap();
@@ -964,7 +1014,6 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
         56,
         user_signer.secret_key(),
     );
-    let _ = coinbase;
     let b1 = Block::new(
         BlockHeader {
             parent_hash: gen_hdr.hash(),
@@ -1017,4 +1066,39 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
 
     node_56.shutdown().await;
     node_97.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rpc_evm_timeout_aborts_infinite_loop_call() {
+    let spec = Arc::new(BscChainSpec::devnet_default());
+    let mut cfg = BscNodeConfig::in_memory_dev(spec, None);
+    cfg.http_api = BscNodeConfig::default_public_rpc_api();
+    cfg.rpc_gas_cap = 0; // Lift gas cap so timeout, not OOG, terminates the loop
+    cfg.rpc_evm_timeout = std::time::Duration::from_millis(2);
+
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+
+    let loop_target = Address::repeat_byte(0xee);
+    // `5b` JUMPDEST; `5f` PUSH0; `56` JUMP -> tight infinite jump loop
+    let res = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([
+            {"to": format!("{loop_target:#x}"), "gas": "0x7fffffff"},
+            "0x0",
+            {format!("{loop_target:#x}"): {"code": "0x5b5f56"}}
+        ]),
+    )
+    .await;
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("timeout"),
+        "expected --rpc.evmtimeout to abort infinite-loop eth_call, got: {res}"
+    );
+
+    node.shutdown().await;
 }

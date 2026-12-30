@@ -139,13 +139,43 @@ impl EvnConfig {
     }
 }
 
+#[derive(Default)]
+struct HeadNotifierState {
+    callback: Option<HeadNotifier>,
+    last_notified_hash: Option<H256>,
+}
+
 #[derive(Clone, Default)]
-pub struct HeadNotifierSlot(Arc<RwLock<Option<HeadNotifier>>>);
+pub struct HeadNotifierSlot(Arc<RwLock<HeadNotifierState>>);
+
+impl HeadNotifierSlot {
+    pub fn set(&self, notifier: HeadNotifier) {
+        self.0.write().callback = Some(notifier);
+    }
+
+    /// Invokes the registered head notifier if `header.hash()` differs from the most recently
+    /// notified canonical head, deduplicating notifications across `BscBlockImporter` and
+    /// `SyncManager` / `Blockchain::notify_canonical_head_advanced`.
+    pub fn notify(&self, header: BlockHeader) {
+        let hash = header.hash();
+        let maybe_cb = {
+            let mut guard = self.0.write();
+            if guard.last_notified_hash == Some(hash) {
+                return;
+            }
+            guard.last_notified_hash = Some(hash);
+            guard.callback.clone()
+        };
+        if let Some(cb) = maybe_cb {
+            cb(header);
+        }
+    }
+}
 
 impl std::fmt::Debug for HeadNotifierSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("HeadNotifierSlot")
-            .field(&self.0.read().is_some())
+            .field(&self.0.read().callback.is_some())
             .finish()
     }
 }
@@ -183,6 +213,35 @@ impl BscNodeContext {
         mining: Arc<MiningControl>,
         evn: Arc<EvnConfig>,
     ) -> Self {
+        Self::new_with_head_notifier(
+            chain_spec,
+            store,
+            blockchain,
+            snapshot_provider,
+            header_verifier,
+            executor,
+            vote_pool,
+            bls_signer,
+            mining,
+            evn,
+            HeadNotifierSlot::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_head_notifier(
+        chain_spec: Arc<BscChainSpec>,
+        store: Store,
+        blockchain: Arc<Blockchain>,
+        snapshot_provider: Arc<DbSnapshotProvider>,
+        header_verifier: Arc<HeaderVerifier>,
+        executor: Arc<BscBlockExecutor>,
+        vote_pool: Arc<VotePool>,
+        bls_signer: Option<Arc<BlsSigner>>,
+        mining: Arc<MiningControl>,
+        evn: Arc<EvnConfig>,
+        head_notifier: HeadNotifierSlot,
+    ) -> Self {
         let parlia = Parlia::new(chain_spec.clone());
         Self {
             chain_spec,
@@ -197,18 +256,15 @@ impl BscNodeContext {
             mining,
             evn,
             forkchoice_lock: Arc::new(tokio::sync::Mutex::new(())),
-            head_notifier: HeadNotifierSlot::default(),
+            head_notifier,
         }
     }
 
     pub fn set_head_notifier(&self, notifier: HeadNotifier) {
-        *self.head_notifier.0.write() = Some(notifier);
+        self.head_notifier.set(notifier);
     }
 
     pub fn notify_new_head(&self, header: BlockHeader) {
-        let maybe_cb = self.head_notifier.0.read().clone();
-        if let Some(cb) = maybe_cb {
-            cb(header);
-        }
+        self.head_notifier.notify(header);
     }
 }

@@ -43,7 +43,7 @@ use crate::{
     consensus::parlia::{BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VotePool},
     evm::{BscBlockExecutor, BscChainExtension, executor::DEFAULT_RPC_TX_FEE_CAP_WEI},
     rpc::{BscRpcHandler, gpo::BscGpoConfig},
-    shared::{BscNodeContext, EvnConfig, MiningControl},
+    shared::{BscNodeContext, EvnConfig, HeadNotifierSlot, MiningControl},
 };
 
 use self::{
@@ -120,7 +120,7 @@ impl BscNodeConfig {
             syncmode: SyncMode::Full,
             http_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             http_api: dev_api.clone(),
-            http_cors_domains: None,
+            http_cors_domains: Some(Vec::new()),
             ws_addr: None,
             ws_api: dev_api,
             authrpc_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -215,10 +215,12 @@ impl BscNodeHandle {
             snapshot_provider.clone(),
             store.clone(),
         ));
-        let chain_ext = Arc::new(BscChainExtension::with_rpc_policy(
+        let head_notifier = HeadNotifierSlot::default();
+        let chain_ext = Arc::new(BscChainExtension::with_rpc_policy_and_notifier(
             executor.clone(),
             cfg.rpc_tx_fee_cap_wei,
             cfg.rpc_allow_unprotected_txs,
+            head_notifier.clone(),
         ));
 
         let bc_opts = BlockchainOptions {
@@ -243,7 +245,7 @@ impl BscNodeHandle {
         ));
         let vote_pool = Arc::new(VotePool::new());
 
-        let ctx = BscNodeContext::new(
+        let ctx = BscNodeContext::new_with_head_notifier(
             cfg.chain_spec.clone(),
             store,
             blockchain,
@@ -254,6 +256,7 @@ impl BscNodeHandle {
             cfg.bls_signer.clone(),
             mining,
             cfg.evn.clone(),
+            head_notifier,
         );
 
         let cancel_token = CancellationToken::new();
@@ -438,6 +441,7 @@ impl BscNodeHandle {
             cfg.gpo.clone(),
             Some(cfg.ws_api.clone()),
             cfg.http_cors_domains.clone(),
+            cfg.rpc_evm_timeout,
         ));
         let bound_rpc = bind_api_with_custom_handler(
             self.cancel_token.clone(),

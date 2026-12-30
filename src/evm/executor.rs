@@ -671,9 +671,6 @@ impl BscBlockExecutor {
             .chain_spec
             .is_cancun_active_at_timestamp(header.number, header.timestamp);
         let is_nano = self.chain_spec.is_nano_active_at_block(header.number);
-        let is_pasteur = self
-            .chain_spec
-            .is_pasteur_active_at_timestamp(header.number, header.timestamp);
         let hertz_patcher = HertzPatchManager::new(
             self.chain_spec.chain_id,
             self.chain_spec.is_hertz_fix_active_at_block(header.number),
@@ -768,7 +765,10 @@ impl BscBlockExecutor {
             };
             env.fee_sink_override = Some(SYSTEM_ADDRESS);
             env.prev_randao = Some(bsc_opcode_44_prev_randao(header.difficulty));
-            env.prohibit_coinbase_execution = is_pasteur;
+            // Matches `go-bsc v1.8.3` `EVM.Run` (`core/vm/interpreter.go:96`:
+            // `evm.chainConfig.IsInBSC() && evm.Context.Coinbase.Cmp(contract.address) == 0`),
+            // keeping consensus execution and RPC/Trace simulation strictly identical.
+            env.prohibit_coinbase_execution = true;
             env.eip7702_skip_authority = is_nano.then_some(blacklist::is_blacklisted);
 
             let report: ExecutionReport =
@@ -1322,6 +1322,7 @@ pub struct BscChainExtension {
     executor: Arc<BscBlockExecutor>,
     rpc_tx_fee_cap_wei: Option<U256>,
     allow_unprotected_txs: bool,
+    head_notifier: crate::shared::HeadNotifierSlot,
 }
 
 impl BscChainExtension {
@@ -1338,10 +1339,25 @@ impl BscChainExtension {
         rpc_tx_fee_cap_wei: Option<U256>,
         allow_unprotected_txs: bool,
     ) -> Self {
+        Self::with_rpc_policy_and_notifier(
+            executor,
+            rpc_tx_fee_cap_wei,
+            allow_unprotected_txs,
+            crate::shared::HeadNotifierSlot::default(),
+        )
+    }
+
+    pub fn with_rpc_policy_and_notifier(
+        executor: Arc<BscBlockExecutor>,
+        rpc_tx_fee_cap_wei: Option<U256>,
+        allow_unprotected_txs: bool,
+        head_notifier: crate::shared::HeadNotifierSlot,
+    ) -> Self {
         Self {
             executor,
             rpc_tx_fee_cap_wei: rpc_tx_fee_cap_wei.filter(|c| !c.is_zero()),
             allow_unprotected_txs,
+            head_notifier,
         }
     }
 
@@ -1580,6 +1596,10 @@ impl ChainExtension for BscChainExtension {
         );
         let ms = Some(calculate_millisecond_timestamp(header));
         (td, ms)
+    }
+
+    fn on_canonical_head_advanced(&self, _version: u64, head: &BlockHeader) {
+        self.head_notifier.notify(head.clone());
     }
 }
 

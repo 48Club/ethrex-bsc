@@ -433,13 +433,15 @@ impl NodeOpts {
             default_price: gpo_default_price,
         }
         .sanitized();
-        let http_cors_domains = (!self.http_corsdomain.is_empty()).then(|| {
+        // Matches `go-bsc` `DefaultConfig.HTTPCors` (empty allowlist by default, denying all
+        // browser cross-origin requests unless `--http.corsdomain` is explicitly configured).
+        let http_cors_domains = Some(
             self.http_corsdomain
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .collect()
-        });
+                .collect(),
+        );
 
         Ok(BscNodeConfig {
             chain_spec,

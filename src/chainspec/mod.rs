@@ -351,7 +351,7 @@ impl BscChainSpec {
         Ok(())
     }
 
-    /// Builds a single-validator local devnet chain spec for `--chain dev` / E2E tests.
+    /// Builds a local devnet chain spec (`turn_length = 1`) for `--chain dev` / E2E tests.
     pub fn local_devnet(
         chain_id: u64,
         validators: &[Address],
@@ -359,7 +359,27 @@ impl BscChainSpec {
         period: u64,
         epoch: u64,
     ) -> Self {
+        Self::local_devnet_with_turn_length(
+            chain_id,
+            validators,
+            funded_accounts,
+            period,
+            epoch,
+            1,
+        )
+    }
+
+    /// Builds a local devnet chain spec with a configurable Parlia `turn_length`.
+    pub fn local_devnet_with_turn_length(
+        chain_id: u64,
+        validators: &[Address],
+        funded_accounts: BTreeMap<Address, U256>,
+        period: u64,
+        epoch: u64,
+        turn_length: u8,
+    ) -> Self {
         assert!(!validators.is_empty(), "at least one validator required");
+        assert!(turn_length >= 1, "turn_length must be >= 1");
         let mut sorted_validators = validators.to_vec();
         sorted_validators.sort();
 
@@ -370,7 +390,7 @@ impl BscChainSpec {
             extra.extend_from_slice(v.as_bytes());
             extra.extend_from_slice(&[0u8; 48]);
         }
-        extra.push(1u8);
+        extra.push(turn_length);
         extra.extend_from_slice(&[0u8; 65]);
 
         let mut alloc = BTreeMap::new();
@@ -380,7 +400,7 @@ impl BscChainSpec {
         alloc.insert(
             crate::system_contracts::VALIDATOR_CONTRACT,
             GenesisAccount {
-                code: build_devnet_validator_contract_bytecode(&sorted_validators),
+                code: build_devnet_validator_contract_bytecode(&sorted_validators, turn_length),
                 storage: BTreeMap::new(),
                 balance: U256::zero(),
                 nonce: 1,
@@ -551,10 +571,13 @@ impl BscChainSpec {
 }
 
 /// Builds a minimal self-contained EVM runtime bytecode for devnet `0x1000` (`BSCValidatorSet`)
-/// answering `getTurnLength() -> uint256(1)` and `getMiningValidators() -> (address[], bytes[])`,
+/// answering `getTurnLength() -> uint256(turn_length)` and `getMiningValidators() -> (address[], bytes[])`,
 /// while accepting `init()`, `deposit(address)`, `distributeFinalityReward()`, and
 /// `updateValidatorSetV2()` cleanly (`STOP`).
-fn build_devnet_validator_contract_bytecode(sorted_validators: &[Address]) -> Bytes {
+fn build_devnet_validator_contract_bytecode(
+    sorted_validators: &[Address],
+    turn_length: u8,
+) -> Bytes {
     use alloy_dyn_abi::DynSolValue;
     use alloy_primitives::Address as AlloyAddress;
     use sha3::{Digest, Keccak256};
@@ -593,10 +616,10 @@ fn build_devnet_validator_contract_bytecode(sorted_validators: &[Address]) -> By
         0x60, 0x23, // 15..16: PUSH1 0x23
         0x57, // 17: JUMPI
         0x00, // 18: STOP
-        // 0x19: getTurnLength() -> return uint256(1)
+        // 0x19: getTurnLength() -> return uint256(turn_length)
         0x5b, // 19: JUMPDEST
         0x50, // 1a: POP
-        0x60, 0x01, // 1b..1c: PUSH1 1
+        0x60, turn_length, // 1b..1c: PUSH1 turn_length
         0x5f, // 1d: PUSH0
         0x52, // 1e: MSTORE
         0x60, 0x20, // 1f..20: PUSH1 32

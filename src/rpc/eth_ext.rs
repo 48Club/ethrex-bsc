@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use ethereum_types::{Address, H256};
+use ethereum_types::Address;
 use ethrex_common::types::BlockHeader;
 use ethrex_rpc::{
     RpcApiContext, RpcErr, dispatch_builtin_request_value,
@@ -119,7 +119,6 @@ pub async fn handle_bsc_eth_or_admin_rpc(
             Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase()))))
         }
         "eth_health" => Some(Ok(json!(true))),
-        "eth_accounts" => Some(Ok(json!([]))),
         "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
         "eth_getCAS20TokenInfo" => {
             let cache = Cas20InfoCache::new();
