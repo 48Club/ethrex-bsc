@@ -2,8 +2,11 @@
 //! fork-choice evaluation, local BLS vote casting, and peer block propagation.
 
 use std::{
-    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock as StdRwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ethereum_types::{H256, U256};
@@ -19,9 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    consensus::parlia::{
-        BscForkChoiceRule, HeaderForForkchoice, SnapshotProvider, VoteData,
-    },
+    consensus::parlia::{BscForkChoiceRule, HeaderForForkchoice, SnapshotProvider, VoteData},
     hardforks::BscHardforks,
     shared::BscNodeContext,
 };
@@ -77,6 +78,7 @@ pub struct BscBlockImporter {
     p2p_sync: Arc<StdRwLock<Option<P2PSyncHandle>>>,
     deep_sync_lock: Arc<AsyncMutex<()>>,
     last_sync_retarget: Arc<StdMutex<Option<Instant>>>,
+    highest_fcu_target_height: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for BscBlockImporter {
@@ -100,6 +102,7 @@ impl BscBlockImporter {
             p2p_sync: Arc::new(StdRwLock::new(None)),
             deep_sync_lock: Arc::new(AsyncMutex::new(())),
             last_sync_retarget: Arc::new(StdMutex::new(None)),
+            highest_fcu_target_height: Arc::new(AtomicU64::new(0)),
         };
         let worker_clone = importer.clone();
         tokio::spawn(async move {
@@ -148,7 +151,13 @@ impl BscBlockImporter {
             .get_block_header(local_num)
             .ok()
             .flatten()
-            .and_then(|h| self.ctx.store.get_block_total_difficulty(h.hash()).ok().flatten())
+            .and_then(|h| {
+                self.ctx
+                    .store
+                    .get_block_total_difficulty(h.hash())
+                    .ok()
+                    .flatten()
+            })
             .unwrap_or_else(U256::one);
 
         if total_difficulty <= local_td {
@@ -235,11 +244,23 @@ impl BscBlockImporter {
 
         let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
         let snap_pending = handle.syncer.is_snap_enabled() || self.ctx.store.is_snap_sync_active();
+        let syncer_active = handle.syncer.is_active();
         let mut effective_target = target_hash;
+        let mut effective_height: u64 = 0;
+        let max_allowed_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(15);
 
         if snap_pending
             && local_num == 0
-            && self.ctx.store.get_header_download_checkpoint().await?.is_none()
+            && self
+                .ctx
+                .store
+                .get_header_download_checkpoint()
+                .await?
+                .is_none()
         {
             tracing::info!(
                 "[bsc_sync] bootstrapping Parlia 2-epoch SnapSync anchor from peer={peer_id:?} target={target_hash:?}"
@@ -322,13 +343,10 @@ impl BscBlockImporter {
                     let anchor_hdr = collected_desc[anchor_idx].clone();
                     let anchor_hash = anchor_hdr.hash();
                     // Persist `[oldest ..= e_anchor]` headers in ascending order.
-                    let mut seed_headers: Vec<BlockHeader> =
-                        collected_desc[anchor_idx..].to_vec();
+                    let mut seed_headers: Vec<BlockHeader> = collected_desc[anchor_idx..].to_vec();
                     seed_headers.reverse();
-                    let seed_canonical: Vec<(u64, H256)> = seed_headers
-                        .iter()
-                        .map(|h| (h.number, h.hash()))
-                        .collect();
+                    let seed_canonical: Vec<(u64, H256)> =
+                        seed_headers.iter().map(|h| (h.number, h.hash())).collect();
                     self.ctx.store.add_block_headers(seed_headers).await?;
 
                     // Verify Parlia 2-epoch snapshot bootstrap succeeds at `anchor_hash`!
@@ -343,19 +361,17 @@ impl BscBlockImporter {
                             )
                         })?;
 
-                    let (anchor_safe, anchor_finalized) = self
-                        .ctx
-                        .blockchain
-                        .options
-                        .chain_extension
-                        .as_ref()
-                        .map_or((None, None), |ext| {
-                            ext.sync_safe_and_finalized_numbers(
-                                anchor_hash,
-                                &seed_canonical,
-                                &self.ctx.store,
-                            )
-                        });
+                    let (anchor_safe, anchor_finalized) =
+                        self.ctx.blockchain.options.chain_extension.as_ref().map_or(
+                            (None, None),
+                            |ext| {
+                                ext.sync_safe_and_finalized_numbers(
+                                    anchor_hash,
+                                    &seed_canonical,
+                                    &self.ctx.store,
+                                )
+                            },
+                        );
                     {
                         let fcu_guard = self.ctx.store.lock_fcu().await;
                         self.ctx
@@ -387,10 +403,14 @@ impl BscBlockImporter {
                     }
 
                     ethrex_p2p::snap::constants::set_snap_block_time_ms(snap.block_interval);
-                    effective_target = collected_desc
+                    let settled_hdr = collected_desc
                         .get(SNAP_TARGET_SETTLE_LAG_BLOCKS)
-                        .unwrap_or(tip_hdr)
-                        .hash();
+                        .unwrap_or(tip_hdr);
+                    if settled_hdr.timestamp > max_allowed_ts {
+                        return Ok(());
+                    }
+                    effective_target = settled_hdr.hash();
+                    effective_height = settled_hdr.number;
                     anchored = true;
                     tracing::info!(
                         "[bsc_sync] anchored SnapSync at checkpoint block={} hash={:?} sync_target={:?} validators={} epoch={} turn_length={:?}",
@@ -412,9 +432,9 @@ impl BscBlockImporter {
                 return Ok(());
             }
         } else {
-            // Once a sync cycle is actively running, throttle FCU retargets to 15s so BSC's 450ms
+            // Once a sync cycle is actively running, throttle FCU retargets so BSC's 450ms
             // block stream never races `SyncManager` preflight or pivot publication.
-            if handle.syncer.is_active() {
+            if syncer_active {
                 let should_throttle = self
                     .last_sync_retarget
                     .lock()
@@ -424,8 +444,9 @@ impl BscBlockImporter {
                     return Ok(());
                 }
             }
-            if snap_pending
-                && let Some(settled) = self
+            let prev_highest = self.highest_fcu_target_height.load(Ordering::Relaxed);
+            if snap_pending {
+                let Some(settled) = self
                     .peers
                     .request_headers_from_peer(
                         Some(peer_id),
@@ -435,12 +456,53 @@ impl BscBlockImporter {
                         Duration::from_secs(2),
                     )
                     .await
-                && let Some(settled_hdr) = settled.last()
-            {
+                else {
+                    return Ok(());
+                };
+                let Some(settled_hdr) = settled.last() else {
+                    return Ok(());
+                };
+                if settled_hdr.timestamp > max_allowed_ts
+                    || (syncer_active && settled_hdr.number <= prev_highest)
+                {
+                    return Ok(());
+                }
                 effective_target = settled_hdr.hash();
+                effective_height = settled_hdr.number;
+            } else {
+                let Some(hdrs) = self
+                    .peers
+                    .request_headers_from_peer(
+                        Some(peer_id),
+                        target_hash,
+                        1,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                else {
+                    return Ok(());
+                };
+                let Some(tip_hdr) = hdrs.first() else {
+                    return Ok(());
+                };
+                if tip_hdr.number <= local_num
+                    || tip_hdr.timestamp > max_allowed_ts
+                    || (syncer_active && tip_hdr.number <= prev_highest)
+                {
+                    return Ok(());
+                }
+                effective_height = tip_hdr.number;
             }
         }
 
+        if syncer_active {
+            self.highest_fcu_target_height
+                .fetch_max(effective_height, Ordering::Relaxed);
+        } else {
+            self.highest_fcu_target_height
+                .store(effective_height, Ordering::Relaxed);
+        }
         *self.last_sync_retarget.lock().unwrap() = Some(Instant::now());
         let _fcu_guard = self.ctx.store.lock_fcu().await;
         handle.syncer.sync_to_fcu_head(effective_target);
@@ -456,15 +518,13 @@ impl BscBlockImporter {
 
     pub fn enqueue_peer_hashes(&self, peer_id: H256, hashes: Vec<(H256, u64)>) {
         if !hashes.is_empty() {
-            let _ = self.tx.try_send(ImportEvent::PeerHashes { peer_id, hashes });
+            let _ = self
+                .tx
+                .try_send(ImportEvent::PeerHashes { peer_id, hashes });
         }
     }
 
-    async fn run_worker(
-        self,
-        mut rx: mpsc::Receiver<ImportEvent>,
-        cancel: CancellationToken,
-    ) {
+    async fn run_worker(self, mut rx: mpsc::Receiver<ImportEvent>, cancel: CancellationToken) {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -552,12 +612,8 @@ impl BscBlockImporter {
                 .flatten()
                 .is_none()
         {
-            self.sync_and_import_target(
-                peer_id,
-                block.header.number - 1,
-                block.header.parent_hash,
-            )
-            .await?;
+            self.sync_and_import_target(peer_id, block.header.number - 1, block.header.parent_hash)
+                .await?;
         }
 
         self.import_block(block, Some(peer_id)).await?;
@@ -638,10 +694,7 @@ impl BscBlockImporter {
                             "failed to fetch headers for missing range ending at #{cursor_height} ({cursor_hash:?})"
                         ));
                     };
-                    let Ok(Some(bodies)) = handle
-                        .peer_handler
-                        .request_block_bodies(&headers)
-                        .await
+                    let Ok(Some(bodies)) = handle.peer_handler.request_block_bodies(&headers).await
                     else {
                         return Err(eyre::eyre!(
                             "failed to fetch bodies for missing range ending at #{cursor_height} ({cursor_hash:?})"
@@ -738,7 +791,9 @@ impl BscBlockImporter {
         tokio::task::spawn_blocking(move || blockchain.add_block_pipeline(block_for_exec, None))
             .await
             .map_err(|e| eyre::eyre!("block execution join error: {e}"))?
-            .map_err(|e: ChainError| eyre::eyre!("block #{block_number} ({block_hash:?}) rejected: {e}"))?;
+            .map_err(|e: ChainError| {
+                eyre::eyre!("block #{block_number} ({block_hash:?}) rejected: {e}")
+            })?;
 
         // Serialize canonical forkchoice evaluation & updates.
         let _fc_guard = self.ctx.forkchoice_lock.lock().await;
@@ -782,10 +837,12 @@ impl BscBlockImporter {
             .flatten()
             .unwrap_or(cur_head_hdr.difficulty);
 
-        let incoming_fc =
-            HeaderForForkchoice::from_header(&block.header, new_snap.get_justified_number(), new_td);
-        let current_fc =
-            HeaderForForkchoice::from_header(&cur_head_hdr, cur_justified, cur_td);
+        let incoming_fc = HeaderForForkchoice::from_header(
+            &block.header,
+            new_snap.get_justified_number(),
+            new_td,
+        );
+        let current_fc = HeaderForForkchoice::from_header(&cur_head_hdr, cur_justified, cur_td);
 
         let should_switch = block.header.parent_hash == cur_head_hash
             || BscForkChoiceRule::is_need_reorg(&incoming_fc, &current_fc);
@@ -867,7 +924,10 @@ impl BscBlockImporter {
                         target_number: block_number,
                         target_hash: block_hash,
                     });
-                    let _ = self.ctx.vote_pool.insert_verified(vote.clone(), block_number);
+                    let _ = self
+                        .ctx
+                        .vote_pool
+                        .insert_verified(vote.clone(), block_number);
                     self.peers.broadcast_votes(vec![vote], None).await;
                 }
             }
@@ -914,7 +974,12 @@ fn resolve_fcu_safe_and_finalized(
                 fork_point = 0;
                 break;
             };
-            if store.get_canonical_block_hash_sync(hdr.number).ok().flatten() == Some(cursor_hash) {
+            if store
+                .get_canonical_block_hash_sync(hdr.number)
+                .ok()
+                .flatten()
+                == Some(cursor_hash)
+            {
                 fork_point = hdr.number;
                 break;
             }
@@ -939,11 +1004,18 @@ fn resolve_fcu_safe_and_finalized(
         if hdr.number > head_header.number {
             return None;
         }
-        if branch_blocks.iter().any(|&(n, h)| n == hdr.number && h == cand) {
+        if branch_blocks
+            .iter()
+            .any(|&(n, h)| n == hdr.number && h == cand)
+        {
             return Some((hdr.number, cand));
         }
         if hdr.number <= fork_point
-            && store.get_canonical_block_hash_sync(hdr.number).ok().flatten() == Some(cand)
+            && store
+                .get_canonical_block_hash_sync(hdr.number)
+                .ok()
+                .flatten()
+                == Some(cand)
         {
             return Some((hdr.number, cand));
         }
