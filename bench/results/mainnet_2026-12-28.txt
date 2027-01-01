@@ -1,0 +1,89 @@
+# Raw BSC Mainnet Benchmark Captures (2026-12-28 UTC)
+# Host: 32-thread x86_64 Linux, 125 GiB RAM (Swap: 0B), local NVMe RAID0 SSD
+# Loopback HTTP/1.1 Keep-Alive sequential benchmark (0 errors across 5,000,000+ requests)
+
+## 1. Initial 9-Workload Production Suite (Before CAS20 Hot-Path Optimization)
+Sampling live BSC Mainnet blocks, active addresses, and tx hashes...
+Preflight OK! ethrex_head=141995586 gobsc_head=142002882 workloads=9
+
+================ CONCURRENCY c=16 (3.5s/test + 0.4s warmup) ================
+Workload                                 | Client     |        QPS |  P50(ms) |  P90(ms) |  P99(ms) |   Errs
+--------------------------------------------------------------------------------------------------------
+1. eth_blockNumber                       | ethrex-bsc |   137065.2 |     0.06 |     0.27 |     0.68 |      0
+                                         | go-bsc     |   154281.0 |     0.07 |     0.20 |     0.58 |      0  (ethrex/gobsc = 0.89x)
+2. eth_getBlockByNumber (160 blks)       | ethrex-bsc |    39868.2 |     0.35 |     0.70 |     1.14 |      0
+                                         | go-bsc     |    34214.0 |     0.39 |     0.83 |     1.45 |      0  (ethrex/gobsc = 1.17x)
+3. eth_getTransactionReceipt (600 txs)   | ethrex-bsc |    71079.5 |     0.14 |     0.48 |     0.90 |      0
+                                         | go-bsc     |    25712.1 |     0.32 |     1.40 |     2.78 |      0  (ethrex/gobsc = 2.76x)
+4. eth_getLogs (10-blk WBNB Transfer)    | ethrex-bsc |     8179.1 |     1.81 |     3.17 |     4.61 |      0
+                                         | go-bsc     |     1300.3 |    11.56 |    17.19 |    30.83 |      0  (ethrex/gobsc = 6.29x)
+5. eth_getBalance (1000 addrs @ latest)  | ethrex-bsc |   137466.5 |     0.06 |     0.28 |     0.67 |      0
+                                         | go-bsc     |   125712.9 |     0.09 |     0.21 |     0.60 |      0  (ethrex/gobsc = 1.09x)
+6. eth_call WBNB.balanceOf (1000 slots)  | ethrex-bsc |   138501.2 |     0.09 |     0.21 |     0.57 |      0
+                                         | go-bsc     |   110929.8 |     0.11 |     0.21 |     0.56 |      0  (ethrex/gobsc = 1.25x)
+7. eth_call PancakeV2 3-hop Quote        | ethrex-bsc |   123764.0 |     0.10 |     0.22 |     0.57 |      0
+                                         | go-bsc     |    83917.3 |     0.16 |     0.27 |     0.60 |      0  (ethrex/gobsc = 1.47x)
+8. eth_getCAS20TokenInfo (BEP-702)       | ethrex-bsc |    28494.5 |     0.55 |     0.65 |     0.90 |      0
+                                         | go-bsc     |    97493.3 |     0.13 |     0.26 |     0.60 |      0  (ethrex/gobsc = 0.29x)
+9. eth_call CAS20 precompile balanceOf   | ethrex-bsc |   144584.9 |     0.08 |     0.20 |     0.55 |      0
+                                         | go-bsc     |   112568.4 |     0.11 |     0.21 |     0.57 |      0  (ethrex/gobsc = 1.28x)
+
+================ CONCURRENCY c=64 (3.5s/test + 0.4s warmup) ================
+Workload                                 | Client     |        QPS |  P50(ms) |  P90(ms) |  P99(ms) |   Errs
+--------------------------------------------------------------------------------------------------------
+1. eth_blockNumber                       | ethrex-bsc |   280081.1 |     0.05 |     0.73 |     1.56 |      0
+                                         | go-bsc     |   231306.5 |     0.10 |     0.75 |     1.52 |      0  (ethrex/gobsc = 1.21x)
+2. eth_getBlockByNumber (160 blks)       | ethrex-bsc |    60731.0 |     0.97 |     2.16 |     3.67 |      0
+                                         | go-bsc     |    49250.1 |     0.91 |     2.85 |     5.13 |      0  (ethrex/gobsc = 1.23x)
+3. eth_getTransactionReceipt (600 txs)   | ethrex-bsc |    68495.3 |     0.79 |     2.15 |     3.77 |      0
+                                         | go-bsc     |    34550.1 |     1.84 |     3.04 |     6.21 |      0  (ethrex/gobsc = 1.98x)
+4. eth_getLogs (10-blk WBNB Transfer)    | ethrex-bsc |     9160.3 |     5.68 |    11.37 |    28.67 |      0
+                                         | go-bsc     |     1429.1 |    43.14 |    65.71 |    87.98 |      0  (ethrex/gobsc = 6.41x)
+5. eth_getBalance (1000 addrs @ latest)  | ethrex-bsc |   257628.4 |     0.06 |     0.77 |     1.66 |      0
+                                         | go-bsc     |   176756.9 |     0.20 |     0.82 |     1.77 |      0  (ethrex/gobsc = 1.46x)
+6. eth_call WBNB.balanceOf (1000 slots)  | ethrex-bsc |   187043.6 |     0.26 |     0.62 |     1.44 |      0
+                                         | go-bsc     |   148095.3 |     0.29 |     0.91 |     1.90 |      0  (ethrex/gobsc = 1.26x)
+7. eth_call PancakeV2 3-hop Quote        | ethrex-bsc |   170529.1 |     0.30 |     0.63 |     1.42 |      0
+                                         | go-bsc     |   111630.7 |     0.45 |     1.09 |     2.06 |      0  (ethrex/gobsc = 1.53x)
+8. eth_getCAS20TokenInfo (BEP-702)       | ethrex-bsc |    31827.0 |     1.94 |     2.82 |     3.99 |      0
+                                         | go-bsc     |   137843.2 |     0.32 |     0.96 |     1.89 |      0  (ethrex/gobsc = 0.23x)
+9. eth_call CAS20 precompile balanceOf   | ethrex-bsc |   196867.2 |     0.26 |     0.57 |     1.33 |      0
+                                         | go-bsc     |   148429.4 |     0.29 |     0.90 |     1.88 |      0  (ethrex/gobsc = 1.33x)
+
+## 2. 100% Zero-Repeat Cold Random-Key Cache-Miss Suite (0s Warmup)
+balance                              | ethrex-bsc | c=16 |   55348.8 QPS | P50=  0.23ms | P90=  0.52ms | P99=  0.87ms | Errs=0 (unique_keys=193734)
+balance                              | go-bsc     | c=16 |   54238.6 QPS | P50=  0.24ms | P90=  0.51ms | P99=  0.76ms | Errs=0 (unique_keys=189846)
+wbnb_slot                            | ethrex-bsc | c=16 |   60609.6 QPS | P50=  0.19ms | P90=  0.52ms | P99=  0.81ms | Errs=0 (unique_keys=212148)
+wbnb_slot                            | go-bsc     | c=16 |   55185.5 QPS | P50=  0.19ms | P90=  0.54ms | P99=  0.93ms | Errs=0 (unique_keys=193291)
+
+balance                              | ethrex-bsc | c=64 |   77967.3 QPS | P50=  0.66ms | P90=  1.42ms | P99=  2.24ms | Errs=0 (unique_keys=272927)
+balance                              | go-bsc     | c=64 |   72739.8 QPS | P50=  0.69ms | P90=  1.63ms | P99=  2.65ms | Errs=0 (unique_keys=254624)
+wbnb_slot                            | ethrex-bsc | c=64 |   88053.2 QPS | P50=  0.56ms | P90=  1.35ms | P99=  2.35ms | Errs=0 (unique_keys=308263)
+wbnb_slot                            | go-bsc     | c=64 |   81354.5 QPS | P50=  0.59ms | P90=  1.52ms | P99=  2.63ms | Errs=0 (unique_keys=284765)
+
+## 3. BEP-702 CAS20 Suite (After StateViewHost + Zero-DOM Raw Bytes Optimization)
+Byte-level JSON parity verified 100% against go-bsc (single, mixed batch, and NotToken error)!
+
+1. eth_getCAS20TokenInfo (CStock)          | ethrex-bsc | c=16 |    94492.9 QPS | P50= 0.08ms | P90= 0.46ms | P99= 0.73ms | Errs=0
+1. eth_getCAS20TokenInfo (CStock)          | go-bsc     | c=16 |    88894.9 QPS | P50= 0.14ms | P90= 0.29ms | P99= 0.65ms | Errs=0
+   => Speedup vs go-bsc: 1.06x (vs old ethrex-bsc ~31.8k QPS: 2.97x!)
+
+2. eth_getCAS20TokenInfoBatch (10 addrs)   | ethrex-bsc | c=16 |    69448.4 QPS | P50= 0.17ms | P90= 0.53ms | P99= 0.85ms | Errs=0
+2. eth_getCAS20TokenInfoBatch (10 addrs)   | go-bsc     | c=16 |    57448.4 QPS | P50= 0.22ms | P90= 0.49ms | P99= 0.71ms | Errs=0
+   => Speedup vs go-bsc: 1.21x
+
+3. Cold unique 0xca52.. Batch (0% cache)   | ethrex-bsc | c=16 |    63836.0 QPS | P50= 0.21ms | P90= 0.39ms | P99= 0.70ms | Errs=0
+3. Cold unique 0xca52.. Batch (0% cache)   | go-bsc     | c=16 |    69259.8 QPS | P50= 0.21ms | P90= 0.31ms | P99= 0.63ms | Errs=0
+   => Cold 0%-cache speedup vs go-bsc: 0.92x
+
+1. eth_getCAS20TokenInfo (CStock)          | ethrex-bsc | c=64 |   273660.6 QPS | P50= 0.07ms | P90= 0.69ms | P99= 1.50ms | Errs=0
+1. eth_getCAS20TokenInfo (CStock)          | go-bsc     | c=64 |   139524.9 QPS | P50= 0.33ms | P90= 0.89ms | P99= 1.94ms | Errs=0
+   => Speedup vs go-bsc: 1.96x (vs old ethrex-bsc ~31.8k QPS: 8.60x!)
+
+2. eth_getCAS20TokenInfoBatch (10 addrs)   | ethrex-bsc | c=64 |   210964.1 QPS | P50= 0.09ms | P90= 0.98ms | P99= 1.62ms | Errs=0
+2. eth_getCAS20TokenInfoBatch (10 addrs)   | go-bsc     | c=64 |    96793.0 QPS | P50= 0.50ms | P90= 1.30ms | P99= 2.36ms | Errs=0
+   => Speedup vs go-bsc: 2.18x
+
+3. Cold unique 0xca52.. Batch (0% cache)   | ethrex-bsc | c=64 |   130091.6 QPS | P50= 0.44ms | P90= 0.71ms | P99= 1.41ms | Errs=0
+3. Cold unique 0xca52.. Batch (0% cache)   | go-bsc     | c=64 |   108185.9 QPS | P50= 0.49ms | P90= 1.01ms | P99= 1.97ms | Errs=0
+   => Cold 0%-cache speedup vs go-bsc: 1.20x

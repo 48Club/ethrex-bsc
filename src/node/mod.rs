@@ -48,7 +48,11 @@ use crate::{
 
 use self::{
     miner::{BscMiner, MinerSigner},
-    network::{BscP2PHooks, DEFAULT_BSC_P2P_PORT, block_import::BscBlockImporter, evn::BscPeerRegistry},
+    network::{
+        BscP2PHooks, DEFAULT_BSC_P2P_PORT,
+        block_import::BscBlockImporter,
+        evn::{BscPeerRegistry, is_local_or_private_ip as evn_is_local_or_private_ip},
+    },
 };
 
 /// Configuration for launching a full `ethrex-bsc` node.
@@ -509,9 +513,9 @@ impl BscNodeHandle {
             };
             ethrex_p2p::start_network(p2p_context, bootnodes, disc_cfg, shared_local_node).await?;
 
-            // Proactively dial configured bootnodes over TCP RLPx immediately at startup (and
-            // replenish when connected peer count drops low) so beacon-less BSC sync does not wait
-            // minutes for UDP discv4 traversal.
+            // Proactively dial configured bootnodes over TCP RLPx immediately at startup, keep
+            // loopback / private-LAN static peers permanently connected, and replenish public
+            // bootnodes whenever peer count drops below half of `target_peers`.
             if !direct_seeds.is_empty() {
                 for seed in &direct_seeds {
                     let _ = bootnode_initiator.initiate(seed.clone());
@@ -519,18 +523,26 @@ impl BscNodeHandle {
                 let peers_reg = self.peers.clone();
                 let dialer = bootnode_initiator;
                 let cancel = self.cancel_token.clone();
+                let replenish_threshold = (cfg.target_peers / 2).max(20);
                 self.tracker.spawn(async move {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
                     ticker.tick().await;
                     loop {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             _ = ticker.tick() => {
-                                if peers_reg.peer_count() < 8 {
-                                    for seed in &direct_seeds {
-                                        if !peers_reg.is_peer_connected(&seed.node_id()) {
-                                            let _ = dialer.initiate(seed.clone());
-                                        }
+                                let low_peers = peers_reg.peer_count() < replenish_threshold;
+                                for seed in &direct_seeds {
+                                    let is_local_or_lan = evn_is_local_or_private_ip(seed.ip);
+                                    if (is_local_or_lan || low_peers)
+                                        && !peers_reg.is_peer_connected(&seed.node_id())
+                                    {
+                                        tracing::debug!(
+                                            "[bsc_p2p] redialing seed node_id={:?} ip={} local_or_lan={is_local_or_lan}",
+                                            seed.node_id(),
+                                            seed.ip
+                                        );
+                                        let _ = dialer.initiate(seed.clone());
                                     }
                                 }
                             }

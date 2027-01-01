@@ -30,11 +30,15 @@ use crate::{
 use super::{bsc_protocol::MAX_REQUEST_RANGE_BLOCKS_COUNT, evn::BscPeerRegistry};
 
 const IMPORT_QUEUE_CAP: usize = 512;
-const RANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Minimum interval between `SyncManager::sync_to_fcu_head` retargets while an active deep sync /
-/// SnapSync cycle is already running, keeping `fcu_head` fresh for 50-second BSC Fermi pivot
-/// rotations without churning `target_rev` on every 450ms block.
-const SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(6);
+const RANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum missing-block gap caught up directly via interactive `bsc/2` `GetBlocksByRange`
+/// (`1_024` blocks ≈ 7.5 min of Fermi 450ms blocks) before falling back to `SyncManager`.
+const MAX_INTERACTIVE_BSC_RANGE_GAP: u64 = 1_024;
+/// Minimum interval between `SyncManager::sync_to_fcu_head` retargets during `SnapSync` (6s keeps
+/// `fcu_head` fresh for 50-second BSC Fermi pivot windows) vs `FullSync` (45s prevents interrupting
+/// an active multi-hundred-block `FullSync` header/body batch download).
+const SNAP_SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(6);
+const FULL_SYNC_RETARGET_MIN_INTERVAL: Duration = Duration::from_secs(45);
 /// Number of blocks below live tip used as the `SyncManager` target during `SnapSync` (~1.8s on
 /// Fermi) so 100% of random peers already hold the target header while maximizing usable pivot life.
 const SNAP_TARGET_SETTLE_LAG_BLOCKS: usize = 4;
@@ -139,6 +143,16 @@ impl BscBlockImporter {
             .is_some_and(|h| h.syncer.is_active())
     }
 
+    /// Returns `true` right after a RocksDB restart when `canonical_head` on disk lies ahead of the
+    /// persisted `state_head` (`128`-block in-memory diff window), requiring one `SyncManager`
+    /// `FullSync` pass to rebuild the extendable head state before interactive single-block imports.
+    fn needs_head_state_recovery(&self) -> bool {
+        let Ok(hdr) = self.ctx.store.try_get_latest_block_header() else {
+            return false;
+        };
+        !self.ctx.store.can_extend_block_state(&hdr).unwrap_or(true)
+    }
+
     /// Triggered when an `eth/68` peer completes handshake and reports `(best_hash, total_difficulty)`.
     pub fn on_peer_status(&self, peer_id: H256, best_hash: H256, total_difficulty: U256) {
         if best_hash.is_zero() || best_hash == self.ctx.chain_spec.genesis_hash() {
@@ -176,7 +190,7 @@ impl BscBlockImporter {
 
         let this = self.clone();
         tokio::spawn(async move {
-            if local_num == 0 || this.is_snap_pending() {
+            if local_num == 0 || this.is_snap_pending() || this.needs_head_state_recovery() {
                 if let Err(err) = this
                     .trigger_deep_sync(peer_id, best_hash, Some(total_difficulty))
                     .await
@@ -188,27 +202,17 @@ impl BscBlockImporter {
 
             // Probe the peer's advertised `best_hash` header first so a forked/stalled peer that
             // cannot serve its own status head never hijacks `SyncManager` into header retry loops.
-            let Some(hdrs) = this
-                .peers
-                .request_headers_from_peer(
-                    Some(peer_id),
-                    best_hash,
-                    1,
-                    true,
-                    Duration::from_secs(2),
-                )
+            let Some(tip_hdr) = this
+                .probe_valid_sync_target_header(peer_id, best_hash)
                 .await
             else {
-                return;
-            };
-            let Some(tip_hdr) = hdrs.first() else {
                 return;
             };
             let cur_local = this.ctx.store.get_latest_block_number().unwrap_or(0);
             if tip_hdr.number <= cur_local {
                 return;
             }
-            if tip_hdr.number.saturating_sub(cur_local) <= 256 {
+            if tip_hdr.number.saturating_sub(cur_local) <= MAX_INTERACTIVE_BSC_RANGE_GAP {
                 let _ = this
                     .sync_and_import_target(peer_id, tip_hdr.number, best_hash)
                     .await;
@@ -219,6 +223,44 @@ impl BscBlockImporter {
                 tracing::warn!("[bsc_sync] peer={peer_id:?} deep sync trigger failed: {err}");
             }
         });
+    }
+
+    /// Verifies that `target_hash` is actually served by `peer_id` (or a connected peer), lies
+    /// ahead of our local canonical head, carries Parlia extra-data (`>= 97` bytes), and does not
+    /// have a far-future timestamp. Prevents phantom/forked `NewBlockHashes` announcements from
+    /// dragging `SyncManager` into 25-second header-fetch timeouts.
+    async fn probe_valid_sync_target_header(
+        &self,
+        peer_id: H256,
+        target_hash: H256,
+    ) -> Option<BlockHeader> {
+        let hdrs = self
+            .peers
+            .request_headers_from_peer(
+                Some(peer_id),
+                target_hash,
+                1,
+                true,
+                Duration::from_millis(1_500),
+            )
+            .await?;
+        let hdr = hdrs.into_iter().next()?;
+        let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
+        if hdr.number <= local_num {
+            return None;
+        }
+        // Valid BSC Parlia headers always carry >= 32B vanity + 65B seal = 97 bytes of extra_data.
+        if hdr.extra_data.len() < 97 {
+            return None;
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now_secs > 0 && hdr.timestamp > now_secs.saturating_add(15) {
+            return None;
+        }
+        Some(hdr)
     }
 
     /// Coordinates `ethrex_p2p::SyncManager` (`SnapSync` or deep `FullSync`) on beacon-less BSC.
@@ -434,16 +476,23 @@ impl BscBlockImporter {
         } else {
             // Once a sync cycle is actively running, throttle FCU retargets so BSC's 450ms
             // block stream never races `SyncManager` preflight or pivot publication.
+            let min_interval = if snap_pending {
+                SNAP_SYNC_RETARGET_MIN_INTERVAL
+            } else {
+                FULL_SYNC_RETARGET_MIN_INTERVAL
+            };
             if syncer_active {
                 let should_throttle = self
                     .last_sync_retarget
                     .lock()
                     .unwrap()
-                    .is_some_and(|t| t.elapsed() < SYNC_RETARGET_MIN_INTERVAL);
+                    .is_some_and(|t| t.elapsed() < min_interval);
                 if should_throttle {
                     return Ok(());
                 }
             }
+            // Monotonic height gate: while a cycle is active, never let a lagging peer's status
+            // move `fcu_head` backwards (which aborts the running SnapSync cycle).
             let prev_highest = self.highest_fcu_target_height.load(Ordering::Relaxed);
             if snap_pending {
                 let Some(settled) = self
@@ -470,26 +519,18 @@ impl BscBlockImporter {
                 effective_target = settled_hdr.hash();
                 effective_height = settled_hdr.number;
             } else {
-                let Some(hdrs) = self
-                    .peers
-                    .request_headers_from_peer(
-                        Some(peer_id),
-                        target_hash,
-                        1,
-                        true,
-                        Duration::from_secs(2),
-                    )
+                // `probe_valid_sync_target_header` already rejects targets at/below the local head,
+                // non-Parlia extra-data, and far-future timestamps.
+                let Some(tip_hdr) = self
+                    .probe_valid_sync_target_header(peer_id, target_hash)
                     .await
                 else {
+                    tracing::debug!(
+                        "[bsc_sync] ignoring unprobed or non-Parlia FullSync target {target_hash:?} from peer={peer_id:?}"
+                    );
                     return Ok(());
                 };
-                let Some(tip_hdr) = hdrs.first() else {
-                    return Ok(());
-                };
-                if tip_hdr.number <= local_num
-                    || tip_hdr.timestamp > max_allowed_ts
-                    || (syncer_active && tip_hdr.number <= prev_highest)
-                {
+                if syncer_active && tip_hdr.number <= prev_highest {
                     return Ok(());
                 }
                 effective_height = tip_hdr.number;
@@ -532,13 +573,15 @@ impl BscBlockImporter {
                     let Some(ev) = maybe_ev else { break; };
                     match ev {
                         ImportEvent::PeerBlock { peer_id, block } => {
-                            if self.is_snap_pending() {
+                            if self.is_snap_pending() || self.needs_head_state_recovery() {
                                 let _ = self
                                     .trigger_deep_sync(peer_id, block.header.hash(), None)
                                     .await;
                                 continue;
                             }
                             if self.is_syncer_active() {
+                                let local_head =
+                                    self.ctx.store.get_latest_block_number().unwrap_or(0);
                                 let parent_known = self
                                     .ctx
                                     .store
@@ -546,7 +589,10 @@ impl BscBlockImporter {
                                     .ok()
                                     .flatten()
                                     .is_some();
-                                if !parent_known {
+                                if !parent_known
+                                    && block.header.number.saturating_sub(local_head)
+                                        > MAX_INTERACTIVE_BSC_RANGE_GAP
+                                {
                                     let _ = self
                                         .trigger_deep_sync(peer_id, block.header.hash(), None)
                                         .await;
@@ -558,7 +604,7 @@ impl BscBlockImporter {
                             }
                         }
                         ImportEvent::PeerHashes { peer_id, hashes } => {
-                            if self.is_snap_pending() {
+                            if self.is_snap_pending() || self.needs_head_state_recovery() {
                                 if let Some(&(hash, _)) = hashes.last() {
                                     let _ = self.trigger_deep_sync(peer_id, hash, None).await;
                                 }
@@ -570,7 +616,10 @@ impl BscBlockImporter {
                                 if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_some() {
                                     continue;
                                 }
-                                if self.is_syncer_active() && number.saturating_sub(local_head) > 64 {
+                                if self.is_syncer_active()
+                                    && number.saturating_sub(local_head)
+                                        > MAX_INTERACTIVE_BSC_RANGE_GAP
+                                {
                                     let _ = self.trigger_deep_sync(peer_id, hash, None).await;
                                     continue;
                                 }
@@ -630,9 +679,12 @@ impl BscBlockImporter {
     ) -> eyre::Result<()> {
         let local_head = self.ctx.store.get_latest_block_number().unwrap_or(0);
         let gap = target_height.saturating_sub(local_head);
-        // Cap single interactive `bsc/2` catch-up burst to 256 blocks; delegate deeper gaps or active
-        // SnapSync directly to `SyncManager::sync_to_fcu_head`.
-        if gap > 256 || self.is_snap_pending() {
+        // Cap single interactive `bsc/2` catch-up burst to `MAX_INTERACTIVE_BSC_RANGE_GAP` (1_024
+        // blocks); delegate deeper gaps or active SnapSync to `SyncManager::sync_to_fcu_head`.
+        if gap > MAX_INTERACTIVE_BSC_RANGE_GAP
+            || self.is_snap_pending()
+            || self.needs_head_state_recovery()
+        {
             let _ = self
                 .trigger_deep_sync(preferred_peer, target_hash, None)
                 .await;

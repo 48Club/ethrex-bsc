@@ -30,7 +30,9 @@
 
 ## BSC 主网实盘性能压测（`ethrex-bsc` vs `go-bsc`）
 
-在实机从 `0`（空数据目录）冷启动 `SnapSync` 完整同步至 Jenner 激活后的 BSC 主网最新高度（`#141,961,269+` → `#142,013,000+`），并在**同一台物理服务器**上使用原生 Go 1.27 HTTP/1.1 Keep-Alive 压测器经 `127.0.0.1` 回环口串行轮测（两客户端错开执行、互不争抢 CPU，累计 **500 万+ 次请求，0 报错**）：
+> **完整压测归档与复现工具**：包含 `c = 16` 与 `c = 64` 双并发全量 `P50 / P90 / P99` 表格、`eth_getCAS20TokenInfo` 优化前后对比、`58+` 小时（`42.3 万+` 块）连续运行 Soak 监控、测试方法口径边界说明、原始终端记录（[`bench/results/mainnet_2026-12-28.txt`](./bench/results/mainnet_2026-12-28.txt)）及一键复现 Go 压测套件，已统一整理至 **[`bench/README_CN.md`](./bench/README_CN.md)**（[English](./bench/README.md)）。
+
+在实机从 `0`（空数据目录）冷启动 `SnapSync` 完整同步至 Jenner 激活后的 BSC 主网最新高度（`#141,961,269+` → `#142,384,622+`），并在**同一台物理服务器**上使用原生 Go 1.27 HTTP/1.1 Keep-Alive 压测器经 `127.0.0.1` 回环口串行轮测（两客户端错开执行、互不争抢 CPU，累计 **500 万+ 次请求，0 报错**）：
 
 - **测试硬件**：32 线程 x86_64 Linux，125 GiB 内存（`Swap: 0B`），本地 NVMe RAID0 SSD。
 - **主网状态规模**：约 8.70 亿账户、89.2 亿存储槽、4,559 万合约字节码（`ethrex-bsc` 开启 RocksDB 32 KiB Zstd 压缩后占盘约 `867–906 GiB`，`MemoryMax=88G`）。
