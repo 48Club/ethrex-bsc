@@ -120,14 +120,14 @@ pub enum BscHardfork {
     FeynmanFix,
     /// BSC `Cancun` hardfork.
     Cancun,
+    /// BSC `Tycho` hardfork (BEP-336 EIP-4844 blob transactions).
+    Tycho,
     /// BSC `Haber` hardfork (BEP-381 `secp256r1` precompile).
     Haber,
     /// BSC `HaberFix` hardfork.
     HaberFix,
     /// BSC `Bohr` hardfork (BEP-341 dynamic turnLength, BEP-402 parentBeaconBlockRoot, BEP-404).
     Bohr,
-    /// BSC `Tycho` hardfork (BEP-336 EIP-4844 blob transactions).
-    Tycho,
     /// BSC `Pascal` hardfork (Prague EVM, EIP-7702, EIP-2537 BLS12-381, EIP-2935).
     Pascal,
     /// BSC `Lorentz` hardfork (1.5s sub-second millisecond blocks, turnLength = 4).
@@ -562,6 +562,8 @@ mod tests {
 
     #[test]
     fn test_pasteur_jenner_and_hooke_ordering() {
+        assert!(BscHardfork::Tycho > BscHardfork::Cancun);
+        assert!(BscHardfork::Haber > BscHardfork::Tycho);
         assert!(BscHardfork::Pasteur > BscHardfork::Mendel);
         assert!(BscHardfork::Pasteur > BscHardfork::Osaka);
         assert!(BscHardfork::Jenner > BscHardfork::Pasteur);

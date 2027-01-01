@@ -221,7 +221,12 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
 
     let thousand_bnb = U256::from_dec_str("1000000000000000000000").unwrap();
     let mut funded = BTreeMap::new();
-    for addr in [val1.address(), val2.address(), val3.address(), user.address()] {
+    for addr in [
+        val1.address(),
+        val2.address(),
+        val3.address(),
+        user.address(),
+    ] {
         funded.insert(addr, thousand_bnb);
     }
 
@@ -302,8 +307,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         json!(false)
     );
     assert_eq!(
-        rpc_post(http_addr, "eth_getBlockByNumber", json!(["safe", false])).await["result"]
-            ["number"],
+        rpc_post(http_addr, "eth_getBlockByNumber", json!(["safe", false])).await["result"]["number"],
         json!("0x0")
     );
     assert_eq!(
@@ -315,7 +319,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         .await["result"]["number"],
         json!("0x0")
     );
-    assert_eq!(rpc_post(http_addr, "eth_accounts", json!([])).await["result"], json!([]));
+    assert_eq!(
+        rpc_post(http_addr, "eth_accounts", json!([])).await["result"],
+        json!([])
+    );
     assert_eq!(
         rpc_post(http_addr, "eth_etherbase", json!([])).await["result"],
         rpc_post(http_addr, "eth_coinbase", json!([])).await["result"]
@@ -365,11 +372,17 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     while !hs_buf.ends_with(b"\r\n\r\n") {
         let mut byte = [0u8; 1];
         let n = ws_stream.read(&mut byte).await.unwrap();
-        assert!(n == 1 && hs_buf.len() < 4_096, "incomplete WS upgrade headers");
+        assert!(
+            n == 1 && hs_buf.len() < 4_096,
+            "incomplete WS upgrade headers"
+        );
         hs_buf.push(byte[0]);
     }
     let hs_str = std::str::from_utf8(&hs_buf).unwrap();
-    assert!(hs_str.contains("101 Switching Protocols"), "WS handshake: {hs_str}");
+    assert!(
+        hs_str.contains("101 Switching Protocols"),
+        "WS handshake: {hs_str}"
+    );
 
     ws_stream
         .write_all(&ws_encode_masked_text(
@@ -390,7 +403,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         .await
         .unwrap();
     let sub_resp: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
-    let sub_id = sub_resp["result"].as_str().expect("subscription id").to_string();
+    let sub_id = sub_resp["result"]
+        .as_str()
+        .expect("subscription id")
+        .to_string();
 
     // 3. Submit a valid user tx (0.1 Gwei) via `eth_sendRawTransaction`, plus verify mempool rejections!
     // 3a. Unprotected legacy tx rejected
@@ -409,7 +425,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     let unprot_res = rpc_post(
         http_addr,
         "eth_sendRawTransaction",
-        json!([format!("0x{}", hex::encode(unprot_tx.encode_canonical_to_vec()))]),
+        json!([format!(
+            "0x{}",
+            hex::encode(unprot_tx.encode_canonical_to_vec())
+        )]),
     )
     .await;
     assert!(
@@ -438,7 +457,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     let fee_res = rpc_post(
         http_addr,
         "eth_sendRawTransaction",
-        json!([format!("0x{}", hex::encode(high_fee_tx.encode_canonical_to_vec()))]),
+        json!([format!(
+            "0x{}",
+            hex::encode(high_fee_tx.encode_canonical_to_vec())
+        )]),
     )
     .await;
     assert!(
@@ -468,7 +490,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     let bl_res = rpc_post(
         http_addr,
         "eth_sendRawTransaction",
-        json!([format!("0x{}", hex::encode(bl_tx.encode_canonical_to_vec()))]),
+        json!([format!(
+            "0x{}",
+            hex::encode(bl_tx.encode_canonical_to_vec())
+        )]),
     )
     .await;
     assert!(
@@ -497,7 +522,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     let send_res = rpc_post(
         http_addr,
         "eth_sendRawTransaction",
-        json!([format!("0x{}", hex::encode(valid_tx.encode_canonical_to_vec()))]),
+        json!([format!(
+            "0x{}",
+            hex::encode(valid_tx.encode_canonical_to_vec())
+        )]),
     )
     .await;
     let valid_tx_hash = send_res["result"].as_str().expect("tx hash").to_string();
@@ -523,11 +551,8 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
             .find(|s| s.address() == inturn)
             .unwrap()
             .clone();
-        let m = ethrex_bsc::node::miner::BscMiner::new(
-            node.ctx.clone(),
-            chosen,
-            node.importer.clone(),
-        );
+        let m =
+            ethrex_bsc::node::miner::BscMiner::new(node.ctx.clone(), chosen, node.importer.clone());
         let blk = m.mine_one_block(Some(ts_ms)).await.unwrap();
         mined_blocks.push((ts_ms, blk));
     }
@@ -540,7 +565,11 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         ws_notif["params"]["result"]["milliTimestamp"],
         json!(format!("0x{:x}", mined_blocks[0].0))
     );
-    assert!(ws_notif["params"]["result"].get("totalDifficulty").is_none());
+    assert!(
+        ws_notif["params"]["result"]
+            .get("totalDifficulty")
+            .is_none()
+    );
 
     // 4b. Verify `eth_gasPrice` & `eth_maxPriorityFeePerGas` are NOT polluted to `0x1` by Parlia
     //     0-gasPrice system transactions — both return `0x2faf080` (`0.05 Gwei`)!
@@ -550,16 +579,32 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     assert_eq!(tip["result"], json!("0x2faf080"));
 
     // 4c. Verify `eth_feeHistory` projects `0x0` next `baseFeePerGas` on BSC
-    let fh = rpc_post(http_addr, "eth_feeHistory", json!(["0x3", "latest", [50.0]])).await;
+    let fh = rpc_post(
+        http_addr,
+        "eth_feeHistory",
+        json!(["0x3", "latest", [50.0]]),
+    )
+    .await;
     let base_fees = fh["result"]["baseFeePerGas"].as_array().unwrap();
     assert_eq!(base_fees.len(), 4);
-    assert!(base_fees.iter().all(|v| v == "0x0"), "BSC baseFeePerGas must stay 0x0: {base_fees:?}");
+    assert!(
+        base_fees.iter().all(|v| v == "0x0"),
+        "BSC baseFeePerGas must stay 0x0: {base_fees:?}"
+    );
 
     // 4d. Verify `RpcTransaction.blockTimestamp` on `eth_getTransactionByHash` AND `eth_getBlockByNumber(..., true)`
     let b1_ts_secs = mined_blocks[0].1.header.timestamp;
     let expected_block_ts = format!("0x{b1_ts_secs:x}");
-    let tx_by_hash = rpc_post(http_addr, "eth_getTransactionByHash", json!([valid_tx_hash])).await;
-    assert_eq!(tx_by_hash["result"]["blockTimestamp"], json!(expected_block_ts));
+    let tx_by_hash = rpc_post(
+        http_addr,
+        "eth_getTransactionByHash",
+        json!([valid_tx_hash]),
+    )
+    .await;
+    assert_eq!(
+        tx_by_hash["result"]["blockTimestamp"],
+        json!(expected_block_ts)
+    );
 
     let blk1_full = rpc_post(http_addr, "eth_getBlockByNumber", json!(["0x1", true])).await;
     assert_eq!(
@@ -601,15 +646,19 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
             .find(|s| s.address() == inturn)
             .unwrap()
             .clone();
-        let m = ethrex_bsc::node::miner::BscMiner::new(
-            node.ctx.clone(),
-            chosen,
-            node.importer.clone(),
-        );
+        let m =
+            ethrex_bsc::node::miner::BscMiner::new(node.ctx.clone(), chosen, node.importer.clone());
         let _ = m.mine_one_block(Some(ts_ms)).await.unwrap();
     }
 
-    let cb = |n: u64| node.ctx.store.get_block_header(n).unwrap().unwrap().coinbase;
+    let cb = |n: u64| {
+        node.ctx
+            .store
+            .get_block_header(n)
+            .unwrap()
+            .unwrap()
+            .coinbase
+    };
     assert_eq!(cb(1), cb(2));
     assert_eq!(cb(3), cb(4));
     assert_eq!(cb(4), cb(5));
@@ -708,9 +757,18 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         json!([{"to": format!("{INSPECT_CONTRACT:#x}")}, "0x1"]),
     )
     .await;
-    let out_bytes = hex::decode(call_res["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    let out_bytes = hex::decode(
+        call_res["result"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+    )
+    .unwrap();
     assert_eq!(out_bytes.len(), 96);
-    assert_eq!(U256::from_big_endian(&out_bytes[0..32]), U256::from(mined_blocks[0].0));
+    assert_eq!(
+        U256::from_big_endian(&out_bytes[0..32]),
+        U256::from(mined_blocks[0].0)
+    );
     assert_eq!(U256::from_big_endian(&out_bytes[32..64]), U256::from(2u64));
     assert_eq!(U256::from_big_endian(&out_bytes[64..96]), U256::zero());
 
@@ -727,8 +785,17 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         ]),
     )
     .await;
-    let out_t = hex::decode(call_time_ov["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
-    assert_eq!(U256::from_big_endian(&out_t[0..32]), U256::from(t_ov * 1_000));
+    let out_t = hex::decode(
+        call_time_ov["result"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+    )
+    .unwrap();
+    assert_eq!(
+        U256::from_big_endian(&out_t[0..32]),
+        U256::from(t_ov * 1_000)
+    );
     assert_eq!(U256::from_big_endian(&out_t[32..64]), U256::from(2u64));
 
     // 5c. Override `time` + `prevRandao = 500` (`0x01f4`): `0x70` returns `time * 1000 + 500` AND `0x44` returns `500`!
@@ -744,8 +811,13 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         ]),
     )
     .await;
-    let out_r =
-        hex::decode(call_randao_ov["result"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    let out_r = hex::decode(
+        call_randao_ov["result"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+    )
+    .unwrap();
     assert_eq!(
         U256::from_big_endian(&out_r[0..32]),
         U256::from(t_ov * 1_000 + 500)
@@ -805,7 +877,11 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         sim_blk["requestsHash"],
         json!("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     );
-    assert!(sim_blk["transactions"][0]["blockTimestamp"].as_str().is_some());
+    assert!(
+        sim_blk["transactions"][0]["blockTimestamp"]
+            .as_str()
+            .is_some()
+    );
     assert_eq!(sim_blk["transactions"][0]["gasPrice"], json!("0x2faf080"));
 
     // 5f. Verify post-SnapSync `resolve_or_backfill_total_difficulty` reconstructs cumulative TD
@@ -846,7 +922,10 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     );
     assert_eq!(backfilled, U256::from(204u64));
     assert_eq!(
-        node.ctx.store.get_block_total_difficulty(h101_hash).unwrap(),
+        node.ctx
+            .store
+            .get_block_total_difficulty(h101_hash)
+            .unwrap(),
         Some(U256::from(202u64))
     );
 
@@ -1078,7 +1157,11 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
     )
     .await;
     assert!(
-        hooke_97.get("error").is_none() || !hooke_97["error"]["message"].as_str().unwrap_or_default().contains("is not a precompile"),
+        hooke_97.get("error").is_none()
+            || !hooke_97["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is not a precompile"),
         "Chapel 97 at Hooke timestamp must recognize 0x71 as precompile: {hooke_97}"
     );
 
@@ -1165,7 +1248,10 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
     );
     let b1_hash = b1.header.hash();
     store.add_block(b1).await.unwrap();
-    store.set_canonical_block(1, b1_hash).await.unwrap();
+    store
+        .forkchoice_update(vec![(1, b1_hash)], 1, b1_hash, Some(0), Some(0))
+        .await
+        .unwrap();
 
     // With threshold = 0, GPO samples `user_2gwei_tx` (ignoring 0-wei coinbase tx and 3-wei < 4-wei tx)
     // and recommends `2 Gwei`! With default threshold = 1000, GPO keeps `default_price = 0.05 Gwei`!
