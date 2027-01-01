@@ -229,6 +229,49 @@ impl BscBlockImporter {
     /// ahead of our local canonical head, carries Parlia extra-data (`>= 97` bytes), and does not
     /// have a far-future timestamp. Prevents phantom/forked `NewBlockHashes` announcements from
     /// dragging `SyncManager` into 25-second header-fetch timeouts.
+    fn is_plausible_parlia_sync_header(
+        &self,
+        hdr: &BlockHeader,
+        local_num: u64,
+        max_allowed_ts: u64,
+    ) -> bool {
+        if hdr.number <= local_num || hdr.timestamp > max_allowed_ts {
+            return false;
+        }
+        // Valid BSC Parlia headers always carry >= 32B vanity + 65B seal = 97 bytes of extra_data
+        // and difficulty in {1 (noturn), 2 (inturn)}.
+        if hdr.extra_data.len() < 97
+            || (hdr.difficulty != U256::from(1u64) && hdr.difficulty != U256::from(2u64))
+        {
+            return false;
+        }
+        if self
+            .ctx
+            .header_verifier
+            .parlia()
+            .recover_proposer(hdr)
+            .is_err()
+        {
+            return false;
+        }
+        let (base_num, base_ts) = if local_num > 0
+            && let Some(base_hdr) = self.ctx.store.get_block_header(local_num).ok().flatten()
+        {
+            (base_hdr.number, base_hdr.timestamp)
+        } else {
+            (0, self.ctx.chain_spec.genesis.timestamp)
+        };
+        if hdr.timestamp < base_ts {
+            return false;
+        }
+        let max_delta_blocks = hdr
+            .timestamp
+            .saturating_sub(base_ts)
+            .saturating_mul(3)
+            .saturating_add(4_096);
+        hdr.number.saturating_sub(base_num) <= max_delta_blocks
+    }
+
     async fn probe_valid_sync_target_header(
         &self,
         peer_id: H256,
@@ -246,18 +289,12 @@ impl BscBlockImporter {
             .await?;
         let hdr = hdrs.into_iter().next()?;
         let local_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
-        if hdr.number <= local_num {
-            return None;
-        }
-        // Valid BSC Parlia headers always carry >= 32B vanity + 65B seal = 97 bytes of extra_data.
-        if hdr.extra_data.len() < 97 {
-            return None;
-        }
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if now_secs > 0 && hdr.timestamp > now_secs.saturating_add(15) {
+        let max_allowed_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(15);
+        if !self.is_plausible_parlia_sync_header(&hdr, local_num, max_allowed_ts) {
             return None;
         }
         Some(hdr)
@@ -384,6 +421,19 @@ impl BscBlockImporter {
                 {
                     let anchor_hdr = collected_desc[anchor_idx].clone();
                     let anchor_hash = anchor_hdr.hash();
+                    let settled_hdr = collected_desc
+                        .get(SNAP_TARGET_SETTLE_LAG_BLOCKS)
+                        .unwrap_or(tip_hdr);
+                    if !self.is_plausible_parlia_sync_header(settled_hdr, 0, max_allowed_ts)
+                        || !self.is_plausible_parlia_sync_header(&anchor_hdr, 0, max_allowed_ts)
+                    {
+                        tracing::warn!(
+                            "[bsc_sync] rejecting implausible cold SnapSync anchor/settled headers from peer={peer_id:?} anchor=#{} settled=#{}",
+                            anchor_hdr.number,
+                            settled_hdr.number
+                        );
+                        return Ok(());
+                    }
                     // Persist `[oldest ..= e_anchor]` headers in ascending order.
                     let mut seed_headers: Vec<BlockHeader> = collected_desc[anchor_idx..].to_vec();
                     seed_headers.reverse();
@@ -445,12 +495,6 @@ impl BscBlockImporter {
                     }
 
                     ethrex_p2p::snap::constants::set_snap_block_time_ms(snap.block_interval);
-                    let settled_hdr = collected_desc
-                        .get(SNAP_TARGET_SETTLE_LAG_BLOCKS)
-                        .unwrap_or(tip_hdr);
-                    if settled_hdr.timestamp > max_allowed_ts {
-                        return Ok(());
-                    }
                     effective_target = settled_hdr.hash();
                     effective_height = settled_hdr.number;
                     anchored = true;
@@ -491,8 +535,15 @@ impl BscBlockImporter {
                     return Ok(());
                 }
             }
-            // Monotonic height gate: while a cycle is active, never let a lagging peer's status
-            // move `fcu_head` backwards (which aborts the running SnapSync cycle).
+            // Monotonic height gate: while a cycle is active (and recently retargeted), never let
+            // a lagging peer's status move `fcu_head` backwards (which aborts the running SnapSync
+            // cycle). If no retarget succeeded for >= 60s, allow replacing a potentially poisoned
+            // high watermark with a fresh verified Parlia target.
+            let stale_retarget = self
+                .last_sync_retarget
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
             let prev_highest = self.highest_fcu_target_height.load(Ordering::Relaxed);
             if snap_pending {
                 let Some(settled) = self
@@ -511,8 +562,9 @@ impl BscBlockImporter {
                 let Some(settled_hdr) = settled.last() else {
                     return Ok(());
                 };
-                if settled_hdr.timestamp > max_allowed_ts
-                    || (syncer_active && settled_hdr.number <= prev_highest)
+                if (settled.len() <= SNAP_TARGET_SETTLE_LAG_BLOCKS && settled_hdr.number != 0)
+                    || !self.is_plausible_parlia_sync_header(settled_hdr, local_num, max_allowed_ts)
+                    || (syncer_active && !stale_retarget && settled_hdr.number <= prev_highest)
                 {
                     return Ok(());
                 }
@@ -520,7 +572,8 @@ impl BscBlockImporter {
                 effective_height = settled_hdr.number;
             } else {
                 // `probe_valid_sync_target_header` already rejects targets at/below the local head,
-                // non-Parlia extra-data, and far-future timestamps.
+                // non-Parlia extra-data/difficulty/signatures, far-future timestamps, and implausible
+                // heights.
                 let Some(tip_hdr) = self
                     .probe_valid_sync_target_header(peer_id, target_hash)
                     .await
@@ -530,11 +583,23 @@ impl BscBlockImporter {
                     );
                     return Ok(());
                 };
-                if syncer_active && tip_hdr.number <= prev_highest {
+                if syncer_active && !stale_retarget && tip_hdr.number <= prev_highest {
                     return Ok(());
                 }
                 effective_height = tip_hdr.number;
             }
+
+            if syncer_active && !stale_retarget {
+                self.highest_fcu_target_height
+                    .fetch_max(effective_height, Ordering::Relaxed);
+            } else {
+                self.highest_fcu_target_height
+                    .store(effective_height, Ordering::Relaxed);
+            }
+            *self.last_sync_retarget.lock().unwrap() = Some(Instant::now());
+            let _fcu_guard = self.ctx.store.lock_fcu().await;
+            handle.syncer.sync_to_fcu_head(effective_target);
+            return Ok(());
         }
 
         if syncer_active {

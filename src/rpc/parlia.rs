@@ -201,7 +201,7 @@ pub(crate) fn resolve_block_param_hash(
                 }
                 Ok(hash)
             } else if let Some(Value::String(bn)) = obj.get("blockNumber") {
-                resolve_tag_or_hex(bn, ctx)
+                resolve_tag_or_block_number(bn, ctx)
             } else {
                 Err(RpcErr::BadParams("invalid EIP-1898 block specifier".into()))
             }
@@ -211,6 +211,13 @@ pub(crate) fn resolve_block_param_hash(
 }
 
 fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+    if (tag.starts_with("0x") || tag.starts_with("0X")) && tag.len() == 66 {
+        return H256::from_str(&tag[2..]).map_err(|e| RpcErr::BadParams(e.to_string()));
+    }
+    resolve_tag_or_block_number(tag, ctx)
+}
+
+fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
     match tag {
         "latest" | "pending" => latest_canonical_hash(ctx),
         "earliest" => Ok(ctx.chain_spec.genesis_hash()),
@@ -243,11 +250,6 @@ fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
             } else {
                 f
             })
-        }
-        hex_str
-            if (hex_str.starts_with("0x") || hex_str.starts_with("0X")) && hex_str.len() == 66 =>
-        {
-            H256::from_str(&hex_str[2..]).map_err(|e| RpcErr::BadParams(e.to_string()))
         }
         hex_or_dec => {
             let num = if let Some(stripped) = hex_or_dec

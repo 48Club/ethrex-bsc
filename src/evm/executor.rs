@@ -1521,6 +1521,9 @@ impl ChainExtension for BscChainExtension {
     }
 
     fn is_custom_precompile(&self, address: &Address, header: &BlockHeader) -> Option<bool> {
+        if crate::evm::precompiles::cas20::is_cas20_precompile_h160(address) {
+            return Some(false);
+        }
         use ethrex_vm::CustomPrecompiles;
         BscCustomPrecompiles::for_block(
             self.executor.chain_spec(),

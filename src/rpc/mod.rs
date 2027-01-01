@@ -40,7 +40,7 @@ impl BscRpcHandler {
             ctx,
             BscGpoConfig::default(),
             None,
-            None,
+            Some(Vec::new()),
             Duration::from_secs(5),
         )
     }

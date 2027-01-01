@@ -951,6 +951,25 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         "expected non-canonical EIP-1898 rejection, got {non_canon_resp}"
     );
 
+    // 5h. Verify EIP-1898 `{"blockNumber": "0x<32-byte-hash>"}` is rejected.
+    let bad_bn_hash_req = json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "parlia_getValidators",
+        "params": [{"blockNumber": format!("{h101_hash:#x}")}]
+    })
+    .to_string();
+    ws_stream
+        .write_all(&ws_encode_masked_text(&bad_bn_hash_req))
+        .await
+        .unwrap();
+    let bad_bn_hash_resp: Value =
+        serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert!(
+        bad_bn_hash_resp["error"].is_object(),
+        "expected 32-byte hash inside EIP-1898 blockNumber to be rejected, got {bad_bn_hash_resp}"
+    );
+
     node.shutdown().await;
 }
 
@@ -1182,6 +1201,28 @@ async fn test_mainnet_56_vs_chapel_97_fork_and_schema_divergences() {
             .unwrap_or_default()
             .contains("is not a precompile"),
         "Mainnet 56 (Hooke unscheduled) must not recognize 0x71 as precompile: {hooke_56}"
+    );
+
+    // 4b. Verify BEP-702 CAS20 factory address (`0xCA5F...`) rejects `movePrecompileToAddress`,
+    //     matching `go-bsc v1.8.3` `internal/ethapi/override/override.go:71-95`.
+    let cas20_factory = "0xca5f000000000000000000000000000000000000";
+    let cas20_move = rpc_post(
+        addr_97,
+        "eth_call",
+        json!([
+            {"to": format!("{relocated_dest:#x}")},
+            "0x0",
+            {cas20_factory: {"movePrecompileToAddress": format!("{relocated_dest:#x}")}},
+            {"number": high_blk_hex, "time": hooke_ts_hex}
+        ]),
+    )
+    .await;
+    assert!(
+        cas20_move["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not a precompile"),
+        "CAS20 factory address must reject movePrecompileToAddress: {cas20_move}"
     );
 
     // 5. Verify GPO percentile sampling above `oracle_threshold` while skipping coinbase txs & <4 wei tips!

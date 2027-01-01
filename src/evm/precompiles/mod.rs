@@ -78,6 +78,8 @@ pub struct BscCustomPrecompiles {
     chain_spec: Option<Arc<BscChainSpec>>,
     explicit_prev_randao: Option<H256>,
     spec: BscHardfork,
+    is_nano: bool,
+    is_moran: bool,
     milli_timestamp: u64,
     timestamp_secs: u64,
     warm_list: Vec<Address>,
@@ -92,7 +94,10 @@ impl BscCustomPrecompiles {
         milli_timestamp: u64,
     ) -> Self {
         let spec = active_bsc_hardfork_at(chain_spec, timestamp_secs, block_number);
-        Self::new(spec, timestamp_secs, milli_timestamp)
+        let mut out = Self::new(spec, timestamp_secs, milli_timestamp);
+        out.is_nano = chain_spec.is_nano_active_at_block(block_number);
+        out.is_moran = chain_spec.is_moran_active_at_block(block_number);
+        out
     }
 
     /// Like [`Self::for_block`], retaining `Arc<BscChainSpec>` so RPC simulation/tracing paths
@@ -140,6 +145,8 @@ impl BscCustomPrecompiles {
             chain_spec: None,
             explicit_prev_randao: None,
             spec,
+            is_nano: spec >= BscHardfork::Nano,
+            is_moran: spec >= BscHardfork::Moran,
             milli_timestamp,
             timestamp_secs,
             warm_list,
@@ -150,7 +157,7 @@ impl BscCustomPrecompiles {
         if address == ADDR_TENDERMINT_HEADER {
             let p = if self.spec >= BscHardfork::Pasteur {
                 tendermint::TENDERMINT_HEADER_VALIDATION_DEPRECATED
-            } else if self.spec == BscHardfork::Nano {
+            } else if self.is_nano && !self.is_moran {
                 tendermint::TENDERMINT_HEADER_VALIDATION_NANO
             } else {
                 tendermint::TENDERMINT_HEADER_VALIDATION
@@ -165,9 +172,9 @@ impl BscCustomPrecompiles {
                 iavl::IAVL_PROOF_VALIDATION_PLATO
             } else if self.spec >= BscHardfork::Planck {
                 iavl::IAVL_PROOF_VALIDATION_PLANCK
-            } else if self.spec >= BscHardfork::Moran {
+            } else if self.is_moran {
                 iavl::IAVL_PROOF_VALIDATION_MORAN
-            } else if self.spec == BscHardfork::Nano {
+            } else if self.is_nano {
                 iavl::IAVL_PROOF_VALIDATION_NANO
             } else {
                 iavl::IAVL_PROOF_VALIDATION
@@ -348,7 +355,7 @@ impl CustomPrecompiles for BscCustomPrecompiles {
     ) -> Result<(), VMError> {
         let is_nano = match &self.chain_spec {
             Some(spec) => spec.is_nano_active_at_block(header.number),
-            None => self.spec >= BscHardfork::Nano,
+            None => self.is_nano,
         };
         env.fee_sink_override = Some(SYSTEM_ADDRESS);
         env.prev_randao = Some(
@@ -701,5 +708,31 @@ mod tests {
             assert!(jenner_code_out.is_empty());
             assert_eq!(hooke_code_out.as_ref(), &valid_word);
         }
+    }
+
+    #[test]
+    fn test_chapel_gibbs_vs_mainnet_gibbs_nano_moran_precompiles() {
+        let chapel = crate::chainspec::bsc_chapel::bsc_testnet();
+        let mainnet = crate::chainspec::bsc::bsc_mainnet();
+
+        // Chapel block 23,000,000: post-Gibbs (22.80M), pre-Nano (23.48M), pre-Moran (23.60M).
+        let chapel_gibbs = BscCustomPrecompiles::for_block(&chapel, 23_000_000, 1_665_000_000, 0);
+        assert_eq!(chapel_gibbs.spec, BscHardfork::Gibbs);
+        assert!(!chapel_gibbs.is_nano);
+        assert!(!chapel_gibbs.is_moran);
+        assert_eq!(
+            chapel_gibbs.resolve_revm_fn(ADDR_IAVL_PROOF).unwrap() as usize,
+            iavl::IAVL_PROOF_VALIDATION.fun as usize
+        );
+
+        // Mainnet block 24,000,000: post-Nano (21.96M), post-Moran (22.10M), post-Gibbs (23.84M).
+        let mainnet_gibbs = BscCustomPrecompiles::for_block(&mainnet, 24_000_000, 1_671_000_000, 0);
+        assert_eq!(mainnet_gibbs.spec, BscHardfork::Gibbs);
+        assert!(mainnet_gibbs.is_nano);
+        assert!(mainnet_gibbs.is_moran);
+        assert_eq!(
+            mainnet_gibbs.resolve_revm_fn(ADDR_IAVL_PROOF).unwrap() as usize,
+            iavl::IAVL_PROOF_VALIDATION_MORAN.fun as usize
+        );
     }
 }

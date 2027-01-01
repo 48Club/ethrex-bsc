@@ -553,6 +553,7 @@ fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<i64, RpcEr
 /// - `-3` -> `len(validators)`
 /// - `[1..=len(validators)]` -> literal validator count
 /// - Otherwise returns `"{n} neither within the range [1,{valLen}] nor the range [-3,-1]"`.
+///
 /// Walks backwards up to `1000` parent headers counting **distinct `coinbase` validator addresses**
 /// and returns `max(fastFinalizedHeight, lastHeader.number)`.
 pub fn get_finalized_number_bsc(
@@ -658,11 +659,59 @@ const EIP2935_HISTORY_STORAGE_ADDRESS: Address = ethereum_types::H160([
 /// Computes the EIP-7910 `eth_config` response for a [`BscChainSpec`] at `head_timestamp`,
 /// matching `go-bsc v1.8.3` (`BlockChainAPI.Config`).
 pub fn build_eth_config_at(chain_spec: &BscChainSpec, head_timestamp: u64) -> Value {
+    if !chain_spec.is_london_active_at_block(u64::MAX) {
+        return json!({
+            "current": Value::Null,
+            "next": Value::Null,
+            "last": Value::Null,
+        });
+    }
     let genesis_ts = chain_spec.genesis.timestamp;
-    let (_, ts_forks) = chain_spec.hardforks.fork_schedules(genesis_ts);
+    let shanghai_ts = chain_spec
+        .hardforks
+        .eth_fork(crate::hardforks::EthereumHardfork::Shanghai)
+        .as_timestamp()
+        .or_else(|| chain_spec.hardforks.fork(BscHardfork::Kepler).as_timestamp());
+    let cancun_ts = chain_spec
+        .hardforks
+        .fork(BscHardfork::Cancun)
+        .as_timestamp()
+        .or_else(|| {
+            chain_spec
+                .hardforks
+                .eth_fork(crate::hardforks::EthereumHardfork::Cancun)
+                .as_timestamp()
+        });
+    let prague_ts = chain_spec
+        .hardforks
+        .fork(BscHardfork::Pascal)
+        .as_timestamp()
+        .or_else(|| {
+            chain_spec
+                .hardforks
+                .eth_fork(crate::hardforks::EthereumHardfork::Prague)
+                .as_timestamp()
+        });
+    let mut ts_forks: Vec<u64> = [
+        shanghai_ts,
+        cancun_ts,
+        prague_ts,
+        chain_spec.hardforks.fork(BscHardfork::Lorentz).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Maxwell).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Fermi).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Osaka).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Mendel).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Pasteur).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Jenner).as_timestamp(),
+        chain_spec.hardforks.fork(BscHardfork::Hooke).as_timestamp(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    ts_forks.sort_unstable();
+    ts_forks.dedup();
     let split = ts_forks.partition_point(|&ts| ts <= head_timestamp);
     let (activated, scheduled) = ts_forks.split_at(split);
-    let current_ts = activated.last().copied().unwrap_or(genesis_ts);
 
     let assemble = |ts: u64| -> Value {
         let activation_time = if ts <= genesis_ts { 0 } else { ts };
@@ -703,7 +752,7 @@ pub fn build_eth_config_at(chain_spec: &BscChainSpec, head_timestamp: u64) -> Va
         })
     };
 
-    let current = assemble(current_ts);
+    let current = activated.last().copied().map(assemble).unwrap_or(Value::Null);
     let next = scheduled.first().copied().map(assemble).unwrap_or(Value::Null);
     let last = if next.is_null() {
         Value::Null
@@ -817,5 +866,22 @@ mod tests {
         let post = build_eth_config_at(&custom, activation);
         assert_eq!(pre["next"], post["current"]);
         assert_ne!(pre["current"]["forkId"], post["current"]["forkId"]);
+
+        // 4. Pre-Shanghai Mainnet head and `bsc_local()` return `current: null` matching go-bsc.
+        let pre_shanghai = build_eth_config_at(&mainnet, mainnet.genesis.timestamp);
+        assert!(pre_shanghai["current"].is_null());
+        assert!(pre_shanghai["next"].is_object());
+        assert!(pre_shanghai["last"].is_object());
+
+        let local = BscChainSpec::from_raw_genesis_and_hardforks(
+            &serde_json::to_string(&mainnet.genesis).unwrap(),
+            BscHardfork::bsc_local(),
+            mainnet.parlia,
+        )
+        .unwrap();
+        let local_cfg = build_eth_config_at(&local, 0);
+        assert!(local_cfg["current"].is_null());
+        assert!(local_cfg["next"].is_null());
+        assert!(local_cfg["last"].is_null());
     }
 }
