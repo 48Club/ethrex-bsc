@@ -1362,3 +1362,169 @@ async fn test_rpc_evm_timeout_aborts_infinite_loop_call() {
 
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_fifth_pass_audit_public_rpc_parity() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let spec = Arc::new(BscChainSpec::devnet_default());
+    let mut cfg = BscNodeConfig::in_memory_dev(spec.clone(), None);
+    cfg.http_api = BscNodeConfig::default_public_rpc_api();
+    cfg.ws_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    cfg.ws_api = BscNodeConfig::default_public_rpc_api();
+    cfg.ws_origins = Some(Vec::new()); // default: deny non-localhost browser Origins
+
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+    let ws_addr = node.ws_local_addr.unwrap();
+
+    // 1. `/debug/pprof/allocs` must NOT be exposed when `debug` namespace is disabled.
+    {
+        let mut s = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        s.write_all(
+            format!("GET /debug/pprof/allocs HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.starts_with("HTTP/1.1 404"),
+            "expected 404 on /debug/pprof/allocs when debug API disabled, got: {head}"
+        );
+    }
+
+    // 2. WebSocket Origin check: evil Origin -> 403, localhost Origin -> 101, omitted Origin -> 101.
+    for (origin_hdr, expected_prefix) in [
+        (Some("https://evil.example"), "HTTP/1.1 403"),
+        (Some("http://localhost:3000"), "HTTP/1.1 101"),
+        (None, "HTTP/1.1 101"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(ws_addr).await.unwrap();
+        let origin_line = origin_hdr
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {ws_addr}\r\n{origin_line}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with(expected_prefix),
+            "origin={origin_hdr:?}: expected {expected_prefix}, got {resp:?}"
+        );
+    }
+
+    // 3. eth_feeHistory: 2-param call with blockCount=0 returns oldestBlock="0x0".
+    let fh = rpc_post(http_addr, "eth_feeHistory", json!(["0x0", "latest"])).await;
+    assert_eq!(fh["result"]["oldestBlock"], "0x0", "got: {fh}");
+
+    // 4. eth_getLogs: explicit null blockHash allowed with fromBlock/toBlock; "pending" rejected.
+    let logs_null = rpc_post(
+        http_addr,
+        "eth_getLogs",
+        json!([{"blockHash": null, "fromBlock": "0x0", "toBlock": "0x0"}]),
+    )
+    .await;
+    assert!(logs_null["result"].is_array(), "got: {logs_null}");
+    let logs_pending = rpc_post(
+        http_addr,
+        "eth_getLogs",
+        json!([{"fromBlock": "pending", "toBlock": "pending"}]),
+    )
+    .await;
+    assert_eq!(logs_pending["error"]["code"], -32602, "got: {logs_pending}");
+    assert!(
+        logs_pending["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pending logs are not supported"),
+        "got: {logs_pending}"
+    );
+
+    // 5. BlockOverrides error codes: prevRandao >= 1000 -> -32000; time overflow in simulateV1 -> -38021.
+    let bad_randao = rpc_post(
+        http_addr,
+        "eth_call",
+        json!([
+            {"to": "0x0000000000000000000000000000000000000004", "data": "0x"},
+            "0x0",
+            {},
+            {"prevRandao": "0x00000000000000000000000000000000000000000000000000000000000003e8"}
+        ]),
+    )
+    .await;
+    assert_eq!(bad_randao["error"]["code"], -32000, "got: {bad_randao}");
+
+    let overflow_ts = rpc_post(
+        http_addr,
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "blockOverrides": { "time": "0xffffffffffffffff" },
+                "calls": []
+            }]
+        }, "0x0"]),
+    )
+    .await;
+    assert_eq!(overflow_ts["error"]["code"], -38021, "got: {overflow_ts}");
+
+    // 6. EIP-1898 requireCanonical: true rejects non-canonical side-fork hash on standard eth_getBalance.
+    let genesis = node.ctx.store.get_block_header(0).unwrap().unwrap();
+    let mut side_hdr = genesis.clone();
+    side_hdr.number = 1;
+    side_hdr.parent_hash = genesis.hash();
+    side_hdr.timestamp = genesis.timestamp + 3;
+    side_hdr.gas_used = 0;
+    side_hdr.extra_data = bytes::Bytes::from(vec![0u8; 97]);
+    side_hdr.hash = Default::default();
+    let side_hash = side_hdr.hash();
+    node.ctx.store.add_block_headers(vec![side_hdr]).await.unwrap();
+    let req_canon = rpc_post(
+        http_addr,
+        "eth_getBalance",
+        json!(["0x0000000000000000000000000000000000000001", {"blockHash": format!("{side_hash:#x}"), "requireCanonical": true}]),
+    )
+    .await;
+    assert_eq!(req_canon["error"]["code"], -32000, "got: {req_canon}");
+    assert!(
+        req_canon["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not currently canonical"),
+        "got: {req_canon}"
+    );
+
+    // 7. Bohr+ eth_simulateV1 skips zero parentBeaconBlockRoot EIP-4788 call to BEACON_ROOTS_ADDRESS.
+    let beacon_addr = "0x000f3df6d732807ef1319fb7b8bb8522d0beac02";
+    // `32 73 ff..fe 14 60 22 57 5f 54 5f 52 60 20 5f f3 5b 60 01 5f 55 00`:
+    // if ORIGIN == 0xffff...fffe (EIP-4788 system call), SSTORE(0, 1); else return SLOAD(0).
+    let sim_beacon = rpc_post(
+        http_addr,
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "stateOverrides": {
+                    beacon_addr: { "code": "0x3273fffffffffffffffffffffffffffffffffffffffe146022575f545f5260205ff35b60015f5500" }
+                },
+                "calls": [{
+                    "to": beacon_addr,
+                    "data": "0x"
+                }]
+            }]
+        }, "0x0"]),
+    )
+    .await;
+    assert_eq!(
+        sim_beacon["result"][0]["calls"][0]["returnData"],
+        "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "expected EIP-4788 zero beaconRoot system call to be skipped, got: {sim_beacon}"
+    );
+
+    node.shutdown().await;
+}

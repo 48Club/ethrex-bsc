@@ -285,6 +285,37 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         self.spec >= BscHardfork::Jenner && cas20::is_cas20_precompile_h160(address)
     }
 
+    fn skip_zero_beacon_root_call(&self) -> bool {
+        true
+    }
+
+    fn on_before_replay_tx(
+        &self,
+        db: &mut ethrex_levm::db::gen_db::GeneralizedDatabase,
+        header: &BlockHeader,
+        tx: &Transaction,
+        sender: Address,
+    ) -> Result<(), VMError> {
+        if is_system_transaction(tx, sender, header.coinbase) {
+            let sys_bal = db
+                .get_account(SYSTEM_ADDRESS)
+                .map_err(|e| InternalError::Custom(e.to_string()))?
+                .info
+                .balance;
+            if !sys_bal.is_zero() {
+                db.get_account_mut(SYSTEM_ADDRESS)
+                    .map_err(|e| InternalError::Custom(e.to_string()))?
+                    .info
+                    .balance = ethereum_types::U256::zero();
+                let coinbase_acc = db
+                    .get_account_mut(header.coinbase)
+                    .map_err(|e| InternalError::Custom(e.to_string()))?;
+                coinbase_acc.info.balance = coinbase_acc.info.balance.saturating_add(sys_bal);
+            }
+        }
+        Ok(())
+    }
+
     fn execute(
         &self,
         address: Address,

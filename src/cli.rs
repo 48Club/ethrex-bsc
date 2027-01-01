@@ -118,6 +118,11 @@ pub struct NodeOpts {
     #[arg(long = "ws.api", default_value = "eth,net,web3", value_delimiter = ',')]
     pub ws_api: Vec<String>,
 
+    /// Comma-separated `Origin` list from which WebSocket JSON-RPC requests are accepted
+    /// (e.g. `*` or `https://bscscan.com`). When empty, only omitted `Origin` or localhost is allowed.
+    #[arg(long = "ws.origins", value_delimiter = ',')]
+    pub ws_origins: Vec<String>,
+
     /// Global gas cap for `eth_call`, `eth_estimateGas`, `eth_createAccessList`, and `eth_simulateV1`
     /// (`0` = no cap; matches `go-bsc` `RPCGasCap = 50_000_000`).
     #[arg(long = "rpc.gascap", default_value_t = 50_000_000)]
@@ -442,6 +447,13 @@ impl NodeOpts {
                 .filter(|s| !s.is_empty())
                 .collect(),
         );
+        let ws_origins = Some(
+            self.ws_origins
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
 
         Ok(BscNodeConfig {
             chain_spec,
@@ -455,6 +467,7 @@ impl NodeOpts {
                 .ws_enabled
                 .then(|| SocketAddr::new(self.ws_addr, self.ws_port)),
             ws_api,
+            ws_origins,
             authrpc_addr: SocketAddr::new(self.authrpc_addr, self.authrpc_port),
             jwt_secret,
             rpc_gas_cap: self.rpc_gascap,

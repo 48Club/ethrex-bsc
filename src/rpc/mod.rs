@@ -31,6 +31,7 @@ pub struct BscRpcHandler {
     gpo: Arc<BscGasPriceOracle>,
     ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
     cors_domains: Option<Vec<String>>,
+    ws_origins: Option<Vec<String>>,
     rpc_evm_timeout: Duration,
 }
 
@@ -58,8 +59,14 @@ impl BscRpcHandler {
             gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
             ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
             cors_domains,
+            ws_origins: Some(Vec::new()),
             rpc_evm_timeout,
         }
+    }
+
+    pub fn with_ws_origins(mut self, ws_origins: Option<Vec<String>>) -> Self {
+        self.ws_origins = ws_origins;
+        self
     }
 }
 
@@ -204,6 +211,18 @@ impl CustomRpcHandler for BscRpcHandler {
 
     fn cors_domains(&self) -> Option<&[String]> {
         self.cors_domains.as_deref()
+    }
+
+    fn ws_origins(&self) -> Option<&[String]> {
+        self.ws_origins.as_deref()
+    }
+
+    fn http_max_body_size(&self) -> Option<usize> {
+        Some(5 * 1024 * 1024)
+    }
+
+    fn ws_max_message_size(&self) -> Option<usize> {
+        Some(32 * 1024 * 1024)
     }
 
     fn rpc_evm_timeout(&self) -> Option<Duration> {

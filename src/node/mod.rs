@@ -67,6 +67,7 @@ pub struct BscNodeConfig {
     pub http_cors_domains: Option<Vec<String>>,
     pub ws_addr: Option<SocketAddr>,
     pub ws_api: HashSet<RpcNamespace>,
+    pub ws_origins: Option<Vec<String>>,
     pub authrpc_addr: SocketAddr,
     pub jwt_secret: Bytes,
     pub rpc_gas_cap: u64,
@@ -127,6 +128,7 @@ impl BscNodeConfig {
             http_cors_domains: Some(Vec::new()),
             ws_addr: None,
             ws_api: dev_api,
+            ws_origins: Some(Vec::new()),
             authrpc_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             jwt_secret: Bytes::from_static(&[0x42; 32]),
             rpc_gas_cap: 50_000_000,
@@ -453,13 +455,16 @@ impl BscNodeHandle {
             DEFAULT_LOG_QUERY_WORK_BUDGET,
         );
 
-        let rpc_handler = Arc::new(BscRpcHandler::with_options(
-            self.ctx.clone(),
-            cfg.gpo.clone(),
-            Some(cfg.ws_api.clone()),
-            cfg.http_cors_domains.clone(),
-            cfg.rpc_evm_timeout,
-        ));
+        let rpc_handler = Arc::new(
+            BscRpcHandler::with_options(
+                self.ctx.clone(),
+                cfg.gpo.clone(),
+                Some(cfg.ws_api.clone()),
+                cfg.http_cors_domains.clone(),
+                cfg.rpc_evm_timeout,
+            )
+            .with_ws_origins(cfg.ws_origins.clone()),
+        );
         let bound_rpc = bind_api_with_custom_handler(
             self.cancel_token.clone(),
             cfg.http_addr,

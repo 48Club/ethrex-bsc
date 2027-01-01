@@ -238,9 +238,12 @@ impl BscBlockImporter {
         if hdr.number <= local_num || hdr.timestamp > max_allowed_ts {
             return false;
         }
-        // Valid BSC Parlia headers always carry >= 32B vanity + 65B seal = 97 bytes of extra_data
-        // and difficulty in {1 (noturn), 2 (inturn)}.
-        if hdr.extra_data.len() < 97
+        // Valid BSC Parlia headers always carry >= 32B vanity + 65B seal = 97 bytes of extra_data,
+        // nonce == 0, empty ommers hash, difficulty in {1 (noturn), 2 (inturn)}, and a valid
+        // ECDSA seal recovering `hdr.coinbase`.
+        if hdr.nonce != 0
+            || hdr.ommers_hash != crate::chainspec::EMPTY_OMMERS_HASH
+            || hdr.extra_data.len() < 97
             || (hdr.difficulty != U256::from(1u64) && hdr.difficulty != U256::from(2u64))
         {
             return false;
@@ -250,7 +253,8 @@ impl BscBlockImporter {
             .header_verifier
             .parlia()
             .recover_proposer(hdr)
-            .is_err()
+            .ok()
+            != Some(hdr.coinbase)
         {
             return false;
         }

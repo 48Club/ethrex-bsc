@@ -33,18 +33,20 @@ pub fn is_blob_eligible_block(
     block_number.is_multiple_of(BLOB_ELIGIBLE_BLOCK_INTERVAL)
 }
 
-/// Returns `true` if `excess_blob_gas` must be recalculated from a parent header at
-/// `(parent_number, parent_timestamp)`.
+/// Returns `true` if `excess_blob_gas` must be recalculated for a child block at
+/// `(child_number, child_timestamp)` building on `parent_number`.
 ///
-/// Under BEP-657 (Mendel+), non-eligible parent blocks (`parent_number % 5 != 0`) cannot carry
-/// blobs and freeze `excess_blob_gas` across their immediate child rather than decaying it.
+/// Under BEP-657 (Mendel+), checked against the **child** block timestamp (`config.IsMendel(..., headTimestamp)`
+/// in `go-bsc`), non-eligible parent blocks (`parent_number % 5 != 0`) freeze `excess_blob_gas`
+/// across their immediate child rather than decaying it.
 #[inline]
 pub fn should_recalculate_excess_blob_gas(
     spec: &BscChainSpec,
     parent_number: u64,
-    parent_timestamp: u64,
+    child_number: u64,
+    child_timestamp: u64,
 ) -> bool {
-    if !spec.is_mendel_active_at_timestamp(parent_number, parent_timestamp) {
+    if !spec.is_mendel_active_at_timestamp(child_number, child_timestamp) {
         return true;
     }
     parent_number.is_multiple_of(BLOB_ELIGIBLE_BLOCK_INTERVAL)
@@ -68,7 +70,7 @@ pub fn next_block_excess_blob_gas_with_mendel(
     }
 
     let parent_excess = parent_excess_blob_gas.unwrap_or(0);
-    if !should_recalculate_excess_blob_gas(spec, parent_number, parent_timestamp) {
+    if !should_recalculate_excess_blob_gas(spec, parent_number, child_number, child_timestamp) {
         return Some(parent_excess);
     }
 
@@ -115,7 +117,26 @@ mod tests {
 
         // Pre-Mendel: every block is eligible and recalculates excess_blob_gas
         assert!(is_blob_eligible_block(&spec, 40_000_001, pre_mendel_ts));
-        assert!(should_recalculate_excess_blob_gas(&spec, 40_000_001, pre_mendel_ts));
+        assert!(should_recalculate_excess_blob_gas(
+            &spec,
+            40_000_001,
+            40_000_002,
+            pre_mendel_ts
+        ));
+
+        // Exact Mendel transition block (parent < mendel_ts <= child, parent % 5 != 0):
+        // BEP-657 checks child_timestamp, so excess_blob_gas must freeze unchanged.
+        let frozen_at_transition = next_block_excess_blob_gas_with_mendel(
+            &spec,
+            50_000_001,
+            mendel_ts - 1,
+            Some(DATA_GAS_PER_BLOB * 3),
+            Some(0),
+            50_000_002,
+            mendel_ts,
+        )
+        .unwrap();
+        assert_eq!(frozen_at_transition, DATA_GAS_PER_BLOB * 3);
 
         // Mendel+: only multiples of 5 are eligible
         assert!(is_blob_eligible_block(&spec, 50_000_000, mendel_ts));

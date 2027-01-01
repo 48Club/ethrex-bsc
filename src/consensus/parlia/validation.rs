@@ -40,10 +40,10 @@ use super::{
 pub const MIN_GAS_LIMIT: u64 = 5_000;
 /// Maximum allowed block gas limit (`0x7fff_ffff_ffff_ffff`).
 pub const MAX_GAS_LIMIT: u64 = i64::MAX as u64;
-/// Pre-Bohr gas limit bound divisor (`256`).
-pub const GAS_LIMIT_BOUND_DIVISOR_BEFORE_BOHR: u64 = 256;
-/// Bohr+ BEP-402 gas limit bound divisor (`1024`).
-pub const GAS_LIMIT_BOUND_DIVISOR_AFTER_BOHR: u64 = 1_024;
+/// Pre-Lorentz gas limit bound divisor (`256`).
+pub const GAS_LIMIT_BOUND_DIVISOR_BEFORE_LORENTZ: u64 = 256;
+/// Lorentz+ gas limit bound divisor (`1024`), matching `go-bsc` `consensus/parlia/parlia.go`.
+pub const GAS_LIMIT_BOUND_DIVISOR_AFTER_LORENTZ: u64 = 1_024;
 
 /// Stateful Parlia header verifier tracking `(height, proposer) -> block_hash` to flag equivocating
 /// double-signed proposals at the same height.
@@ -121,12 +121,12 @@ impl HeaderVerifier {
             }
         }
 
-        // Gas limit delta check (`1/256` pre-Bohr, `1/1024` Bohr+)
+        // Gas limit delta check (`1/256` pre-Lorentz, `1/1024` Lorentz+)
         let is_bohr = spec.is_bohr_active_at_timestamp(header.number, header.timestamp);
-        let divisor = if is_bohr {
-            GAS_LIMIT_BOUND_DIVISOR_AFTER_BOHR
+        let divisor = if is_lorentz {
+            GAS_LIMIT_BOUND_DIVISOR_AFTER_LORENTZ
         } else {
-            GAS_LIMIT_BOUND_DIVISOR_BEFORE_BOHR
+            GAS_LIMIT_BOUND_DIVISOR_BEFORE_LORENTZ
         };
         let diff = header.gas_limit.abs_diff(parent.gas_limit);
         let limit = parent.gas_limit / divisor;
@@ -503,5 +503,59 @@ impl HeaderVerifier {
         }
         let _ = Arc::strong_count(spec);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chainspec::bsc::bsc_mainnet;
+
+    #[test]
+    fn test_gas_limit_divisor_changes_at_lorentz_not_bohr() {
+        let spec = Arc::new(bsc_mainnet());
+        let verifier = HeaderVerifier::new(Parlia::new(spec));
+        let parent_limit = 140_000_000u64;
+        // Delta = parent / 512: valid under pre-Lorentz (/256), invalid under Lorentz+ (/1024).
+        let child_limit = parent_limit + (parent_limit / 512);
+
+        // Post-Bohr (1_727_317_200), post-Pascal (1_742_436_600), pre-Lorentz (1_745_903_100).
+        let pascal_ts = 1_743_000_000u64;
+        let parent_pascal = BlockHeader {
+            number: 47_000_000,
+            timestamp: pascal_ts,
+            gas_limit: parent_limit,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS_HASH),
+            parent_beacon_block_root: Some(H256::zero()),
+            requests_hash: Some(H256::zero()),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            ommers_hash: EMPTY_OMMERS_HASH,
+            ..Default::default()
+        };
+        let mut child_pascal = parent_pascal.clone();
+        child_pascal.number = 47_000_001;
+        child_pascal.timestamp = pascal_ts + 3;
+        child_pascal.gas_limit = child_limit;
+        assert!(
+            verifier
+                .validate_header_fields(&child_pascal, &parent_pascal, false)
+                .is_ok(),
+            "Bohr/Pascal block with delta parent/512 must be accepted"
+        );
+
+        // Post-Lorentz (1_745_903_100): same delta parent/512 must be rejected.
+        let lorentz_ts = 1_746_000_000u64;
+        let mut parent_lorentz = parent_pascal;
+        parent_lorentz.timestamp = lorentz_ts;
+        let mut child_lorentz = parent_lorentz.clone();
+        child_lorentz.number = 47_000_001;
+        child_lorentz.timestamp = lorentz_ts + 2;
+        child_lorentz.gas_limit = child_limit;
+        assert!(matches!(
+            verifier.validate_header_fields(&child_lorentz, &parent_lorentz, false),
+            Err(ParliaConsensusError::InvalidGasLimit { .. })
+        ));
     }
 }

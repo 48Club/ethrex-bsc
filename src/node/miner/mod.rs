@@ -206,7 +206,7 @@ impl BscMiner {
 
         let child_epoch =
             next_epoch_length(parent_snap.epoch_num, child_number, is_lorentz, is_maxwell);
-        let gas_limit = self.clamp_next_gas_limit(parent_header.gas_limit, is_bohr);
+        let gas_limit = self.clamp_next_gas_limit(parent_header.gas_limit, is_lorentz);
 
         // Open parent EVM state once to read epoch headers (if any) and execute transactions.
         let vm_db = StoreVmDatabase::new(self.ctx.store.clone(), parent_header.clone())?;
@@ -335,12 +335,12 @@ impl BscMiner {
         Ok(sealed_block)
     }
 
-    fn clamp_next_gas_limit(&self, parent_gas_limit: u64, is_bohr: bool) -> u64 {
+    fn clamp_next_gas_limit(&self, parent_gas_limit: u64, is_lorentz: bool) -> u64 {
         let desired = self.ctx.mining.target_gas_limit();
         if desired == 0 || desired == parent_gas_limit {
             return parent_gas_limit;
         }
-        let divisor = if is_bohr { 1_024 } else { 256 };
+        let divisor = if is_lorentz { 1_024 } else { 256 };
         let max_delta = (parent_gas_limit / divisor).saturating_sub(1);
         if desired > parent_gas_limit {
             (parent_gas_limit + max_delta).min(desired)

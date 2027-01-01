@@ -2298,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "ethrex-blockchain"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "arc-swap",
  "bytes 1.12.2",
@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "crc32fast",
@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
@@ -2386,7 +2386,7 @@ dependencies = [
 [[package]]
 name = "ethrex-guest-program"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2409,7 +2409,7 @@ dependencies = [
 [[package]]
 name = "ethrex-l2-common"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2427,7 +2427,7 @@ dependencies = [
 [[package]]
 name = "ethrex-levm"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",
@@ -2446,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "ethrex-metrics"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "axum",
  "ethrex-common",
@@ -2462,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "ethrex-p2p"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2507,7 +2507,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2517,7 +2517,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rpc"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2563,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "ethrex-storage"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2590,7 +2590,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "anyhow",
  "bytes 1.12.2",
@@ -2610,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "ethrex-vm"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#2f47c1485d585793c297bce0fdf0dd01b04baf76"
+source = "git+https://github.com/48Club/ethrex.git?branch=bsc#a7a8eb0f8b9bbe5eaef7ec1a9f60b27733f7146d"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",

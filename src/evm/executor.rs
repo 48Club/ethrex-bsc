@@ -1481,13 +1481,14 @@ impl ChainExtension for BscChainExtension {
         header: &mut BlockHeader,
         has_time_override: bool,
         explicit_prev_randao: Option<H256>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ethrex_blockchain::error::BlockOverrideError> {
+        use ethrex_blockchain::error::BlockOverrideError;
         if let Some(randao) = explicit_prev_randao {
             let val = U256::from_big_endian(randao.as_bytes());
             if val >= U256::from(MAX_BSC_MILLI_REMAINDER) {
-                return Err(format!(
+                return Err(BlockOverrideError::ServerError(format!(
                     "block override \"prevRandao\" on BSC must be less than {MAX_BSC_MILLI_REMAINDER}, got {val}"
-                ));
+                )));
             }
             let remainder = val.low_u64();
             if header
@@ -1496,10 +1497,10 @@ impl ChainExtension for BscChainExtension {
                 .and_then(|ms| ms.checked_add(remainder))
                 .is_none()
             {
-                return Err(format!(
+                return Err(BlockOverrideError::InvalidBlockTimestamp(format!(
                     "block override milliTimestamp overflow: time={}, remainder={remainder}",
                     header.timestamp
-                ));
+                )));
             }
             let mut mix = [0u8; 32];
             mix[24..32].copy_from_slice(&remainder.to_be_bytes());
@@ -1507,10 +1508,10 @@ impl ChainExtension for BscChainExtension {
             header.hash = Default::default();
         } else if has_time_override {
             if header.timestamp.checked_mul(1_000).is_none() {
-                return Err(format!(
+                return Err(BlockOverrideError::InvalidBlockTimestamp(format!(
                     "block override milliTimestamp overflow: time={}",
                     header.timestamp
-                ));
+                )));
             }
             // Matches `go-bsc` `BlockOverrides.Apply` / `MakeHeader`: overriding `Time` without
             // `PrevRandao` resets `MixDigest` so `MilliTimestamp = Time * 1000`.
