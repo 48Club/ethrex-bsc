@@ -18,9 +18,91 @@ use parking_lot::RwLock;
 
 use crate::{
     chainspec::BscChainSpec,
-    consensus::parlia::{BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VotePool},
-    evm::BscBlockExecutor,
+    consensus::parlia::{
+        BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VoteEnvelope, VotePool,
+    },
+    evm::{BscBlockExecutor, BscDiffManager},
+    rpc::blob_sidecars::BscBlobSidecarStore,
 };
+
+/// Notification emitted when a canonical block is committed and has active receipt subscribers.
+#[derive(Debug, Clone)]
+pub struct CanonicalBlockReceiptsEvent {
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub tx_hashes: Vec<H256>,
+}
+
+/// Broadcast hub powering BSC polling filters, WebSocket subscriptions, and EIP-7966 sync-send.
+#[derive(Debug)]
+pub struct BscEventHub {
+    vote_tx: tokio::sync::broadcast::Sender<VoteEnvelope>,
+    finalized_header_tx: tokio::sync::broadcast::Sender<BlockHeader>,
+    block_receipts_tx: tokio::sync::broadcast::Sender<Arc<CanonicalBlockReceiptsEvent>>,
+    last_finalized_number: AtomicU64,
+}
+
+impl Default for BscEventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BscEventHub {
+    pub fn new() -> Self {
+        let (vote_tx, _) = tokio::sync::broadcast::channel(512);
+        let (finalized_header_tx, _) = tokio::sync::broadcast::channel(128);
+        let (block_receipts_tx, _) = tokio::sync::broadcast::channel(128);
+        Self {
+            vote_tx,
+            finalized_header_tx,
+            block_receipts_tx,
+            last_finalized_number: AtomicU64::new(0),
+        }
+    }
+
+    pub fn vote_sender(&self) -> tokio::sync::broadcast::Sender<VoteEnvelope> {
+        self.vote_tx.clone()
+    }
+
+    pub fn subscribe_votes(&self) -> tokio::sync::broadcast::Receiver<VoteEnvelope> {
+        self.vote_tx.subscribe()
+    }
+
+    pub fn subscribe_finalized_headers(&self) -> tokio::sync::broadcast::Receiver<BlockHeader> {
+        self.finalized_header_tx.subscribe()
+    }
+
+    pub fn subscribe_block_receipts(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<CanonicalBlockReceiptsEvent>> {
+        self.block_receipts_tx.subscribe()
+    }
+
+    pub fn seed_finalized_number(&self, number: u64) {
+        self.last_finalized_number
+            .fetch_max(number, Ordering::Relaxed);
+    }
+
+    pub fn notify_finalized_header_if_advanced(&self, header: BlockHeader) {
+        let prev = self
+            .last_finalized_number
+            .fetch_max(header.number, Ordering::AcqRel);
+        if header.number > prev && self.finalized_header_tx.receiver_count() > 0 {
+            let _ = self.finalized_header_tx.send(header);
+        }
+    }
+
+    pub fn has_receipt_subscribers(&self) -> bool {
+        self.block_receipts_tx.receiver_count() > 0
+    }
+
+    pub fn notify_block_receipts(&self, ev: CanonicalBlockReceiptsEvent) {
+        if self.block_receipts_tx.receiver_count() > 0 {
+            let _ = self.block_receipts_tx.send(Arc::new(ev));
+        }
+    }
+}
 
 /// Callback notified whenever a new canonical head header is committed (used to feed WebSocket
 /// `eth_subscribe("newHeads" / "logs")`).
@@ -232,6 +314,12 @@ pub struct BscNodeContext {
     pub forkchoice_lock: Arc<tokio::sync::Mutex<()>>,
     /// Highest verified Parlia block height seen from connected peers (used for accurate `eth_syncing`).
     pub highest_known_peer_block: Arc<AtomicU64>,
+    /// Opt-in (`--diffblock`) per-block account diff index manager (disabled by default).
+    pub diff_manager: BscDiffManager,
+    /// Bounded LRU + `Store` cache for BSC EIP-4844 blob sidecars.
+    pub blob_sidecars: BscBlobSidecarStore,
+    /// Broadcast hub for `newVotes`, `newFinalizedHeaders`, `transactionReceipts`, and sync-send.
+    pub events: Arc<BscEventHub>,
     head_notifier: HeadNotifierSlot,
 }
 
@@ -279,6 +367,9 @@ impl BscNodeContext {
         head_notifier: HeadNotifierSlot,
     ) -> Self {
         let parlia = Parlia::new(chain_spec.clone());
+        let events = Arc::new(BscEventHub::new());
+        vote_pool.set_vote_notifier(events.vote_sender());
+        let diff_manager = executor.diff_manager().clone();
         Self {
             chain_spec,
             store,
@@ -293,6 +384,9 @@ impl BscNodeContext {
             evn,
             forkchoice_lock: Arc::new(tokio::sync::Mutex::new(())),
             highest_known_peer_block: Arc::new(AtomicU64::new(0)),
+            diff_manager,
+            blob_sidecars: BscBlobSidecarStore::new(),
+            events,
             head_notifier,
         }
     }

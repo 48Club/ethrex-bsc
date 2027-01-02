@@ -51,7 +51,91 @@ use crate::{
     },
 };
 
-use super::{blacklist, patch::HertzPatchManager, precompiles::BscCustomPrecompiles};
+use super::{
+    blacklist,
+    diff_index::{BlockDiffRecord, BscDiffManager, SignedBalanceDelta, TxBalanceDiff},
+    patch::HertzPatchManager,
+    precompiles::BscCustomPrecompiles,
+};
+
+/// Optional per-block diff collector active only when `--diffblock` is enabled or during replay.
+struct DiffCollector {
+    pre_balances: HashMap<Address, U256>,
+    tx_balance_diffs: Vec<TxBalanceDiff>,
+}
+
+impl DiffCollector {
+    fn seed_from_db(db: &GeneralizedDatabase) -> Self {
+        let mut pre_balances = HashMap::with_capacity(db.current_accounts_state.len());
+        for (addr, acc) in &db.current_accounts_state {
+            pre_balances.insert(*addr, acc.info.balance);
+        }
+        Self {
+            pre_balances,
+            tx_balance_diffs: Vec::new(),
+        }
+    }
+
+    fn record_tx(
+        &mut self,
+        db: &GeneralizedDatabase,
+        tx_hash: H256,
+        tx_to: TxKind,
+        record_deltas: bool,
+    ) {
+        let mut deltas = Vec::new();
+        for (addr, acc) in &db.current_accounts_state {
+            let after = acc.info.balance;
+            let before = self.pre_balances.get(addr).copied().unwrap_or_else(|| {
+                db.initial_accounts_state
+                    .get(addr)
+                    .map(|a| a.info.balance)
+                    .unwrap_or_default()
+            });
+            if after != before {
+                self.pre_balances.insert(*addr, after);
+                if record_deltas && let Some(delta) = SignedBalanceDelta::from_balances(before, after)
+                {
+                    deltas.push((*addr, delta));
+                }
+            } else {
+                self.pre_balances.entry(*addr).or_insert(after);
+            }
+        }
+        if record_deltas && !deltas.is_empty() {
+            self.tx_balance_diffs.push(TxBalanceDiff {
+                tx_hash,
+                tx_to: match tx_to {
+                    TxKind::Call(a) => Some(a),
+                    TxKind::Create => None,
+                },
+                deltas,
+            });
+        }
+    }
+
+    fn into_record(
+        self,
+        block_number: u64,
+        block_hash: H256,
+        db: &GeneralizedDatabase,
+    ) -> BlockDiffRecord {
+        let mut dirty_accounts: Vec<Address> = db
+            .current_accounts_state
+            .iter()
+            .filter(|(_, acc)| !acc.is_unmodified())
+            .map(|(addr, _)| *addr)
+            .collect();
+        dirty_accounts.sort();
+        dirty_accounts.dedup();
+        BlockDiffRecord {
+            block_number,
+            block_hash,
+            dirty_accounts,
+            tx_balance_diffs: self.tx_balance_diffs,
+        }
+    }
+}
 
 /// Additional finality reward ratio per extra vote beyond 2/3 quorum (`COLLECT_ADDITIONAL_VOTES_REWARD_RATIO = 100`).
 const COLLECT_ADDITIONAL_VOTES_REWARD_RATIO: usize = 100;
@@ -253,12 +337,14 @@ pub struct BscBlockExecutor {
     snapshot_provider: Arc<dyn SnapshotProvider>,
     store: Store,
     system_contracts: SystemContract,
+    diff_manager: BscDiffManager,
 }
 
 impl std::fmt::Debug for BscBlockExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BscBlockExecutor")
             .field("chain_id", &self.chain_spec.chain_id)
+            .field("diff_enabled", &self.diff_manager.is_enabled())
             .finish_non_exhaustive()
     }
 }
@@ -270,6 +356,22 @@ impl BscBlockExecutor {
         snapshot_provider: Arc<dyn SnapshotProvider>,
         store: Store,
     ) -> Self {
+        Self::with_diff_manager(
+            chain_spec,
+            header_verifier,
+            snapshot_provider,
+            store,
+            BscDiffManager::disabled(),
+        )
+    }
+
+    pub fn with_diff_manager(
+        chain_spec: Arc<BscChainSpec>,
+        header_verifier: Arc<HeaderVerifier>,
+        snapshot_provider: Arc<dyn SnapshotProvider>,
+        store: Store,
+        diff_manager: BscDiffManager,
+    ) -> Self {
         let parlia = Parlia::new(chain_spec.clone());
         let system_contracts = SystemContract::new(chain_spec.clone());
         Self {
@@ -279,7 +381,49 @@ impl BscBlockExecutor {
             snapshot_provider,
             store,
             system_contracts,
+            diff_manager,
         }
+    }
+
+    pub fn diff_manager(&self) -> &BscDiffManager {
+        &self.diff_manager
+    }
+
+    /// Replays `block` against its parent header state to construct a [`BlockDiffRecord`]
+    /// (used only as a fallback when a retained block within `--diffblock` is absent from the index).
+    pub fn replay_block_diff(&self, block: &Block) -> Result<BlockDiffRecord, EvmError> {
+        let parent_header = self
+            .store
+            .get_block_header_by_hash(block.header.parent_hash)
+            .map_err(|e| EvmError::Custom(e.to_string()))?
+            .ok_or_else(|| {
+                EvmError::Custom(format!(
+                    "parent header not found for block {}",
+                    block.header.number
+                ))
+            })?;
+        let vm_db: ethrex_vm::DynVmDatabase = Box::new(
+            ethrex_blockchain::vm::StoreVmDatabase::new(self.store.clone(), parent_header.clone())
+                .map_err(|e| EvmError::Custom(e.to_string()))?,
+        );
+        let mut db = GeneralizedDatabase::new(Arc::new(vm_db));
+        let mut collector = Some(DiffCollector {
+            pre_balances: HashMap::new(),
+            tx_balance_diffs: Vec::new(),
+        });
+        let _ = self.execute_inner(
+            &block.header,
+            &block.body.transactions,
+            &parent_header,
+            BscExecutionMode::Import,
+            &mut db,
+            &NativeCrypto,
+            &mut collector,
+        )?;
+        let Some(col) = collector else {
+            return Err(EvmError::Custom("diff collector missing after replay".into()));
+        };
+        Ok(col.into_record(block.header.number, block.header.hash(), &db))
     }
 
     pub fn chain_spec(&self) -> &Arc<BscChainSpec> {
@@ -659,6 +803,7 @@ impl BscBlockExecutor {
         db: &mut GeneralizedDatabase,
         crypto: &dyn Crypto,
     ) -> Result<BlockExecutionResult, EvmError> {
+        let mut diff_collector = None;
         let outcome = self.execute_inner(
             &block.header,
             &block.body.transactions,
@@ -666,6 +811,7 @@ impl BscBlockExecutor {
             BscExecutionMode::Import,
             db,
             crypto,
+            &mut diff_collector,
         )?;
         Ok(BlockExecutionResult {
             receipts: outcome.receipts,
@@ -691,6 +837,7 @@ impl BscBlockExecutor {
         db: &mut GeneralizedDatabase,
         crypto: &dyn Crypto,
     ) -> Result<AssembledBlockOutcome, EvmError> {
+        let mut diff_collector: Option<DiffCollector> = None;
         self.execute_inner(
             unsealed_header,
             candidate_txs,
@@ -701,9 +848,11 @@ impl BscBlockExecutor {
             },
             db,
             crypto,
+            &mut diff_collector,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_inner(
         &self,
         header: &BlockHeader,
@@ -712,8 +861,10 @@ impl BscBlockExecutor {
         mode: BscExecutionMode<'_>,
         db: &mut GeneralizedDatabase,
         crypto: &dyn Crypto,
+        diff_collector_out: &mut Option<DiffCollector>,
     ) -> Result<AssembledBlockOutcome, EvmError> {
         let is_import = matches!(mode, BscExecutionMode::Import);
+        let record_diff_on_commit = is_import && diff_collector_out.is_none() && self.diff_manager.is_enabled();
         if !is_import {
             // Enable `BackupHook` during local PoSA block assembly so skipped invalid mempool
             // transactions or reverted `slash()` calls can roll back cleanly if needed.
@@ -887,6 +1038,11 @@ impl BscBlockExecutor {
         );
 
         // 3. Execute user transactions (queuing trailing system txs in `Import` mode).
+        let mut diff_collector = if diff_collector_out.is_some() || record_diff_on_commit {
+            Some(DiffCollector::seed_from_db(db))
+        } else {
+            None
+        };
         let (evm_cfg, base_blob_fee) = evm_config_for_bsc_header(&self.chain_spec, header);
         let is_cancun = self
             .chain_spec
@@ -1020,6 +1176,9 @@ impl BscBlockExecutor {
             if !is_import {
                 included_txs.push(tx.clone());
             }
+            if let Some(col) = &mut diff_collector {
+                col.record_tx(db, tx.hash(crypto), tx.to(), !tx.data().is_empty());
+            }
         }
 
         // 4. Post-execution: Feynman+ contract upgrades, Feynman/Genesis contract init, epoch
@@ -1039,6 +1198,7 @@ impl BscBlockExecutor {
             cumulative_gas_used: &mut cumulative_gas_used,
             db,
             crypto,
+            diff_collector: &mut diff_collector,
         };
 
         if self.chain_spec.is_feynman_transition_at_timestamp(
@@ -1122,6 +1282,15 @@ impl BscBlockExecutor {
                 resolve_or_backfill_total_difficulty(&self.store, parent_header, parent_hash);
             let new_td = parent_td.saturating_add(header.difficulty);
             let _ = self.store.set_block_total_difficulty(block_hash, new_td);
+
+            if let Some(col) = diff_collector {
+                if diff_collector_out.is_some() {
+                    *diff_collector_out = Some(col);
+                } else if record_diff_on_commit {
+                    let record = col.into_record(header.number, block_hash, db);
+                    self.diff_manager.record_block(record);
+                }
+            }
         }
 
         Ok(AssembledBlockOutcome {
@@ -1403,6 +1572,7 @@ struct SystemTxExecCtx<'a, 'b> {
     cumulative_gas_used: &'b mut u64,
     db: &'b mut GeneralizedDatabase,
     crypto: &'a dyn Crypto,
+    diff_collector: &'b mut Option<DiffCollector>,
 }
 
 impl SystemTxExecCtx<'_, '_> {
@@ -1542,8 +1712,17 @@ impl SystemTxExecCtx<'_, '_> {
             *self.cumulative_gas_used,
             report.logs,
         ));
+        let actual_tx_hash = actual_tx.hash(self.crypto);
         if matches!(self.mode, BscExecutionMode::Mining { .. }) {
             self.included_txs.push(actual_tx);
+        }
+        if let Some(col) = self.diff_collector.as_mut() {
+            col.record_tx(
+                self.db,
+                actual_tx_hash,
+                template_legacy.to,
+                !template_legacy.data.is_empty(),
+            );
         }
         Ok(())
     }

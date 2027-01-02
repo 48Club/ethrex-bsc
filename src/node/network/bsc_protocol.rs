@@ -190,10 +190,11 @@ impl RLPDecode for GetBlocksByRangePacket {
 }
 
 /// `0x03` `BlocksByRangePacket` (`bsc/2`): response carrying `[requestId, [BlockData, ...]]`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BlocksByRangePacket {
     pub request_id: u64,
     pub blocks: Vec<Block>,
+    pub sidecars: Vec<(u64, H256, Vec<crate::rpc::blob_sidecars::BscBlobSidecar>)>,
 }
 
 impl BlocksByRangePacket {
@@ -232,13 +233,22 @@ impl BlocksByRangePacket {
 
         let mut list_dec = Decoder::new(blocks_raw)?;
         let mut blocks = Vec::new();
+        let mut sidecars = Vec::new();
         while !list_dec.is_done() {
             let (item_rlp, next_dec) = list_dec.get_encoded_item_ref()?;
             list_dec = next_dec;
-            blocks.push(decode_bsc_range_block_item(item_rlp)?);
+            let (blk, opt_sidecars) = decode_bsc_range_block_item_with_sidecars(item_rlp)?;
+            if let Some(sc) = opt_sidecars {
+                sidecars.push((blk.header.number, blk.header.hash(), sc));
+            }
+            blocks.push(blk);
         }
 
-        Ok(Self { request_id, blocks })
+        Ok(Self {
+            request_id,
+            blocks,
+            sidecars,
+        })
     }
 }
 
@@ -268,16 +278,25 @@ fn encode_bsc_range_block_item(block: &Block, out: &mut Vec<u8>) {
     enc.finish();
 }
 
-/// Tolerantly decodes a 3-, 4-, 5-, or 6-field `BlockData` RLP list (`[header, txs, uncles, withdrawals?, sidecars?, bal?]`),
-/// normalizing `withdrawals = Some(vec![])` whenever `header.withdrawals_root.is_some()`.
-pub fn decode_bsc_range_block_item(item_rlp: &[u8]) -> Result<Block, RLPDecodeError> {
+/// Decodes a 3-, 4-, 5-, or 6-field `BlockData` RLP list (`[header, txs, uncles, withdrawals?, sidecars?, bal?]`),
+/// returning both the normalized [`Block`] and any optional BSC blob sidecars carried in the 5th field.
+pub fn decode_bsc_range_block_item_with_sidecars(
+    item_rlp: &[u8],
+) -> Result<(Block, Option<Vec<crate::rpc::blob_sidecars::BscBlobSidecar>>), RLPDecodeError> {
     let dec = Decoder::new(item_rlp)?;
     let (header, dec): (BlockHeader, _) = dec.decode_field("header")?;
     let (txs_rlp, dec) = dec.get_encoded_item_ref()?;
     let transactions = decode_tx_list_items(txs_rlp)?;
     let (ommers, dec): (Vec<BlockHeader>, _) = dec.decode_field("ommers")?;
-    let (opt_withdrawals, dec): (Option<Vec<Withdrawal>>, _) = dec.decode_optional_field();
-    // Ignore optional trailing BSC blob sidecars (5th field) and BAL (6th field).
+    let (opt_withdrawals, mut dec): (Option<Vec<Withdrawal>>, _) = dec.decode_optional_field();
+    let opt_sidecars = if !dec.is_done() {
+        let (sidecars_rlp, next_dec) = dec.get_encoded_item_ref()?;
+        dec = next_dec;
+        Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(sidecars_rlp).ok()
+    } else {
+        None
+    };
+    // Ignore optional trailing BAL (6th field).
     let _ = dec.finish_unchecked();
 
     let withdrawals = if header.withdrawals_root.is_some() {
@@ -286,14 +305,23 @@ pub fn decode_bsc_range_block_item(item_rlp: &[u8]) -> Result<Block, RLPDecodeEr
         None
     };
 
-    Ok(Block::new(
-        header,
-        BlockBody {
-            transactions,
-            ommers,
-            withdrawals,
-        },
+    Ok((
+        Block::new(
+            header,
+            BlockBody {
+                transactions,
+                ommers,
+                withdrawals,
+            },
+        ),
+        opt_sidecars,
     ))
+}
+
+/// Tolerantly decodes a 3-, 4-, 5-, or 6-field `BlockData` RLP list (`[header, txs, uncles, withdrawals?, sidecars?, bal?]`),
+/// normalizing `withdrawals = Some(vec![])` whenever `header.withdrawals_root.is_some()`.
+pub fn decode_bsc_range_block_item(item_rlp: &[u8]) -> Result<Block, RLPDecodeError> {
+    decode_bsc_range_block_item_with_sidecars(item_rlp).map(|(blk, _)| blk)
 }
 
 fn decode_tx_list_items(txs_rlp: &[u8]) -> Result<Vec<Transaction>, RLPDecodeError> {
@@ -422,6 +450,7 @@ mod tests {
         let resp = BlocksByRangePacket {
             request_id: 42,
             blocks: vec![blk.clone()],
+            sidecars: Vec::new(),
         };
         let DecodedBscPacket::BlocksByRange(decoded_resp) =
             DecodedBscPacket::decode(&resp.into_subprotocol_message()).unwrap()

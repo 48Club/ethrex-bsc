@@ -1528,3 +1528,734 @@ async fn test_fifth_pass_audit_public_rpc_parity() {
 
     node.shutdown().await;
 }
+
+async fn rpc_post_raw(addr: SocketAddr, method: &str, params: Value) -> String {
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("connect HTTP RPC");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8(resp).expect("UTF-8 HTTP response");
+    let (_, json_part) = resp_str
+        .split_once("\r\n\r\n")
+        .expect("HTTP header separator");
+    json_part.trim().to_string()
+}
+
+async fn ws_connect(ws_addr: SocketAddr) -> TcpStream {
+    let mut ws_stream = TcpStream::connect(ws_addr).await.unwrap();
+    let handshake = format!(
+        "GET / HTTP/1.1\r\nHost: {ws_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_stream.write_all(handshake.as_bytes()).await.unwrap();
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        let n = ws_stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "EOF during WS handshake");
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8_lossy(&header_buf);
+    assert!(
+        header_str.starts_with("HTTP/1.1 101"),
+        "expected WS 101 upgrade, got: {header_str}"
+    );
+    ws_stream
+}
+
+fn sign_eip155_legacy_tx(
+    mut tx: LegacyTransaction,
+    chain_id: u64,
+    signer: &MinerSigner,
+) -> Transaction {
+    let mut buf = Vec::with_capacity(128);
+    ethrex_rlp::structs::Encoder::new(&mut buf)
+        .encode_field(&tx.nonce)
+        .encode_field(&tx.gas_price)
+        .encode_field(&tx.gas)
+        .encode_field(&tx.to)
+        .encode_field(&tx.value)
+        .encode_field(&tx.data)
+        .encode_field(&chain_id)
+        .encode_field(&0u8)
+        .encode_field(&0u8)
+        .finish();
+    let digest = Keccak256::digest(&buf);
+    let msg = Message::from_digest(digest.into());
+    let sig = SECP256K1.sign_ecdsa_recoverable(&msg, signer.secret_key());
+    let (rec_id, compact) = sig.serialize_compact();
+    tx.v = U256::from((i32::from(rec_id) as u64) + 35 + chain_id * 2);
+    tx.r = U256::from_big_endian(&compact[..32]);
+    tx.s = U256::from_big_endian(&compact[32..64]);
+    Transaction::LegacyTransaction(tx)
+}
+
+#[tokio::test]
+async fn test_diffblock_disabled_by_default_and_enabled_with_big_int_and_pruning() {
+    let signer = MinerSigner::dev_signer();
+    let validator = signer.address();
+    let relay = Address::from_str("0x000000000000000000000000000000000000babe").unwrap();
+    let forwarder = Address::from_str("0x000000000000000000000000000000000000cafe").unwrap();
+    let recipient = Address::from_str("0x000000000000000000000000000000000000d00d").unwrap();
+
+    // Relay bytecode: CALL(gas=100000, addr=forwarder, value=0, 0,0,0,0) so `tx.to == relay`
+    // while `forwarder` experiences an exact -10 BNB internal native balance delta.
+    let mut relay_code = Vec::new();
+    relay_code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f]); // retLen, retOff, argLen, argOff, value=0
+    relay_code.push(0x73); // PUSH20 forwarder
+    relay_code.extend_from_slice(forwarder.as_bytes());
+    relay_code.extend_from_slice(&[0x62, 0x01, 0x86, 0xa0]); // PUSH3 100000
+    relay_code.extend_from_slice(&[0xf1, 0x50, 0x00]); // CALL, POP, STOP
+
+    // Forwarder bytecode: CALL(gas=50000, addr=recipient, value=10 BNB (0x8ac7230489e80000), 0,0,0,0)
+    let ten_bnb = U256::from(10_000_000_000_000_000_000u128);
+    let mut fwd_code = Vec::new();
+    fwd_code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f]); // retLen, retOff, argLen, argOff
+    fwd_code.push(0x67); // PUSH8 10 BNB
+    fwd_code.extend_from_slice(&10_000_000_000_000_000_000u64.to_be_bytes());
+    fwd_code.push(0x73); // PUSH20 recipient
+    fwd_code.extend_from_slice(recipient.as_bytes());
+    fwd_code.extend_from_slice(&[0x61, 0xc3, 0x50]); // PUSH2 50000
+    fwd_code.extend_from_slice(&[0xf1, 0x50, 0x00]); // CALL, POP, STOP
+
+    let mut funded = BTreeMap::new();
+    funded.insert(validator, U256::from(100_000_000_000_000_000_000u128));
+    funded.insert(forwarder, ten_bnb.saturating_mul(U256::from(5u64)));
+    let mut spec = BscChainSpec::local_devnet(714, &[validator], funded, 1, 200);
+    spec.genesis.alloc.insert(
+        relay,
+        GenesisAccount {
+            code: Bytes::from(relay_code),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        },
+    );
+    spec.genesis.alloc.insert(
+        forwarder,
+        GenesisAccount {
+            code: Bytes::from(fwd_code),
+            storage: BTreeMap::new(),
+            balance: ten_bnb.saturating_mul(U256::from(5u64)),
+            nonce: 1,
+        },
+    );
+    let spec = Arc::new(
+        BscChainSpec::from_raw_genesis_and_hardforks(
+            &serde_json::to_string(&spec.genesis).unwrap(),
+            spec.hardforks.clone(),
+            spec.parlia,
+        )
+        .unwrap(),
+    );
+
+    // 1. Default node (`--diffblock` omitted): both diff methods rejected with -32000.
+    let mut cfg_off = BscNodeConfig::in_memory_dev(spec.clone(), Some(signer.clone()));
+    cfg_off.mining_enabled = false;
+    cfg_off.diff_block_retention = None;
+    let mut node_off = BscNodeHandle::init_core(&cfg_off).await.unwrap();
+    node_off.start_services(&cfg_off).await.unwrap();
+    let addr_off = node_off.http_local_addr.unwrap();
+
+    for (method, params) in [
+        ("eth_getDiffAccounts", json!(["0x0"])),
+        (
+            "eth_getDiffAccountsWithScope",
+            json!(["0x0", [format!("{forwarder:#x}")]]),
+        ),
+    ] {
+        let resp = rpc_post(addr_off, method, params).await;
+        assert_eq!(resp["error"]["code"], -32000, "{method} got: {resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--diffblock"),
+            "{method} got: {resp}"
+        );
+    }
+    node_off.shutdown().await;
+
+    // 2. Node with `--diffblock 2` enabled.
+    let mut cfg = BscNodeConfig::in_memory_dev(spec, Some(signer.clone()));
+    cfg.mining_enabled = false;
+    cfg.diff_block_retention = Some(2);
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+    let miner = node.miner.clone().unwrap();
+
+    // Submit a non-empty-calldata tx invoking `relay` -> `forwarder` (moves 10 BNB > i64::MAX wei internally).
+    let tx_call = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 300_000,
+            to: TxKind::Call(relay),
+            value: U256::zero(),
+            data: Bytes::from_static(&[0x01, 0x02, 0x03, 0x04]),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx_call_hash = tx_call.hash(&ethrex_crypto::NativeCrypto);
+    let raw_call = format!("0x{}", hex::encode(tx_call.encode_canonical_to_vec()));
+    let send_res = rpc_post(http_addr, "eth_sendRawTransaction", json!([raw_call])).await;
+    assert!(send_res.get("error").is_none(), "send failed: {send_res}");
+
+    let base_ms = node.ctx.store.get_block_header(0).unwrap().unwrap().timestamp * 1_000;
+    let blk1 = miner.mine_one_block(Some(base_ms + 1_000)).await.unwrap();
+    assert_eq!(blk1.header.number, 1);
+
+    // Block 1 dirty accounts must include forwarder, recipient, and validator.
+    let dirty_resp = rpc_post(http_addr, "eth_getDiffAccounts", json!(["0x1"])).await;
+    let dirty: Vec<String> = serde_json::from_value(dirty_resp["result"].clone()).unwrap();
+    assert!(dirty.contains(&format!("{forwarder:#x}")), "dirty={dirty:?}");
+    assert!(dirty.contains(&format!("{recipient:#x}")), "dirty={dirty:?}");
+
+    // Raw HTTP body check: exact unquoted signed >64-bit decimal deltas (-10 BNB and +10 BNB)!
+    let raw_scope = rpc_post_raw(
+        http_addr,
+        "eth_getDiffAccountsWithScope",
+        json!(["0x1", [format!("{forwarder:#x}"), format!("{recipient:#x}")]]),
+    )
+    .await;
+    assert!(
+        raw_scope.contains(r#""Number":1"#),
+        "expected PascalCase Number: {raw_scope}"
+    );
+    assert!(
+        raw_scope.contains(&format!(r#""TxHash":"{tx_call_hash:#x}""#)),
+        "expected tx hash: {raw_scope}"
+    );
+    assert!(
+        raw_scope.contains(&format!(r#""{forwarder:#x}":-10000000000000000000"#)),
+        "expected exact unquoted negative 10 BNB delta: {raw_scope}"
+    );
+    assert!(
+        raw_scope.contains(&format!(r#""{recipient:#x}":10000000000000000000"#)),
+        "expected exact unquoted positive 10 BNB delta: {raw_scope}"
+    );
+
+    // When `tx.to` (`relay`) is included in `accounts`, `go-bsc` skips the tx.
+    let scope_skip_to = rpc_post(
+        http_addr,
+        "eth_getDiffAccountsWithScope",
+        json!(["0x1", [format!("{relay:#x}"), format!("{recipient:#x}")]]),
+    )
+    .await;
+    assert_eq!(
+        scope_skip_to["result"]["Transactions"],
+        json!([]),
+        "tx whose `to` is in accounts must be skipped: {scope_skip_to}"
+    );
+
+    // Mine block 2 with a plain empty-calldata transfer -> skipped by eth_getDiffAccountsWithScope.
+    let tx_plain = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: 1,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(recipient),
+            value: U256::from(12345u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let raw_plain = format!("0x{}", hex::encode(tx_plain.encode_canonical_to_vec()));
+    let _ = rpc_post(http_addr, "eth_sendRawTransaction", json!([raw_plain])).await;
+    let _ = miner.mine_one_block(Some(base_ms + 2_000)).await.unwrap();
+    let scope_b2 = rpc_post(
+        http_addr,
+        "eth_getDiffAccountsWithScope",
+        json!(["0x2", [format!("{recipient:#x}")]]),
+    )
+    .await;
+    assert_eq!(
+        scope_b2["result"]["Transactions"],
+        json!([]),
+        "empty-calldata tx must be skipped: {scope_b2}"
+    );
+
+    // Mine blocks 3 & 4 so block 1 falls outside `--diffblock 2` retention, then flush.
+    let _ = miner.mine_one_block(Some(base_ms + 3_000)).await.unwrap();
+    let _ = miner.mine_one_block(Some(base_ms + 4_000)).await.unwrap();
+    node.ctx.diff_manager.flush().await;
+
+    let pruned_resp = rpc_post(http_addr, "eth_getDiffAccounts", json!(["0x1"])).await;
+    assert_eq!(pruned_resp["error"]["code"], -32000, "got: {pruned_resp}");
+    assert!(
+        pruned_resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("retention"),
+        "got: {pruned_resp}"
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
+    let signer = MinerSigner::dev_signer();
+    let validator = signer.address();
+    let receiver = Address::from_str("0x000000000000000000000000000000000000beef").unwrap();
+    let mut funded = BTreeMap::new();
+    funded.insert(validator, U256::from(100_000_000_000_000_000_000u128));
+    let spec = Arc::new(BscChainSpec::local_devnet(714, &[validator], funded, 1, 200));
+
+    let mut cfg = BscNodeConfig::in_memory_dev(spec, Some(signer.clone()));
+    cfg.mining_enabled = false;
+    cfg.rpc_tx_sync_default_timeout = std::time::Duration::from_millis(250);
+    cfg.rpc_tx_sync_max_timeout = std::time::Duration::from_secs(2);
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+    let miner = node.miner.clone().unwrap();
+
+    // 1. eth_pendingTransactions returns [] on keyless node.
+    let pending = rpc_post(http_addr, "eth_pendingTransactions", json!([])).await;
+    assert_eq!(pending["result"], json!([]));
+
+    // 2. Submit tx + mine block 1.
+    let tx1 = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(receiver),
+            value: U256::from(42u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx1_hash = tx1.hash(&ethrex_crypto::NativeCrypto);
+    let raw1 = format!("0x{}", hex::encode(tx1.encode_canonical_to_vec()));
+    let _ = rpc_post(http_addr, "eth_sendRawTransaction", json!([raw1])).await;
+    let base_ms = node.ctx.store.get_block_header(0).unwrap().unwrap().timestamp * 1_000;
+    let blk1 = miner.mine_one_block(Some(base_ms + 1_000)).await.unwrap();
+    let blk1_hash = blk1.header.hash();
+
+    // 3. eth_getBlockMevInfo: normal block, BEP-675 v2 header, and missing block.
+    let mev1 = rpc_post(http_addr, "eth_getBlockMevInfo", json!(["0x1"])).await;
+    assert_eq!(mev1["result"]["blockNumber"], "0x1");
+    assert_eq!(mev1["result"]["miner"], format!("{validator:#x}"));
+    assert!(mev1["result"].get("version").is_none());
+    assert!(mev1["result"].get("builder").is_none());
+
+    let builder_addr = Address::from_str("0x1111111111111111111111111111111111111111").unwrap();
+    let mut req_hash_bytes = [0u8; 32];
+    req_hash_bytes[11] = 2;
+    req_hash_bytes[12..32].copy_from_slice(builder_addr.as_bytes());
+    let mut mev_hdr = blk1.header.clone();
+    mev_hdr.number = 999;
+    mev_hdr.requests_hash = Some(H256::from(req_hash_bytes));
+    mev_hdr.hash = Default::default();
+    let mev_hdr_hash = mev_hdr.hash();
+    node.ctx
+        .store
+        .add_block_headers(vec![mev_hdr])
+        .await
+        .unwrap();
+    let mev_v2 = rpc_post(
+        http_addr,
+        "eth_getBlockMevInfo",
+        json!([format!("{mev_hdr_hash:#x}")]),
+    )
+    .await;
+    assert_eq!(mev_v2["result"]["version"], "v2");
+    assert_eq!(mev_v2["result"]["builder"], format!("{builder_addr:#x}"));
+
+    let mev_missing = rpc_post(http_addr, "eth_getBlockMevInfo", json!(["0xdead"])).await;
+    assert_eq!(mev_missing["error"]["code"], -32000);
+
+    // 4. eth_getTransactionsByBlockNumber, eth_getTransactionReceiptsByBlockNumber, eth_getTransactionDataAndReceipt.
+    let txs_b1 = rpc_post(http_addr, "eth_getTransactionsByBlockNumber", json!(["0x1"])).await;
+    assert!(!txs_b1["result"].as_array().unwrap().is_empty());
+    let txs_missing = rpc_post(
+        http_addr,
+        "eth_getTransactionsByBlockNumber",
+        json!(["0xdead"]),
+    )
+    .await;
+    assert!(txs_missing["result"].is_null());
+
+    let rcpts_b1 = rpc_post(
+        http_addr,
+        "eth_getTransactionReceiptsByBlockNumber",
+        json!(["0x1"]),
+    )
+    .await;
+    assert!(!rcpts_b1["result"].as_array().unwrap().is_empty());
+    let rcpts_missing = rpc_post(
+        http_addr,
+        "eth_getTransactionReceiptsByBlockNumber",
+        json!(["0xdead"]),
+    )
+    .await;
+    assert_eq!(rcpts_missing["error"]["code"], -32000);
+
+    let dnr = rpc_post(
+        http_addr,
+        "eth_getTransactionDataAndReceipt",
+        json!([format!("{tx1_hash:#x}")]),
+    )
+    .await;
+    assert_eq!(dnr["result"]["txData"]["hash"], format!("{tx1_hash:#x}"));
+    assert_eq!(dnr["result"]["txData"]["to"], format!("{receiver:#x}"));
+    assert_eq!(
+        dnr["result"]["receipt"]["transactionHash"],
+        format!("{tx1_hash:#x}")
+    );
+    let dnr_missing = rpc_post(
+        http_addr,
+        "eth_getTransactionDataAndReceipt",
+        json!(["0x0000000000000000000000000000000000000000000000000000000000000001"]),
+    )
+    .await;
+    assert!(dnr_missing["result"].is_null());
+
+    // 5. eth_getBlobSidecars & eth_getBlobSidecarByTxHash (full vs 32B truncated vs null).
+    let mut blob = vec![0xaa; 64];
+    blob[0] = 0x12;
+    blob[31] = 0x34;
+    node.ctx.blob_sidecars.put(
+        &node.ctx.store,
+        1,
+        blk1_hash,
+        vec![ethrex_bsc::rpc::blob_sidecars::BscBlobSidecar {
+            blobs: vec![Bytes::from(blob)],
+            commitments: vec![Bytes::from(vec![0xc0; 48])],
+            proofs: vec![Bytes::from(vec![0xd0; 48])],
+            block_number: 1,
+            block_hash: blk1_hash,
+            tx_index: 0,
+            tx_hash: tx1_hash,
+        }],
+    );
+    let sc_full = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0x1", true])).await;
+    assert_eq!(
+        sc_full["result"][0]["blobSidecar"]["blobs"][0]
+            .as_str()
+            .unwrap()
+            .len(),
+        2 + 64 * 2
+    );
+    let sc_short = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0x1", false])).await;
+    let short_hex = sc_short["result"][0]["blobSidecar"]["blobs"][0]
+        .as_str()
+        .unwrap();
+    assert_eq!(short_hex.len(), 2 + 32 * 2);
+    assert!(short_hex.starts_with("0x12") && short_hex.ends_with("34"));
+
+    let sc_by_tx = rpc_post(
+        http_addr,
+        "eth_getBlobSidecarByTxHash",
+        json!([format!("{tx1_hash:#x}"), false]),
+    )
+    .await;
+    assert_eq!(sc_by_tx["result"]["txHash"], format!("{tx1_hash:#x}"));
+    let sc_missing = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0xdead"])).await;
+    assert!(sc_missing["result"].is_null());
+
+    // 6. eth_fillTransaction fills nonce, gas, chainId, and EIP-1559 fee defaults.
+    let expected_nonce = rpc_post(
+        http_addr,
+        "eth_getTransactionCount",
+        json!([format!("{validator:#x}"), "pending"]),
+    )
+    .await["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fill = rpc_post(
+        http_addr,
+        "eth_fillTransaction",
+        json!([{
+            "from": format!("{validator:#x}"),
+            "to": format!("{receiver:#x}"),
+            "value": "0x10"
+        }]),
+    )
+    .await;
+    assert!(fill.get("error").is_none(), "fill failed: {fill}");
+    assert!(fill["result"]["raw"].as_str().unwrap().starts_with("0x02"));
+    assert_eq!(fill["result"]["tx"]["chainId"], "0x2ca"); // 714
+    assert_eq!(fill["result"]["tx"]["nonce"], expected_nonce);
+
+    // 7. eth_sendRawTransactionConditional (fail vs pass).
+    let base_nonce = u64::from_str_radix(expected_nonce.trim_start_matches("0x"), 16).unwrap();
+    let tx2 = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: base_nonce,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(receiver),
+            value: U256::from(1u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx2_hash = tx2.hash(&ethrex_crypto::NativeCrypto);
+    let raw2 = format!("0x{}", hex::encode(tx2.encode_canonical_to_vec()));
+    let cond_fail = rpc_post(
+        http_addr,
+        "eth_sendRawTransactionConditional",
+        json!([raw2, {"blockNumberMax": "0x0"}]),
+    )
+    .await;
+    assert_eq!(cond_fail["error"]["code"], -32000);
+    assert!(
+        cond_fail["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("BlockNumberMax")
+    );
+
+    let cond_ok = rpc_post(
+        http_addr,
+        "eth_sendRawTransactionConditional",
+        json!([raw2, {"blockNumberMin": "0x1", "blockNumberMax": "0x10"}]),
+    )
+    .await;
+    assert_eq!(cond_ok["result"], format!("{tx2_hash:#x}"));
+
+    // 8. eth_sendRawTransactionSync: timeout code 4 with tx_hash in data, then mined receipt happy path.
+    let tx3 = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: base_nonce + 1,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(receiver),
+            value: U256::from(2u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx3_hash = tx3.hash(&ethrex_crypto::NativeCrypto);
+    let raw3 = format!("0x{}", hex::encode(tx3.encode_canonical_to_vec()));
+    let sync_timeout =
+        rpc_post(http_addr, "eth_sendRawTransactionSync", json!([raw3, 120])).await;
+    assert_eq!(sync_timeout["error"]["code"], 4, "got: {sync_timeout}");
+    assert_eq!(
+        sync_timeout["error"]["data"],
+        format!("{tx3_hash:#x}"),
+        "got: {sync_timeout}"
+    );
+
+    let tx4 = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: base_nonce + 2,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(receiver),
+            value: U256::from(3u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx4_hash = tx4.hash(&ethrex_crypto::NativeCrypto);
+    let raw4 = format!("0x{}", hex::encode(tx4.encode_canonical_to_vec()));
+    let miner_task = miner.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = miner_task.mine_one_block(Some(base_ms + 2_000)).await;
+    });
+    let sync_ok = rpc_post(http_addr, "eth_sendRawTransactionSync", json!([raw4, 2000])).await;
+    assert_eq!(
+        sync_ok["result"]["transactionHash"],
+        format!("{tx4_hash:#x}"),
+        "got: {sync_ok}"
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_bsc_filters_and_ws_subscriptions_extension() {
+    use ethrex_bsc::consensus::parlia::{BlsSigner, VoteData};
+
+    let signer = MinerSigner::dev_signer();
+    let validator = signer.address();
+    let receiver = Address::from_str("0x000000000000000000000000000000000000feed").unwrap();
+    let mut funded = BTreeMap::new();
+    funded.insert(validator, U256::from(100_000_000_000_000_000_000u128));
+    let spec = Arc::new(BscChainSpec::local_devnet(714, &[validator], funded, 1, 200));
+
+    let mut cfg = BscNodeConfig::in_memory_dev(spec, Some(signer.clone()));
+    cfg.mining_enabled = false;
+    cfg.ws_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    cfg.ws_api = [RpcNamespace::Eth, RpcNamespace::Net, RpcNamespace::Web3]
+        .into_iter()
+        .collect();
+    let mut node = BscNodeHandle::init_core(&cfg).await.unwrap();
+    node.start_services(&cfg).await.unwrap();
+    let http_addr = node.http_local_addr.unwrap();
+    let ws_addr = node.ws_local_addr.unwrap();
+    let miner = node.miner.clone().unwrap();
+
+    // 1. Polling filters: eth_newVotesFilter & eth_newFinalizedHeaderFilter.
+    let vf_id = rpc_post(http_addr, "eth_newVotesFilter", json!([])).await["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ff_id = rpc_post(http_addr, "eth_newFinalizedHeaderFilter", json!([])).await["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws_stream = ws_connect(ws_addr).await;
+
+    // Subscribe to newVotes, newFinalizedHeaders, and transactionReceipts.
+    ws_stream
+        .write_all(&ws_encode_masked_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newVotes"]}"#,
+        ))
+        .await
+        .unwrap();
+    let sub_votes: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    let votes_sub_id = sub_votes["result"].as_str().unwrap().to_string();
+
+    ws_stream
+        .write_all(&ws_encode_masked_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newFinalizedHeaders"]}"#,
+        ))
+        .await
+        .unwrap();
+    let sub_fin: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    let fin_sub_id = sub_fin["result"].as_str().unwrap().to_string();
+
+    // Reject > 200 transactionHashes in transactionReceipts subscription.
+    let too_many: Vec<String> = (0..201)
+        .map(|i| format!("{:#x}", H256::from_low_u64_be(i)))
+        .collect();
+    let bad_rcpt_sub = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "eth_subscribe",
+        "params": ["transactionReceipts", {"transactionHashes": too_many}]
+    })
+    .to_string();
+    ws_stream
+        .write_all(&ws_encode_masked_text(&bad_rcpt_sub))
+        .await
+        .unwrap();
+    let bad_resp: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert!(bad_resp.get("error").is_some(), "expected >200 error: {bad_resp}");
+
+    // Emit a verified BLS vote and check both polling filter and WS subscription.
+    let bls = BlsSigner::from_seed(&[0x55; 32]).unwrap();
+    let vote = bls.sign_vote(VoteData {
+        source_number: 0,
+        source_hash: node.ctx.chain_spec.genesis_hash(),
+        target_number: 1,
+        target_hash: H256::repeat_byte(0xab),
+    });
+    let vote_hash = vote.hash();
+    let _ = node.ctx.vote_pool.verify_and_insert(vote, 0).unwrap();
+
+    let vote_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(vote_notif["params"]["subscription"], votes_sub_id);
+    assert_eq!(vote_notif["params"]["result"]["VoteAddress"].as_array().unwrap().len(), 48);
+    assert_eq!(vote_notif["params"]["result"]["Signature"].as_array().unwrap().len(), 96);
+    assert_eq!(vote_notif["params"]["result"]["Data"]["TargetNumber"], 1);
+
+    let vf_changes = rpc_post(http_addr, "eth_getFilterChanges", json!([vf_id])).await;
+    assert_eq!(vf_changes["result"], json!([format!("{vote_hash:#x}")]));
+    assert_eq!(
+        rpc_post(http_addr, "eth_uninstallFilter", json!([vf_id])).await["result"],
+        json!(true)
+    );
+
+    // Mine block 1 and notify finalized header.
+    let tx = sign_eip155_legacy_tx(
+        LegacyTransaction {
+            nonce: 0,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(receiver),
+            value: U256::from(7u64),
+            data: Bytes::new(),
+            ..Default::default()
+        },
+        714,
+        &signer,
+    );
+    let tx_hash = tx.hash(&ethrex_crypto::NativeCrypto);
+    let rcpt_sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "eth_subscribe",
+        "params": ["transactionReceipts", {"transactionHashes": [format!("{tx_hash:#x}")]}]
+    })
+    .to_string();
+    ws_stream
+        .write_all(&ws_encode_masked_text(&rcpt_sub_req))
+        .await
+        .unwrap();
+    let sub_rcpt: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    let rcpt_sub_id = sub_rcpt["result"].as_str().unwrap().to_string();
+
+    let raw_tx = format!("0x{}", hex::encode(tx.encode_canonical_to_vec()));
+    let _ = rpc_post(http_addr, "eth_sendRawTransaction", json!([raw_tx])).await;
+    let base_ms = node.ctx.store.get_block_header(0).unwrap().unwrap().timestamp * 1_000;
+    let blk1 = miner.mine_one_block(Some(base_ms + 1_000)).await.unwrap();
+    let blk1_hash = blk1.header.hash();
+
+    let rcpt_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(rcpt_notif["params"]["subscription"], rcpt_sub_id);
+    assert_eq!(rcpt_notif["params"]["result"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rcpt_notif["params"]["result"][0]["transactionHash"],
+        format!("{tx_hash:#x}")
+    );
+
+    node.ctx
+        .events
+        .notify_finalized_header_if_advanced(blk1.header.clone());
+    let fin_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(fin_notif["params"]["subscription"], fin_sub_id);
+    assert!(fin_notif["params"]["result"].get("milliTimestamp").is_some());
+    assert!(fin_notif["params"]["result"].get("totalDifficulty").is_some());
+
+    let ff_changes = rpc_post(http_addr, "eth_getFilterChanges", json!([ff_id])).await;
+    assert_eq!(ff_changes["result"], json!([format!("{blk1_hash:#x}")]));
+
+    // Unsubscribe cleanly.
+    let unsub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "eth_unsubscribe",
+        "params": [votes_sub_id]
+    })
+    .to_string();
+    ws_stream
+        .write_all(&ws_encode_masked_text(&unsub_req))
+        .await
+        .unwrap();
+    let unsub_resp: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
+    assert_eq!(unsub_resp["result"], json!(true));
+
+    node.shutdown().await;
+}

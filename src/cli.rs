@@ -1,4 +1,5 @@
 //! `ethrex-bsc` command-line interface (`clap`) modeled after `ethrex` and `reth-bsc`.
+#![allow(clippy::large_unopt_stack_frames)]
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -140,6 +141,26 @@ pub struct NodeOpts {
     /// Allow unprotected (pre-EIP-155) transactions to be submitted via `eth_sendRawTransaction`.
     #[arg(long = "rpc.allow-unprotected-txs", default_value_t = false)]
     pub rpc_allow_unprotected_txs: bool,
+
+    /// Default timeout for `eth_sendRawTransactionSync` (EIP-7966; matches `go-bsc` `5s`).
+    #[arg(long = "rpc.txsync.defaulttimeout", default_value = "5s")]
+    pub rpc_txsync_defaulttimeout: String,
+
+    /// Maximum allowed timeout for `eth_sendRawTransactionSync` (EIP-7966; matches `go-bsc` `10s`).
+    #[arg(long = "rpc.txsync.maxtimeout", default_value = "10s")]
+    pub rpc_txsync_maxtimeout: String,
+
+    /// Enable persistent per-block account diff indexing for `eth_getDiffAccounts` and
+    /// `eth_getDiffAccountsWithScope`, retaining the latest `BLOCKS` blocks (default `86400`
+    /// when passed as bare `--diffblock`; disabled by default when omitted or `0`).
+    #[arg(
+        long = "diffblock",
+        value_name = "BLOCKS",
+        num_args = 0..=1,
+        default_missing_value = "86400",
+        value_parser = parse_diffblock_arg,
+    )]
+    pub diffblock: Option<u64>,
 
     /// Maximum block range (`toBlock - fromBlock`) allowed in `eth_getLogs` / filter queries
     /// (`0` = no limit; matches `go-bsc` `RangeLimit = 5000`).
@@ -423,6 +444,13 @@ impl NodeOpts {
         let http_api = parse_rpc_namespaces(&self.http_api, "--http.api")?;
         let ws_api = parse_rpc_namespaces(&self.ws_api, "--ws.api")?;
         let rpc_evm_timeout = parse_duration_arg(&self.rpc_evmtimeout, "--rpc.evmtimeout")?;
+        let rpc_tx_sync_default_timeout = parse_duration_arg(
+            &self.rpc_txsync_defaulttimeout,
+            "--rpc.txsync.defaulttimeout",
+        )?;
+        let rpc_tx_sync_max_timeout =
+            parse_duration_arg(&self.rpc_txsync_maxtimeout, "--rpc.txsync.maxtimeout")?;
+        let diff_block_retention = self.diffblock.filter(|&n| n > 0);
         let rpc_tx_fee_cap_wei = bnb_float_to_wei_opt(self.rpc_txfeecap)?;
         let gpo_default_price = if self.mining_gas_price == 0 {
             U256::from(DEFAULT_BSC_MIN_GAS_PRICE_WEI)
@@ -472,6 +500,9 @@ impl NodeOpts {
             jwt_secret,
             rpc_gas_cap: self.rpc_gascap,
             rpc_evm_timeout,
+            rpc_tx_sync_default_timeout,
+            rpc_tx_sync_max_timeout,
+            diff_block_retention,
             rpc_tx_fee_cap_wei,
             rpc_allow_unprotected_txs: self.rpc_allow_unprotected_txs,
             rpc_max_blocks_per_filter: self.rpc_max_blocks_per_filter,
@@ -522,6 +553,19 @@ pub fn parse_rpc_namespaces(
         set.insert(ns);
     }
     Ok(set)
+}
+
+fn parse_diffblock_arg(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        return Ok(crate::evm::DEFAULT_DIFF_BLOCK_RETENTION);
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|e| format!("invalid --diffblock value '{raw}': expected block count, true, or false ({e})"))
 }
 
 fn parse_duration_arg(raw: &str, flag_name: &str) -> eyre::Result<Duration> {
@@ -673,5 +717,49 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diffblock_and_txsync_cli_flags_parse_properly() {
+        let default_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev"]);
+        assert_eq!(default_cli.opts.diffblock, None);
+        let default_cfg = default_cli.opts.to_node_config().unwrap();
+        assert_eq!(default_cfg.diff_block_retention, None);
+        assert_eq!(default_cfg.rpc_tx_sync_default_timeout, Duration::from_secs(5));
+        assert_eq!(default_cfg.rpc_tx_sync_max_timeout, Duration::from_secs(10));
+
+        let bare_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev", "--diffblock"]);
+        assert_eq!(bare_cli.opts.diffblock, Some(86_400));
+        assert_eq!(bare_cli.opts.to_node_config().unwrap().diff_block_retention, Some(86_400));
+
+        let custom_cli = Cli::parse_from([
+            "ethrex-bsc",
+            "--chain",
+            "dev",
+            "--diffblock",
+            "2048",
+            "--rpc.txsync.defaulttimeout",
+            "3s",
+            "--rpc.txsync.maxtimeout",
+            "12s",
+        ]);
+        let custom_cfg = custom_cli.opts.to_node_config().unwrap();
+        assert_eq!(custom_cfg.diff_block_retention, Some(2_048));
+        assert_eq!(custom_cfg.rpc_tx_sync_default_timeout, Duration::from_secs(3));
+        assert_eq!(custom_cfg.rpc_tx_sync_max_timeout, Duration::from_secs(12));
+
+        let zero_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev", "--diffblock", "0"]);
+        assert_eq!(zero_cli.opts.to_node_config().unwrap().diff_block_retention, None);
+
+        let false_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev", "--diffblock=false"]);
+        assert_eq!(false_cli.opts.to_node_config().unwrap().diff_block_retention, None);
+
+        let true_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev", "--diffblock=true"]);
+        assert_eq!(true_cli.opts.to_node_config().unwrap().diff_block_retention, Some(86_400));
     }
 }

@@ -48,6 +48,7 @@ struct VotePoolInner {
 #[derive(Default)]
 pub struct VotePool {
     inner: RwLock<VotePoolInner>,
+    vote_tx: RwLock<Option<tokio::sync::broadcast::Sender<VoteEnvelope>>>,
 }
 
 impl std::fmt::Debug for VotePool {
@@ -60,6 +61,22 @@ impl std::fmt::Debug for VotePool {
 impl VotePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches a broadcast channel notified whenever a new verified vote enters the pool.
+    pub fn set_vote_notifier(&self, tx: tokio::sync::broadcast::Sender<VoteEnvelope>) {
+        *self.vote_tx.write().unwrap() = Some(tx);
+    }
+
+    fn emit_vote_if_new(&self, vote: &VoteEnvelope, outcome: VoteInsertOutcome) {
+        if matches!(
+            outcome,
+            VoteInsertOutcome::Inserted | VoteInsertOutcome::BufferedFuture
+        ) && let Some(tx) = self.vote_tx.read().unwrap().as_ref()
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(vote.clone());
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -124,15 +141,20 @@ impl VotePool {
                 .future_votes
                 .entry(target_num)
                 .or_default()
-                .push(vote);
+                .push(vote.clone());
             guard.total_votes += 1;
+            drop(guard);
+            self.emit_vote_if_new(&vote, VoteInsertOutcome::BufferedFuture);
             return VoteInsertOutcome::BufferedFuture;
         }
 
+        let vote_for_emit = vote.clone();
         let outcome = Self::insert_into_cur_locked(&mut guard, vote);
         if !matches!(outcome, VoteInsertOutcome::Inserted) {
             guard.seen_hashes.remove(&vote_hash);
         }
+        drop(guard);
+        self.emit_vote_if_new(&vote_for_emit, outcome);
         outcome
     }
 

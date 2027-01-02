@@ -72,6 +72,9 @@ pub struct BscNodeConfig {
     pub jwt_secret: Bytes,
     pub rpc_gas_cap: u64,
     pub rpc_evm_timeout: Duration,
+    pub rpc_tx_sync_default_timeout: Duration,
+    pub rpc_tx_sync_max_timeout: Duration,
+    pub diff_block_retention: Option<u64>,
     pub rpc_tx_fee_cap_wei: Option<U256>,
     pub rpc_allow_unprotected_txs: bool,
     pub rpc_max_blocks_per_filter: u64,
@@ -133,6 +136,9 @@ impl BscNodeConfig {
             jwt_secret: Bytes::from_static(&[0x42; 32]),
             rpc_gas_cap: 50_000_000,
             rpc_evm_timeout: Duration::from_secs(5),
+            rpc_tx_sync_default_timeout: Duration::from_secs(5),
+            rpc_tx_sync_max_timeout: Duration::from_secs(10),
+            diff_block_retention: None,
             rpc_tx_fee_cap_wei: Some(U256::from(DEFAULT_RPC_TX_FEE_CAP_WEI)),
             rpc_allow_unprotected_txs: false,
             rpc_max_blocks_per_filter: 5_000,
@@ -215,11 +221,28 @@ impl BscNodeHandle {
         let snapshot_provider =
             Arc::new(DbSnapshotProvider::new(store.clone(), cfg.chain_spec.clone(), 2048));
         let header_verifier = Arc::new(HeaderVerifier::new(Parlia::new(cfg.chain_spec.clone())));
-        let executor = Arc::new(BscBlockExecutor::new(
+        let cancel_token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let diff_manager = match cfg.diff_block_retention.filter(|&n| n > 0) {
+            Some(retention) => {
+                tracing::info!(
+                    "[bsc_node] --diffblock enabled: retaining per-block account diff index for {retention} blocks"
+                );
+                crate::evm::BscDiffManager::spawn_tracked(
+                    store.clone(),
+                    retention,
+                    cancel_token.clone(),
+                    &tracker,
+                )
+            }
+            None => crate::evm::BscDiffManager::disabled(),
+        };
+        let executor = Arc::new(BscBlockExecutor::with_diff_manager(
             cfg.chain_spec.clone(),
             header_verifier.clone(),
             snapshot_provider.clone(),
             store.clone(),
+            diff_manager,
         ));
         let head_notifier = HeadNotifierSlot::default();
         let chain_ext = Arc::new(BscChainExtension::with_rpc_policy_and_notifier(
@@ -265,8 +288,6 @@ impl BscNodeHandle {
             head_notifier,
         );
 
-        let cancel_token = CancellationToken::new();
-        let tracker = TaskTracker::new();
         let peers = Arc::new(BscPeerRegistry::new());
         let importer =
             BscBlockImporter::spawn_tracked(ctx.clone(), peers.clone(), cancel_token.clone(), &tracker);
@@ -522,7 +543,11 @@ impl BscNodeHandle {
                 cfg.http_cors_domains.clone(),
                 cfg.rpc_evm_timeout,
             )
-            .with_ws_origins(cfg.ws_origins.clone()),
+            .with_ws_origins(cfg.ws_origins.clone())
+            .with_tx_sync_timeouts(
+                cfg.rpc_tx_sync_default_timeout,
+                cfg.rpc_tx_sync_max_timeout,
+            ),
         );
         let bound_rpc = bind_api_with_custom_handler(
             self.cancel_token.clone(),
@@ -631,6 +656,7 @@ impl BscNodeHandle {
 
     pub async fn shutdown(self) {
         self.cancel_token.cancel();
+        self.ctx.diff_manager.flush().await;
         self.tracker.close();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),

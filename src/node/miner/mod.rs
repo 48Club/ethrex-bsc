@@ -360,6 +360,44 @@ impl BscMiner {
             },
         );
 
+        // Capture any EIP-4844 blob sidecars for locally mined Cancun+ blocks before the
+        // importer removes included transactions from the mempool.
+        if is_cancun {
+            let block_hash = sealed_block.header.hash();
+            let mut sidecars = Vec::new();
+            for (tx_idx, tx) in sealed_block.body.transactions.iter().enumerate() {
+                if matches!(tx, Transaction::EIP4844Transaction(_)) {
+                    let tx_hash = tx.hash(&NativeCrypto);
+                    if let Ok(Some(bundle)) = self.ctx.blockchain.mempool.get_blobs_bundle(tx_hash) {
+                        sidecars.push(crate::rpc::blob_sidecars::BscBlobSidecar {
+                            blobs: bundle
+                                .blobs
+                                .into_iter()
+                                .map(|b| bytes::Bytes::from(b.to_vec()))
+                                .collect(),
+                            commitments: bundle
+                                .commitments
+                                .into_iter()
+                                .map(|c| bytes::Bytes::from(c.to_vec()))
+                                .collect(),
+                            proofs: bundle
+                                .proofs
+                                .into_iter()
+                                .map(|p| bytes::Bytes::from(p.to_vec()))
+                                .collect(),
+                            block_number: sealed_block.header.number,
+                            block_hash,
+                            tx_index: tx_idx as u64,
+                            tx_hash,
+                        });
+                    }
+                }
+            }
+            self.ctx
+                .blob_sidecars
+                .put(&self.ctx.store, sealed_block.header.number, block_hash, sidecars);
+        }
+
         // Import sealed block through the standard validation + fork-choice pipeline!
         self.importer.import_block(sealed_block.clone(), None).await?;
         Ok(sealed_block)

@@ -324,6 +324,7 @@ impl P2PChainHooks for BscP2PHooks {
                     let resp = BlocksByRangePacket {
                         request_id: req.request_id,
                         blocks,
+                        sidecars: Vec::new(),
                     };
                     let wire_msg = Message::BscSubprotocol(resp.into_subprotocol_message());
                     let _ = conn.outgoing_message(wire_msg).await;
@@ -332,6 +333,11 @@ impl P2PChainHooks for BscP2PHooks {
             DecodedBscPacket::BlocksByRange(resp) => {
                 if self.peers.peer_bsc_version(&peer_id) != Some(BSC_PROTO_V2 as u8) {
                     return;
+                }
+                for (num, hash, sc) in resp.sidecars {
+                    self.ctx
+                        .blob_sidecars
+                        .put(&self.ctx.store, num, hash, sc);
                 }
                 if let Err(mut blocks) =
                     self.peers

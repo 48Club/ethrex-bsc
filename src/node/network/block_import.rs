@@ -1091,13 +1091,27 @@ impl BscBlockImporter {
                 .ctx
                 .blockchain
                 .mempool
-                .remove_included_transactions(included_hashes);
+                .remove_included_transactions(included_hashes.clone());
         }
 
         self.ctx.vote_pool.on_new_head(block_number, 256);
         let (head_ver, _) = self.ctx.store.canonical_head_snapshot();
         self.ctx
             .notify_new_head_versioned(head_ver, block.header.clone());
+        if !finalized_hash.is_zero()
+            && let Ok(Some(fin_hdr)) = self.ctx.store.get_block_header_by_hash(finalized_hash)
+        {
+            self.ctx.events.notify_finalized_header_if_advanced(fin_hdr);
+        }
+        if self.ctx.events.has_receipt_subscribers() {
+            self.ctx
+                .events
+                .notify_block_receipts(crate::shared::CanonicalBlockReceiptsEvent {
+                    block_number,
+                    block_hash,
+                    tx_hashes: included_hashes,
+                });
+        }
 
         // Cast & gossip a Fast Finality BLS vote if this node has an active validator BLS signer.
         if self.ctx.chain_spec.is_luban_active_at_block(block_number)
