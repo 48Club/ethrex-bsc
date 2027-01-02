@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -230,6 +230,8 @@ pub struct BscNodeContext {
     pub evn: Arc<EvnConfig>,
     /// Global async mutex serializing fork-choice updates (`apply_fork_choice`) across P2P import and local miner.
     pub forkchoice_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Highest verified Parlia block height seen from connected peers (used for accurate `eth_syncing`).
+    pub highest_known_peer_block: Arc<AtomicU64>,
     head_notifier: HeadNotifierSlot,
 }
 
@@ -290,6 +292,7 @@ impl BscNodeContext {
             mining,
             evn,
             forkchoice_lock: Arc::new(tokio::sync::Mutex::new(())),
+            highest_known_peer_block: Arc::new(AtomicU64::new(0)),
             head_notifier,
         }
     }
@@ -314,5 +317,14 @@ impl BscNodeContext {
 
     pub fn notify_new_head_versioned(&self, version: u64, header: BlockHeader) {
         self.head_notifier.notify_versioned(version, header);
+    }
+
+    pub fn note_highest_peer_block(&self, height: u64) {
+        self.highest_known_peer_block
+            .fetch_max(height, Ordering::Relaxed);
+    }
+
+    pub fn highest_peer_block(&self) -> u64 {
+        self.highest_known_peer_block.load(Ordering::Relaxed)
     }
 }

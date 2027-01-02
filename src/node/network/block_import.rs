@@ -115,6 +115,30 @@ impl BscBlockImporter {
         importer
     }
 
+    /// Like [`Self::spawn`], registering the background worker task in `tracker` for graceful shutdown.
+    pub fn spawn_tracked(
+        ctx: BscNodeContext,
+        peers: Arc<BscPeerRegistry>,
+        cancel: CancellationToken,
+        tracker: &tokio_util::task::TaskTracker,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(IMPORT_QUEUE_CAP);
+        let importer = Self {
+            ctx,
+            peers,
+            tx,
+            p2p_sync: Arc::new(StdRwLock::new(None)),
+            deep_sync_lock: Arc::new(AsyncMutex::new(())),
+            last_sync_retarget: Arc::new(StdMutex::new(None)),
+            highest_fcu_target_height: Arc::new(AtomicU64::new(0)),
+        };
+        let worker_clone = importer.clone();
+        tracker.spawn(async move {
+            worker_clone.run_worker(rx, cancel).await;
+        });
+        importer
+    }
+
     /// Attaches `ethrex_p2p`'s [`SyncManager`] and [`PeerHandler`] so beacon-less BSC nodes
     /// autonomously drive initial SnapSync / deep FullSync catch-up from connected peers.
     pub fn attach_p2p_sync(&self, syncer: Arc<SyncManager>, peer_handler: PeerHandler) {
@@ -301,6 +325,7 @@ impl BscBlockImporter {
         if !self.is_plausible_parlia_sync_header(&hdr, local_num, max_allowed_ts) {
             return None;
         }
+        self.ctx.note_highest_peer_block(hdr.number);
         Some(hdr)
     }
 
@@ -483,13 +508,29 @@ impl BscBlockImporter {
                             .await?;
                     }
                     if let Some(td) = hint_td {
-                        let gap = tip_hdr.number.saturating_sub(anchor_hdr.number);
-                        let approx_anchor_td = td.saturating_sub(U256::from(gap * 2));
+                        let diff_above = collected_desc[..anchor_idx]
+                            .iter()
+                            .fold(U256::zero(), |acc, h| acc.saturating_add(h.difficulty));
+                        let exact_anchor_td = td.saturating_sub(diff_above);
                         let _ = self
                             .ctx
                             .store
-                            .set_block_total_difficulty(anchor_hash, approx_anchor_td);
+                            .set_block_total_difficulty(anchor_hash, exact_anchor_td);
+                        let _ = self
+                            .ctx
+                            .store
+                            .set_block_total_difficulty(tip_hdr.hash(), td);
+                        if settled_hdr.hash() != tip_hdr.hash() {
+                            let diff_above_settled = collected_desc[..SNAP_TARGET_SETTLE_LAG_BLOCKS.min(anchor_idx)]
+                                .iter()
+                                .fold(U256::zero(), |acc, h| acc.saturating_add(h.difficulty));
+                            let _ = self.ctx.store.set_block_total_difficulty(
+                                settled_hdr.hash(),
+                                td.saturating_sub(diff_above_settled),
+                            );
+                        }
                     }
+                    self.ctx.note_highest_peer_block(tip_hdr.number);
                     {
                         let fcu_guard = self.ctx.store.lock_fcu().await;
                         self.ctx
@@ -681,18 +722,24 @@ impl BscBlockImporter {
                             }
                             let local_head =
                                 self.ctx.store.get_latest_block_number().unwrap_or(0);
-                            for (hash, number) in hashes {
-                                if self.ctx.store.get_block_header_by_hash(hash).ok().flatten().is_some() {
-                                    continue;
-                                }
+                            let highest_unknown = hashes
+                                .into_iter()
+                                .filter(|(hash, _)| {
+                                    self.ctx
+                                        .store
+                                        .get_block_header_by_hash(*hash)
+                                        .ok()
+                                        .flatten()
+                                        .is_none()
+                                })
+                                .max_by_key(|&(_, number)| number);
+                            if let Some((hash, number)) = highest_unknown {
                                 if self.is_syncer_active()
                                     && number.saturating_sub(local_head)
                                         > MAX_INTERACTIVE_BSC_RANGE_GAP
                                 {
                                     let _ = self.trigger_deep_sync(peer_id, hash, None).await;
-                                    continue;
-                                }
-                                if let Err(err) =
+                                } else if let Err(err) =
                                     self.sync_and_import_target(peer_id, number, hash).await
                                 {
                                     tracing::debug!(
@@ -811,17 +858,32 @@ impl BscBlockImporter {
                         )
                         .await
                     else {
+                        if !chain_desc.is_empty() {
+                            let _ = self
+                                .trigger_deep_sync(preferred_peer, target_hash, None)
+                                .await;
+                        }
                         return Err(eyre::eyre!(
                             "failed to fetch headers for missing range ending at #{cursor_height} ({cursor_hash:?})"
                         ));
                     };
                     let Ok(Some(bodies)) = handle.peer_handler.request_block_bodies(&headers).await
                     else {
+                        if !chain_desc.is_empty() {
+                            let _ = self
+                                .trigger_deep_sync(preferred_peer, target_hash, None)
+                                .await;
+                        }
                         return Err(eyre::eyre!(
                             "failed to fetch bodies for missing range ending at #{cursor_height} ({cursor_hash:?})"
                         ));
                     };
                     if bodies.is_empty() {
+                        if !chain_desc.is_empty() {
+                            let _ = self
+                                .trigger_deep_sync(preferred_peer, target_hash, None)
+                                .await;
+                        }
                         return Err(eyre::eyre!(
                             "empty bodies response for missing range ending at #{cursor_height} ({cursor_hash:?})"
                         ));
@@ -900,6 +962,17 @@ impl BscBlockImporter {
             });
         }
 
+        if origin_peer.is_some()
+            && let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH)
+            && block.header.timestamp > dur.as_secs()
+        {
+            return Err(eyre::eyre!(
+                "block #{block_number} ({block_hash:?}) rejected: timestamp {} is in the future (now={})",
+                block.header.timestamp,
+                dur.as_secs()
+            ));
+        }
+
         let included_hashes: Vec<H256> = block
             .body
             .transactions
@@ -942,14 +1015,26 @@ impl BscBlockImporter {
             .flatten()
             .unwrap_or_else(|| self.ctx.chain_spec.genesis_header().clone());
         let cur_head_hash = cur_head_hdr.hash();
-        let cur_justified = self
+        let cur_justified = if self
             .ctx
-            .snapshot_provider
-            .snapshot(cur_head_hash)
-            .ok()
-            .flatten()
-            .map(|s| s.get_justified_number())
-            .unwrap_or(0);
+            .chain_spec
+            .is_plato_active_at_block(cur_head_hdr.number)
+        {
+            self.ctx
+                .snapshot_provider
+                .snapshot(cur_head_hash)
+                .ok()
+                .flatten()
+                .map(|s| s.get_justified_number())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let new_justified = if self.ctx.chain_spec.is_plato_active_at_block(block_number) {
+            new_snap.get_justified_number()
+        } else {
+            0
+        };
         let cur_td = self
             .ctx
             .store
@@ -958,11 +1043,8 @@ impl BscBlockImporter {
             .flatten()
             .unwrap_or(cur_head_hdr.difficulty);
 
-        let incoming_fc = HeaderForForkchoice::from_header(
-            &block.header,
-            new_snap.get_justified_number(),
-            new_td,
-        );
+        let incoming_fc =
+            HeaderForForkchoice::from_header(&block.header, new_justified, new_td);
         let current_fc = HeaderForForkchoice::from_header(&cur_head_hdr, cur_justified, cur_td);
 
         let should_switch = block.header.parent_hash == cur_head_hash
@@ -1034,10 +1116,8 @@ impl BscBlockImporter {
                 .values()
                 .any(|info| info.vote_addr == our_vote_addr);
             if is_active_voter {
-                let (src_num, src_hash) = (
-                    new_snap.vote_data.target_number,
-                    new_snap.vote_data.target_hash,
-                );
+                let (src_num, src_hash) =
+                    new_snap.justified_number_and_hash(self.ctx.chain_spec.genesis_hash());
                 if block_number > src_num {
                     let vote = bls_signer.sign_vote(VoteData {
                         source_number: src_num,

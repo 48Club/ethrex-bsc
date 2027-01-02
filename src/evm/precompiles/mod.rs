@@ -27,16 +27,23 @@ pub mod pq;
 pub mod tendermint;
 pub mod tm_secp256k1;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use ethereum_types::{Address, H160, H256};
-use ethrex_common::types::{BlockHeader, Transaction};
+use ethrex_common::types::{Block, BlockHeader, Transaction, TxKind};
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_levm::{
     Environment,
     errors::{ExceptionalHalt, InternalError, PrecompileError, VMError},
 };
+use ethrex_storage::Store;
 use ethrex_vm::{
     CustomPrecompiles, StatefulPrecompileHost, StatefulPrecompileInput, StatefulPrecompileOutcome,
 };
@@ -44,9 +51,15 @@ use ethrex_vm::{
 use crate::{
     chainspec::BscChainSpec,
     consensus::parlia::util::calculate_millisecond_timestamp,
-    evm::{blacklist, executor::bsc_opcode_44_prev_randao},
+    evm::{
+        blacklist,
+        executor::{BscBlockExecutor, bsc_opcode_44_prev_randao},
+        patch::HertzPatchManager,
+    },
     hardforks::{BscHardfork, BscHardforks, bsc::active_bsc_hardfork_at},
-    system_contracts::{SYSTEM_ADDRESS, is_system_transaction},
+    system_contracts::{
+        SYSTEM_ADDRESS, SYSTEM_REWARD_CONTRACT, VALIDATOR_CONTRACT, is_system_transaction,
+    },
 };
 
 use self::compat::{PrecompileFn, into_levm_result};
@@ -76,6 +89,8 @@ pub const HABER_P256VERIFY_GAS: u64 = 3_450;
 #[derive(Debug, Clone)]
 pub struct BscCustomPrecompiles {
     chain_spec: Option<Arc<BscChainSpec>>,
+    store: Option<Store>,
+    feynman_upgraded: Arc<AtomicBool>,
     explicit_prev_randao: Option<H256>,
     spec: BscHardfork,
     is_nano: bool,
@@ -115,6 +130,18 @@ impl BscCustomPrecompiles {
         out
     }
 
+    pub fn for_chain_block_with_store(
+        chain_spec: Arc<BscChainSpec>,
+        store: Store,
+        block_number: u64,
+        timestamp_secs: u64,
+        milli_timestamp: u64,
+    ) -> Self {
+        let mut out = Self::for_chain_block(chain_spec, block_number, timestamp_secs, milli_timestamp);
+        out.store = Some(store);
+        out
+    }
+
     pub fn new(spec: BscHardfork, timestamp_secs: u64, milli_timestamp: u64) -> Self {
         let mut warm_list = Vec::with_capacity(10);
         // 0x64 & 0x65 remain registered precompile addresses across all forks (halting when
@@ -143,6 +170,8 @@ impl BscCustomPrecompiles {
 
         Self {
             chain_spec: None,
+            store: None,
+            feynman_upgraded: Arc::new(AtomicBool::new(false)),
             explicit_prev_randao: None,
             spec,
             is_nano: spec >= BscHardfork::Nano,
@@ -289,6 +318,37 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         true
     }
 
+    fn on_before_replay_block(
+        &self,
+        db: &mut ethrex_levm::db::gen_db::GeneralizedDatabase,
+        block: &Block,
+    ) -> Result<(), VMError> {
+        self.feynman_upgraded.store(false, Ordering::Relaxed);
+        if let Some(chain_spec) = &self.chain_spec {
+            if let Some(store) = &self.store
+                && let Ok(Some(parent_header)) = store.get_block_header_by_hash(block.header.parent_hash)
+            {
+                BscBlockExecutor::apply_builtin_contract_upgrades_for_chain(
+                    chain_spec,
+                    &block.header,
+                    &parent_header,
+                    true,
+                    db,
+                    &NativeCrypto,
+                )
+                .map_err(|e| InternalError::Custom(e.to_string()))?;
+            }
+            db.bad_shared_storage_cache = BscBlockExecutor::build_bad_shared_storage_cache(
+                chain_spec,
+                &block.header,
+                &block.body.transactions,
+                &db.store,
+                &NativeCrypto,
+            );
+        }
+        Ok(())
+    }
+
     fn on_before_replay_tx(
         &self,
         db: &mut ethrex_levm::db::gen_db::GeneralizedDatabase,
@@ -296,21 +356,56 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         tx: &Transaction,
         sender: Address,
     ) -> Result<(), VMError> {
+        if let Some(chain_spec) = &self.chain_spec {
+            HertzPatchManager::new(
+                chain_spec.chain_id,
+                chain_spec.is_hertz_fix_active_at_block(header.number),
+            )
+            .patch_before_tx(tx.hash(&NativeCrypto), db);
+        }
+
         if is_system_transaction(tx, sender, header.coinbase) {
+            if !self.feynman_upgraded.swap(true, Ordering::Relaxed)
+                && let (Some(chain_spec), Some(store)) = (&self.chain_spec, &self.store)
+                && let Ok(Some(parent_header)) = store.get_block_header_by_hash(header.parent_hash)
+            {
+                BscBlockExecutor::apply_builtin_contract_upgrades_for_chain(
+                    chain_spec,
+                    header,
+                    &parent_header,
+                    false,
+                    db,
+                    &NativeCrypto,
+                )
+                .map_err(|e| InternalError::Custom(e.to_string()))?;
+            }
+
+            // Two-stage `go-bsc` `distributeIncoming` transfer:
+            // - `0x1002` (`distributeToSystem`): transfer only `tx.value()` (`block_reward >> 4`).
+            // - `0x1000` (`distributeToValidator`, `tx.value() > 0`): sweep remaining `SYSTEM_ADDRESS`.
+            // - `0x1001` (`slash`) / `0x2002` / zero-value `0x1000`: leave `SYSTEM_ADDRESS` untouched.
             let sys_bal = db
                 .get_account(SYSTEM_ADDRESS)
                 .map_err(|e| InternalError::Custom(e.to_string()))?
                 .info
                 .balance;
-            if !sys_bal.is_zero() {
+            let transfer_amount = if tx.to() == TxKind::Call(SYSTEM_REWARD_CONTRACT) {
+                tx.value().min(sys_bal)
+            } else if tx.to() == TxKind::Call(VALIDATOR_CONTRACT) && !tx.value().is_zero() {
+                sys_bal
+            } else {
+                ethereum_types::U256::zero()
+            };
+            if !transfer_amount.is_zero() {
                 db.get_account_mut(SYSTEM_ADDRESS)
                     .map_err(|e| InternalError::Custom(e.to_string()))?
                     .info
-                    .balance = ethereum_types::U256::zero();
+                    .balance = sys_bal.saturating_sub(transfer_amount);
                 let coinbase_acc = db
                     .get_account_mut(header.coinbase)
                     .map_err(|e| InternalError::Custom(e.to_string()))?;
-                coinbase_acc.info.balance = coinbase_acc.info.balance.saturating_add(sys_bal);
+                coinbase_acc.info.balance =
+                    coinbase_acc.info.balance.saturating_add(transfer_amount);
             }
         }
         Ok(())
@@ -363,6 +458,7 @@ impl CustomPrecompiles for BscCustomPrecompiles {
             header.timestamp,
             ms,
         );
+        next.store = self.store.clone();
         next.explicit_prev_randao = self.explicit_prev_randao;
         Some(Arc::new(next))
     }
@@ -765,5 +861,79 @@ mod tests {
             mainnet_gibbs.resolve_revm_fn(ADDR_IAVL_PROOF).unwrap() as usize,
             iavl::IAVL_PROOF_VALIDATION_MORAN.fun as usize
         );
+    }
+
+    #[test]
+    fn test_needs_bad_shared_storage_and_two_stage_replay_transfer() {
+        assert!(HertzPatchManager::needs_bad_shared_storage(56, 33_851_236));
+        assert!(!HertzPatchManager::needs_bad_shared_storage(56, 33_851_237));
+        assert!(HertzPatchManager::needs_bad_shared_storage(97, 35_547_779));
+        assert!(HertzPatchManager::needs_bad_shared_storage(97, 35_548_081));
+        assert!(!HertzPatchManager::needs_bad_shared_storage(97, 35_548_082));
+    }
+
+    #[tokio::test]
+    async fn on_before_replay_tx_uses_two_stage_system_address_transfer() {
+        let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let coinbase = Address::from_low_u64_be(0xbbbb);
+        let mut alloc = BTreeMap::new();
+        alloc.insert(
+            SYSTEM_ADDRESS,
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: U256::from(1_600u64),
+                nonce: 0,
+            },
+        );
+        let genesis = Genesis {
+            alloc,
+            timestamp: 1_700_000_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            ..Default::default()
+        };
+        let mut store = store;
+        store.add_initial_state(genesis).await.unwrap();
+        let mut header = store.get_block_header(0).unwrap().unwrap();
+        header.coinbase = coinbase;
+        let vm_db: ethrex_vm::DynVmDatabase =
+            Box::new(StoreVmDatabase::new(store, header.clone()).unwrap());
+        let mut db = GeneralizedDatabase::new(Arc::new(vm_db));
+        let precompiles = BscCustomPrecompiles::new(BscHardfork::Hertz, 1_700_000_003, 0);
+
+        let mk_sys_tx = |to: Address, value: U256| {
+            Transaction::LegacyTransaction(LegacyTransaction {
+                gas_price: U256::zero(),
+                gas: u64::MAX / 2,
+                to: TxKind::Call(to),
+                value,
+                ..Default::default()
+            })
+        };
+
+        // 1. Slash (0x1001) must NOT drain SYSTEM_ADDRESS.
+        let slash_tx = mk_sys_tx(crate::system_contracts::SLASH_CONTRACT, U256::zero());
+        precompiles
+            .on_before_replay_tx(&mut db, &header, &slash_tx, coinbase)
+            .unwrap();
+        assert_eq!(db.get_account(SYSTEM_ADDRESS).unwrap().info.balance, U256::from(1_600u64));
+        assert_eq!(db.get_account(coinbase).unwrap().info.balance, U256::zero());
+
+        // 2. distributeToSystem (0x1002) moves only tx.value() (100).
+        let sys_reward_tx = mk_sys_tx(SYSTEM_REWARD_CONTRACT, U256::from(100u64));
+        precompiles
+            .on_before_replay_tx(&mut db, &header, &sys_reward_tx, coinbase)
+            .unwrap();
+        assert_eq!(db.get_account(SYSTEM_ADDRESS).unwrap().info.balance, U256::from(1_500u64));
+        assert_eq!(db.get_account(coinbase).unwrap().info.balance, U256::from(100u64));
+
+        // 3. distributeToValidator (0x1000, value > 0) sweeps remaining 1,500.
+        let val_reward_tx = mk_sys_tx(crate::system_contracts::VALIDATOR_CONTRACT, U256::from(1_500u64));
+        precompiles
+            .on_before_replay_tx(&mut db, &header, &val_reward_tx, coinbase)
+            .unwrap();
+        assert_eq!(db.get_account(SYSTEM_ADDRESS).unwrap().info.balance, U256::zero());
+        assert_eq!(db.get_account(coinbase).unwrap().info.balance, U256::from(1_600u64));
     }
 }

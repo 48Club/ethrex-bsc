@@ -23,6 +23,7 @@ use super::util::calculate_millisecond_timestamp;
 pub struct HeaderForForkchoice {
     pub block_hash: H256,
     pub block_number: u64,
+    pub timestamp: u64,
     pub timestamp_ms: u64,
     pub coinbase: Address,
     pub justified_num: u64,
@@ -34,6 +35,7 @@ impl HeaderForForkchoice {
         Self {
             block_hash: header.hash(),
             block_number: header.number,
+            timestamp: header.timestamp,
             timestamp_ms: calculate_millisecond_timestamp(header),
             coinbase: header.coinbase,
             justified_num,
@@ -74,13 +76,11 @@ impl BscForkChoiceRule {
             Ordering::Equal => {}
         }
 
-        // 4. Same height, justified_num, and TD:
-        if incoming.coinbase == current.coinbase {
-            // Same validator double-proposal: keep incumbent canonical block.
-            return false;
-        }
-
-        match incoming.timestamp_ms.cmp(&current.timestamp_ms) {
+        // 4. Same height, justified_num, and TD: match `go-bsc` `core/forkchoice.go:108-150`:
+        // prefer earlier Unix-second timestamp, then break equal-second ties (including
+        // same-validator double-sign equivocation) deterministically by smaller `block_hash`.
+        let _ = incoming.coinbase == current.coinbase;
+        match incoming.timestamp.cmp(&current.timestamp) {
             Ordering::Less => true,
             Ordering::Greater => false,
             Ordering::Equal => incoming.block_hash < current.block_hash,
@@ -103,6 +103,7 @@ mod tests {
         HeaderForForkchoice {
             block_hash: H256::repeat_byte(hash_byte),
             block_number: number,
+            timestamp: ts_ms / 1_000,
             timestamp_ms: ts_ms,
             coinbase: Address::repeat_byte(miner),
             justified_num: justified,
@@ -130,14 +131,15 @@ mod tests {
         let shorter_inturn = mk(0x03, 100, 100_000, 0x22, 98, 200);
         assert!(BscForkChoiceRule::is_need_reorg(&shorter_inturn, &taller_noturn));
 
-        // Equal height, justified_num, TD, different miner -> earlier timestamp_ms wins
-        let later = mk(0x01, 100, 100_750, 0x11, 98, 200);
-        let earlier = mk(0x09, 100, 100_450, 0x22, 98, 200);
+        // Equal height, justified_num, TD, different miner, different second -> earlier wins
+        let later = mk(0x01, 100, 101_000, 0x11, 98, 200);
+        let earlier = mk(0x09, 100, 100_000, 0x22, 98, 200);
         assert!(BscForkChoiceRule::is_need_reorg(&earlier, &later));
 
-        // Same miner equivocation -> never reorg
+        // Same miner equivocation at same second -> deterministic smaller block_hash wins (go-bsc)
         let m1 = mk(0x09, 100, 100_750, 0x11, 98, 200);
         let m2 = mk(0x01, 100, 100_450, 0x11, 98, 200);
-        assert!(!BscForkChoiceRule::is_need_reorg(&m2, &m1));
+        assert!(BscForkChoiceRule::is_need_reorg(&m2, &m1));
+        assert!(!BscForkChoiceRule::is_need_reorg(&m1, &m2));
     }
 }

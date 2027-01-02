@@ -23,9 +23,8 @@ use crate::{
 use super::{
     consensus::Parlia,
     constants::{
-        ALLOWED_FUTURE_BLOCK_TIME_SECS, EMPTY_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH,
-        K_ANCESTOR_GENERATION_DEPTH_DEFAULT, K_ANCESTOR_GENERATION_DEPTH_FERMI,
-        LORENTZ_ALLOWED_FUTURE_BLOCK_TIME_MS,
+        EMPTY_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, K_ANCESTOR_GENERATION_DEPTH_DEFAULT,
+        K_ANCESTOR_GENERATION_DEPTH_FERMI,
     },
     error::ParliaConsensusError,
     provider::SnapshotProvider,
@@ -97,26 +96,28 @@ impl HeaderVerifier {
             });
         }
 
+        // Reject unauthenticated Amsterdam header fields (not covered by Parlia SealHash).
+        if header.block_access_list_hash.is_some() || header.slot_number.is_some() {
+            return Err(ParliaConsensusError::InvalidExtraData {
+                block: header.number,
+                reason: "unexpected Amsterdam header field (block_access_list_hash/slot_number) on Parlia header".into(),
+            });
+        }
+
         let is_lorentz = spec.is_lorentz_active_at_timestamp(header.number, header.timestamp);
         if !is_valid_millisecond_mix_digest(header, is_lorentz) {
             return Err(ParliaConsensusError::InvalidMixDigest(header.prev_randao));
         }
 
-        // Future clock check
+        // Future clock check (matching `go-bsc` `verifyHeader`: `header.Time > uint64(time.Now().Unix())`)
         if check_future_clock
             && let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH)
         {
-            let now_ms = dur.as_millis() as u64;
-            let header_ms = calculate_millisecond_timestamp(header);
-            let allowance_ms = if is_lorentz {
-                LORENTZ_ALLOWED_FUTURE_BLOCK_TIME_MS
-            } else {
-                ALLOWED_FUTURE_BLOCK_TIME_SECS * 1_000
-            };
-            if header_ms > now_ms.saturating_add(allowance_ms) {
+            let now_secs = dur.as_secs();
+            if header.timestamp > now_secs {
                 return Err(ParliaConsensusError::TimestampInFuture {
-                    now_ms,
-                    actual_ms: header_ms,
+                    now_ms: dur.as_millis() as u64,
+                    actual_ms: calculate_millisecond_timestamp(header),
                 });
             }
         }
@@ -257,8 +258,8 @@ impl HeaderVerifier {
         let is_maxwell = spec.is_maxwell_active_at_timestamp(header.number, header.timestamp);
         let is_fermi = spec.is_fermi_active_at_timestamp(header.number, header.timestamp);
 
-        let child_epoch =
-            super::snapshot::next_epoch_length(parent_snap.epoch_num, header.number, is_lorentz, is_maxwell);
+        // Active epoch length for validating `header` is `parent_snap.epoch_num` (`go-bsc`).
+        let child_epoch = parent_snap.epoch_num;
 
         // Validate extra_data structure on epoch and non-epoch blocks.
         if header.number.is_multiple_of(child_epoch) {
@@ -307,11 +308,21 @@ impl HeaderVerifier {
         }
 
         // Decode & verify BLS Fast Finality VoteAttestation if present.
-        let attestation = self
+        let mut attestation = self
             .parlia
             .get_vote_attestation_from_header(header, child_epoch)?;
-        if let Some(att) = &attestation {
-            self.verify_vote_attestation(att, header, parent, parent_snap, provider, is_fermi)?;
+        if let Some(att) = &attestation
+            && let Err(err) =
+                self.verify_vote_attestation(att, header, parent, parent_snap, provider, is_fermi)
+        {
+            if spec.is_plato_active_at_block(header.number) {
+                return Err(err);
+            }
+            tracing::warn!(
+                "[parlia] pre-Plato invalid VoteAttestation at block={}: {err}",
+                header.number
+            );
+            attestation = None;
         }
 
         // Check for double-sign proposal at `(header.number, proposer)`.
@@ -412,12 +423,33 @@ impl HeaderVerifier {
             K_ANCESTOR_GENERATION_DEPTH_DEFAULT
         };
 
+        if att.data.source_number >= att.data.target_number {
+            return Err(ParliaConsensusError::InvalidAttestation(format!(
+                "attestation source_number {} must be < target_number {}",
+                att.data.source_number, att.data.target_number
+            )));
+        }
         if att.data.target_number >= header.number
             || header.number - att.data.target_number > max_depth
         {
             return Err(ParliaConsensusError::InvalidAttestation(format!(
                 "attestation target_number {} outside allowed depth {max_depth} of header {}",
                 att.data.target_number, header.number
+            )));
+        }
+
+        // Verify source link matches the justified checkpoint recorded in `parent_snap` (`go-bsc`).
+        let (expected_src_num, expected_src_hash) =
+            parent_snap.justified_number_and_hash(self.parlia.chain_spec().genesis_hash());
+        if att.data.source_number != expected_src_num
+            || att.data.source_hash != expected_src_hash
+        {
+            return Err(ParliaConsensusError::InvalidAttestation(format!(
+                "attestation source ({}, {:?}) != parent snapshot justified ({}, {:?})",
+                att.data.source_number,
+                att.data.source_hash,
+                expected_src_num,
+                expected_src_hash
             )));
         }
 
@@ -441,7 +473,8 @@ impl HeaderVerifier {
             )));
         }
 
-        // Verify source link matches the justified checkpoint recorded in `target_snap`!
+        // Verify quorum and BLS aggregate signature against `target_hdr.parent_hash`'s active validator set
+        // (matching `go-bsc` `verifyVoteAttestation` & `distributeFinalityReward`).
         let target_snap = if steps_from_parent == 0 {
             parent_snap.clone()
         } else {
@@ -451,20 +484,6 @@ impl HeaderVerifier {
                     actual_target_hash,
                 ))?
         };
-        if att.data.source_number != target_snap.vote_data.target_number
-            || att.data.source_hash != target_snap.vote_data.target_hash
-        {
-            return Err(ParliaConsensusError::InvalidAttestation(format!(
-                "attestation source ({}, {:?}) != target snapshot justified ({}, {:?})",
-                att.data.source_number,
-                att.data.source_hash,
-                target_snap.vote_data.target_number,
-                target_snap.vote_data.target_hash
-            )));
-        }
-
-        // Verify quorum and BLS aggregate signature against `target_hdr.parent_hash`'s active validator set
-        // (matching `go-bsc` `verifyVoteAttestation` & `distributeFinalityReward`).
         let voter_snap = if target_hdr.number == 0 {
             target_snap
         } else {
@@ -480,6 +499,19 @@ impl HeaderVerifier {
     pub fn validate_block_body_bsc(&self, block: &Block) -> Result<(), ParliaConsensusError> {
         let spec = self.parlia.chain_spec();
         let header = &block.header;
+        let is_cancun = spec.is_cancun_active_at_timestamp(header.number, header.timestamp);
+        if !is_cancun && block.body.withdrawals.is_some() {
+            return Err(ParliaConsensusError::InvalidWithdrawalsRoot {
+                expected: None,
+                actual: header.withdrawals_root,
+            });
+        }
+        if is_cancun && block.body.withdrawals.is_none() {
+            return Err(ParliaConsensusError::InvalidWithdrawalsRoot {
+                expected: Some(EMPTY_WITHDRAWALS_HASH),
+                actual: header.withdrawals_root,
+            });
+        }
         if let Some(withdrawals) = &block.body.withdrawals
             && !withdrawals.is_empty()
         {
@@ -557,5 +589,41 @@ mod tests {
             verifier.validate_header_fields(&child_lorentz, &parent_lorentz, false),
             Err(ParliaConsensusError::InvalidGasLimit { .. })
         ));
+    }
+
+    #[test]
+    fn test_validate_block_body_bsc_withdrawals_fork_gating() {
+        let spec = Arc::new(crate::chainspec::bsc::bsc_mainnet());
+        let verifier = HeaderVerifier::new(Parlia::new(spec));
+
+        let pre_cancun_hdr = BlockHeader {
+            number: 1_000,
+            timestamp: 1_600_000_000,
+            ..Default::default()
+        };
+        let pre_with_withdrawals = Block::new(
+            pre_cancun_hdr,
+            ethrex_common::types::BlockBody {
+                transactions: vec![],
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            },
+        );
+        assert!(verifier.validate_block_body_bsc(&pre_with_withdrawals).is_err());
+
+        let post_cancun_hdr = BlockHeader {
+            number: 47_000_000,
+            timestamp: 1_743_000_000,
+            ..Default::default()
+        };
+        let post_missing_withdrawals = Block::new(
+            post_cancun_hdr,
+            ethrex_common::types::BlockBody {
+                transactions: vec![],
+                ommers: vec![],
+                withdrawals: None,
+            },
+        );
+        assert!(verifier.validate_block_body_bsc(&post_missing_withdrawals).is_err());
     }
 }

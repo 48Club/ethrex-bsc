@@ -330,22 +330,32 @@ impl BscChainSpec {
         // produces the exact same optional header fields as BSC's genesis header rules,
         // then restore the full runtime `ChainConfig` immediately afterward.
         let mut block0_genesis = self.genesis.clone();
+        if self.genesis_header.withdrawals_root.is_some()
+            && block0_genesis.config.shanghai_time.is_none()
+        {
+            block0_genesis.config.shanghai_time = Some(0);
+        }
         if self.genesis_header.withdrawals_root.is_none() {
             block0_genesis.config.shanghai_time = None;
         }
-        if self.genesis_header.parent_beacon_block_root.is_none() {
+        if self.genesis_header.parent_beacon_block_root.is_none()
+            && self.genesis_header.excess_blob_gas.is_none()
+        {
             block0_genesis.config.cancun_time = None;
         }
         if self.genesis_header.requests_hash.is_none() {
             block0_genesis.config.prague_time = None;
         }
-        debug_assert_eq!(
-            block0_genesis.get_block().header.hash(),
-            self.genesis_hash,
-            "ethrex Store genesis block hash must match BscChainSpec::genesis_hash"
-        );
-
-        store.add_initial_state(block0_genesis).await?;
+        store.add_initial_state(block0_genesis.clone()).await?;
+        if block0_genesis.get_block().header.hash() != self.genesis_hash {
+            // Preserve exact BSC genesis header (e.g. Cancun active at genesis without Bohr
+            // `parent_beacon_block_root`) when `ethrex-common`'s `Genesis::get_block_header`
+            // derives a slightly different header layout.
+            store.add_block_headers(vec![self.genesis_header.clone()]).await?;
+            store
+                .forkchoice_update(Vec::new(), 0, self.genesis_hash, Some(0), Some(0))
+                .await?;
+        }
         store.set_chain_config(&self.genesis.config).await?;
         store.set_block_total_difficulty(self.genesis_hash, self.genesis_header.difficulty)?;
         if store.get_latest_block_number()? == 0
@@ -445,11 +455,16 @@ impl BscChainSpec {
                 },
             );
         }
-        // PaymentLaneConfig (0x2007): `PUSH1 32, PUSH0, RETURN` -> returns `uint256(0)` (`ratio = 0`).
+        // PaymentLaneConfig (0x2007):
+        // - `getPaymentLaneRatio()` (calldatasize == 4) -> `uint256(0)` (32 bytes)
+        // - `getPaymentContracts(uint256,uint256)` (calldatasize == 68) -> `([], 0)` (96 bytes: offset 0x40, total 0, len 0)
         alloc.insert(
             crate::system_contracts::PAYMENT_LANE_CONTRACT,
             GenesisAccount {
-                code: Bytes::from_static(&[0x60, 0x20, 0x5f, 0xf3]),
+                code: Bytes::from_static(&[
+                    0x36, 0x60, 0x04, 0x14, 0x60, 0x0f, 0x57, 0x60, 0x40, 0x5f, 0x52, 0x60, 0x60,
+                    0x5f, 0xf3, 0x5b, 0x60, 0x20, 0x5f, 0xf3,
+                ]),
                 storage: BTreeMap::new(),
                 balance: U256::zero(),
                 nonce: 1,

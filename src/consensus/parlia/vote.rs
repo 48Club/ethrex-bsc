@@ -313,9 +313,10 @@ impl VoteAttestation {
         &self,
         ordered_vote_addrs: &[VoteAddress],
     ) -> Result<(), ParliaConsensusError> {
-        if !self.extra.is_empty() {
+        const MAX_ATTESTATION_EXTRA_LEN: usize = 256;
+        if self.extra.len() > MAX_ATTESTATION_EXTRA_LEN {
             return Err(ParliaConsensusError::InvalidAttestation(format!(
-                "non-empty VoteAttestation.extra ({} bytes)",
+                "VoteAttestation.extra ({} bytes) exceeds max {MAX_ATTESTATION_EXTRA_LEN}",
                 self.extra.len()
             )));
         }

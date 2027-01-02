@@ -384,7 +384,10 @@ fn _assert_token_info_type_used(_: Option<TokenInfo>) {}
 
 /// Returns `null` for `eth_getUncleByBlockNumberAndIndex` / `eth_getUncleByBlockHashAndIndex`
 /// after validating parameters (PoSA BSC blocks never carry ommers).
-pub fn handle_get_uncle_null_raw(req: &RpcRequest) -> Result<Bytes, RpcErr> {
+pub fn handle_get_uncle_null_raw(
+    req: &RpcRequest,
+    store: &ethrex_storage::Store,
+) -> Result<Bytes, RpcErr> {
     let params = req
         .params
         .as_ref()
@@ -397,21 +400,26 @@ pub fn handle_get_uncle_null_raw(req: &RpcRequest) -> Result<Bytes, RpcErr> {
     }
     if req.method == "eth_getUncleByBlockHashAndIndex" {
         let _ = super::parlia::parse_hash_param(req, 0)?;
-    } else {
-        validate_block_number_or_tag_param(params[0].get())?;
+    } else if let Some(block_num) = validate_block_number_or_tag_param(params[0].get())? {
+        let earliest = store.get_earliest_block_number_sync().unwrap_or(0);
+        if block_num < earliest {
+            return Err(RpcErr::PrunedHistoryUnavailable(format!(
+                "block {block_num} is before earliest retained block {earliest}"
+            )));
+        }
     }
     validate_hex_u64_param(params[1].get(), "uncle index")?;
     Ok(Bytes::from_static(b"null"))
 }
 
-fn validate_block_number_or_tag_param(raw_json: &str) -> Result<(), RpcErr> {
+fn validate_block_number_or_tag_param(raw_json: &str) -> Result<Option<u64>, RpcErr> {
     let s: String =
         serde_json::from_str(raw_json).map_err(|e| RpcErr::BadParams(e.to_string()))?;
     if matches!(
         s.as_str(),
         "earliest" | "finalized" | "safe" | "latest" | "pending"
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let hex_s = s
         .strip_prefix("0x")
@@ -421,7 +429,7 @@ fn validate_block_number_or_tag_param(raw_json: &str) -> Result<(), RpcErr> {
         return Err(RpcErr::BadParams(format!("invalid hex block number: {s}")));
     }
     u64::from_str_radix(hex_s, 16)
-        .map(|_| ())
+        .map(Some)
         .map_err(|e| RpcErr::BadParams(format!("invalid hex block number: {e}")))
 }
 
@@ -732,7 +740,9 @@ pub fn build_eth_config_at(chain_spec: &BscChainSpec, head_timestamp: u64) -> Va
         }
 
         let blob_schedule = if spec >= BscHardfork::Cancun {
-            let bs = chain_spec.genesis.config.blob_schedule.cancun;
+            let bs = chain_spec
+                .blob_params_at(u64::MAX, ts)
+                .unwrap_or(chain_spec.genesis.config.blob_schedule.cancun);
             json!({
                 "baseFeeUpdateFraction": bs.base_fee_update_fraction,
                 "max": bs.max,
@@ -883,5 +893,33 @@ mod tests {
         assert!(local_cfg["current"].is_null());
         assert!(local_cfg["next"].is_null());
         assert!(local_cfg["last"].is_null());
+    }
+
+    #[tokio::test]
+    async fn handle_get_uncle_null_raw_rejects_pruned_block_number() {
+        let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        store.update_earliest_block_number(100).await.unwrap();
+
+        let pruned_req: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_getUncleByBlockNumberAndIndex",
+            "params": ["0x10", "0x0"]
+        }))
+        .unwrap();
+        let err = handle_get_uncle_null_raw(&pruned_req, &store).unwrap_err();
+        assert!(matches!(err, RpcErr::PrunedHistoryUnavailable(_)));
+
+        let ok_req: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_getUncleByBlockNumberAndIndex",
+            "params": ["0x64", "0x0"]
+        }))
+        .unwrap();
+        assert_eq!(
+            handle_get_uncle_null_raw(&ok_req, &store).unwrap(),
+            Bytes::from_static(b"null")
+        );
     }
 }

@@ -253,11 +253,15 @@ impl DbSnapshotProvider {
             }
         }
 
-        if let Some(att) = self
-            .parlia
-            .get_vote_attestation_from_header(switch_hdr, snap.epoch_num)?
-        {
-            snap.vote_data = att.data;
+        // Replay `VoteAttestation`s oldest-to-newest across `[oldest..=switch_hdr]` so both
+        // `target` (justified) and `source` (finalized) match `go-bsc` even when `switch_hdr`
+        // omits an attestation or carries a non-consecutive BEP-590 Fermi gap vote.
+        for h in headers_desc[switch_pos..].iter().rev() {
+            let h_epoch = self.epoch_length_at(h.number, h.timestamp);
+            let h_fermi = spec.is_fermi_active_at_timestamp(h.number, h.timestamp);
+            if let Some(att) = self.parlia.get_vote_attestation_from_header(h, h_epoch)? {
+                snap.apply_attestation(&att, h.parent_hash, h.number, h_fermi);
+            }
         }
 
         self.insert(snap.clone());

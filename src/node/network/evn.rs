@@ -153,8 +153,20 @@ impl BscPeerRegistry {
             .is_none_or(|p| !p.peer_disables_tx_broadcast)
     }
 
+    pub fn peer_bsc_version(&self, peer_id: &H256) -> Option<u8> {
+        self.peers
+            .read()
+            .get(peer_id)
+            .and_then(|p| p.negotiated_bsc_version)
+    }
+
     /// Checks and updates the per-peer 30-second sliding vote rate limit. Returns `true` if allowed.
+    /// Holds `peers.read()` across insertion so disconnected peers never resurrect leaked entries.
     pub fn check_vote_rate_limit(&self, peer_id: H256, incoming_count: usize) -> bool {
+        let peers = self.peers.read();
+        if !peers.contains_key(&peer_id) {
+            return false;
+        }
         let now = Instant::now();
         let mut guard = self.vote_rates.lock();
         let entry = guard.entry(peer_id).or_insert(VoteRateWindow {
@@ -173,8 +185,13 @@ impl BscPeerRegistry {
     }
 
     /// Marks `vote_hashes` as already known by `peer_id` so they are never echoed back to it.
+    /// Holds `peers.read()` across insertion so disconnected peers never resurrect leaked entries.
     pub fn mark_known_votes(&self, peer_id: H256, vote_hashes: &[H256]) {
         if vote_hashes.is_empty() {
+            return;
+        }
+        let peers = self.peers.read();
+        if !peers.contains_key(&peer_id) {
             return;
         }
         let mut guard = self.known_votes.lock();
@@ -272,13 +289,19 @@ impl BscPeerRegistry {
         }
     }
 
-    /// Completes a pending `bsc/2` `GetBlocksByRange` request if `(peer_id, request_id)` matches.
-    pub fn fulfill_range_response(&self, peer_id: H256, request_id: u64, blocks: Vec<Block>) -> bool {
+    /// Completes a pending `bsc/2` `GetBlocksByRange` request if `(peer_id, request_id)` matches,
+    /// returning `Err(blocks)` by value when unmatched (avoiding a 64-block deep clone).
+    pub fn fulfill_range_response(
+        &self,
+        peer_id: H256,
+        request_id: u64,
+        blocks: Vec<Block>,
+    ) -> Result<(), Vec<Block>> {
         if let Some(tx) = self.pending_range_reqs.lock().remove(&(peer_id, request_id)) {
             let _ = tx.send(blocks);
-            true
+            Ok(())
         } else {
-            false
+            Err(blocks)
         }
     }
 

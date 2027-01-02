@@ -133,6 +133,10 @@ impl BscGasPriceOracle {
         }
 
         let _fetch_guard = self.fetch_lock.lock().await;
+        // Re-read head after acquiring `fetch_lock` so a concurrent Parlia micro-reorg never
+        // pairs the old `head_hash` cache key with the new fork's blocks.
+        let head = latest_header(&bsc_ctx.store)?;
+        let head_hash = head.hash();
         let last_price = {
             let guard = self.cache.read();
             if guard.last_head == head_hash {
@@ -147,12 +151,11 @@ impl BscGasPriceOracle {
         let ignore_price = self.cfg.ignore_price;
         let max_price = self.cfg.max_price;
         let threshold = self.cfg.oracle_threshold;
-        let head_number = head.number;
 
         let price = tokio::task::spawn_blocking(move || {
-            compute_suggested_tip_cap(
+            compute_suggested_tip_cap_from_hash(
                 &store,
-                head_number,
+                head_hash,
                 last_price,
                 default_price,
                 max_price,
@@ -207,16 +210,53 @@ pub fn compute_suggested_tip_cap(
     percentile: usize,
     sample_tx_threshold: usize,
 ) -> Result<U256, String> {
+    let Some(head_hash) = store
+        .get_canonical_block_hash_sync(head_number)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(last_price.max(default_price).min(max_price));
+    };
+    compute_suggested_tip_cap_from_hash(
+        store,
+        head_hash,
+        last_price,
+        default_price,
+        max_price,
+        ignore_price,
+        check_blocks,
+        percentile,
+        sample_tx_threshold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_suggested_tip_cap_from_hash(
+    store: &Store,
+    head_hash: ethereum_types::H256,
+    last_price: U256,
+    default_price: U256,
+    max_price: U256,
+    ignore_price: U256,
+    check_blocks: usize,
+    percentile: usize,
+    sample_tx_threshold: usize,
+) -> Result<U256, String> {
     let mut results: Vec<U256> = Vec::with_capacity(check_blocks * GPO_SAMPLE_NUMBER);
-    let mut number = head_number;
+    let mut cursor_hash = head_hash;
     let mut sent = 0usize;
     let mut target_blocks = check_blocks;
 
-    while sent < target_blocks && number > 0 {
-        let mut block_values =
-            get_block_values(store, number, GPO_SAMPLE_NUMBER, ignore_price)?;
+    while sent < target_blocks && !cursor_hash.is_zero() {
+        let Some((parent_hash, number, mut block_values)) =
+            get_block_values_by_hash(store, cursor_hash, GPO_SAMPLE_NUMBER, ignore_price)?
+        else {
+            break;
+        };
+        if number == 0 {
+            break;
+        }
         sent += 1;
-        number -= 1;
+        cursor_hash = parent_hash;
 
         let remaining_planned = target_blocks.saturating_sub(sent);
         if block_values.is_empty() {
@@ -242,32 +282,28 @@ pub fn compute_suggested_tip_cap(
     Ok(price)
 }
 
-/// Samples up to `limit` lowest effective-tip user transactions from canonical block `block_num`,
-/// ignoring tips below `ignore_under` and transactions sent by `header.coinbase` (which includes
-/// all Parlia `0`-gasPrice system transactions).
-fn get_block_values(
+/// Samples up to `limit` lowest effective-tip user transactions from block `hash`,
+/// returning `(parent_hash, block_number, tips)` so backward walks stay strictly on one fork.
+fn get_block_values_by_hash(
     store: &Store,
-    block_num: u64,
+    hash: ethereum_types::H256,
     limit: usize,
     ignore_under: U256,
-) -> Result<Vec<U256>, String> {
-    let Some(hash) = store
-        .get_canonical_block_hash_sync(block_num)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(Vec::new());
-    };
+) -> Result<Option<(ethereum_types::H256, u64, Vec<U256>)>, String> {
     let Some(header) = store
         .get_block_header_by_hash(hash)
         .map_err(|e| e.to_string())?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
+    if header.number == 0 {
+        return Ok(Some((header.parent_hash, 0, Vec::new())));
+    }
     let Some(body) = store
         .get_block_body_by_hash_sync(hash)
         .map_err(|e| e.to_string())?
     else {
-        return Ok(Vec::new());
+        return Ok(Some((header.parent_hash, header.number, Vec::new())));
     };
 
     let base_fee = U256::from(header.base_fee_per_gas.unwrap_or(0));
@@ -292,7 +328,7 @@ fn get_block_values(
             }
         }
     }
-    Ok(prices)
+    Ok(Some((header.parent_hash, header.number, prices)))
 }
 
 /// Computes `tx.EffectiveGasTip(baseFee)`: returns `None` when `gas_fee_cap < base_fee`
@@ -304,4 +340,42 @@ fn effective_gas_tip(tx: &Transaction, base_fee: U256) -> Option<U256> {
         return None;
     }
     Some(tx.gas_tip_cap().min(fee_cap - base_fee))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::{Block, BlockBody};
+    use ethrex_storage::EngineType;
+
+    #[tokio::test]
+    async fn empty_blocks_clamp_to_default_floor_price() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let hdr = BlockHeader {
+            number: 0,
+            timestamp: 100,
+            ..Default::default()
+        };
+        let hash = hdr.hash();
+        store
+            .add_block(Block::new(hdr, BlockBody::default()))
+            .await
+            .unwrap();
+
+        let default_price = U256::from(DEFAULT_BSC_MIN_GAS_PRICE_WEI);
+        let max_price = U256::from(DEFAULT_GPO_MAX_PRICE_WEI);
+        let price = compute_suggested_tip_cap_from_hash(
+            &store,
+            hash,
+            U256::zero(),
+            default_price,
+            max_price,
+            U256::from(DEFAULT_GPO_IGNORE_PRICE_WEI),
+            DEFAULT_GPO_BLOCKS,
+            DEFAULT_GPO_PERCENTILE,
+            DEFAULT_GPO_ORACLE_THRESHOLD,
+        )
+        .unwrap();
+        assert_eq!(price, default_price);
+    }
 }

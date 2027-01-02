@@ -28,6 +28,7 @@ use self::{
 pub struct BscRpcHandler {
     ctx: BscNodeContext,
     cas20_cache: Arc<Cas20InfoCache>,
+    cas20_semaphore: Arc<tokio::sync::Semaphore>,
     gpo: Arc<BscGasPriceOracle>,
     ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
     cors_domains: Option<Vec<String>>,
@@ -56,6 +57,7 @@ impl BscRpcHandler {
         Self {
             ctx,
             cas20_cache: Arc::new(Cas20InfoCache::new()),
+            cas20_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
             ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
             cors_domains,
@@ -78,16 +80,9 @@ impl CustomRpcHandler for BscRpcHandler {
         _api_ctx: &RpcApiContext,
     ) -> Option<Result<Bytes, RpcErr>> {
         match req.method.as_str() {
-            "eth_getCAS20TokenInfo" => Some(handle_get_cas20_token_info_raw(
-                req,
-                &self.ctx,
-                &self.cas20_cache,
-            )),
-            "eth_getCAS20TokenInfoBatch" => Some(handle_get_cas20_token_info_batch_raw(
-                req,
-                &self.ctx,
-                &self.cas20_cache,
-            )),
+            "eth_callBundle" => Some(Err(RpcErr::MethodNotFound(
+                "eth_callBundle".to_string(),
+            ))),
             "eth_health" => {
                 if let Some(params) = req.params.as_deref()
                     && !params.is_empty()
@@ -127,7 +122,7 @@ impl CustomRpcHandler for BscRpcHandler {
                 Some(Ok(out))
             }
             "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
-                Some(handle_get_uncle_null_raw(req))
+                Some(handle_get_uncle_null_raw(req, &self.ctx.store))
             }
             _ => None,
         }
@@ -141,6 +136,9 @@ impl CustomRpcHandler for BscRpcHandler {
         matches!(
             method,
             "eth_mining"
+                | "eth_syncing"
+                | "eth_getCAS20TokenInfo"
+                | "eth_getCAS20TokenInfoBatch"
                 | "eth_coinbase"
                 | "eth_etherbase"
                 | "eth_gasPrice"
@@ -165,6 +163,75 @@ impl CustomRpcHandler for BscRpcHandler {
                 return Some(miner::handle_miner_rpc(req, &self.ctx));
             }
             match req.method.as_str() {
+                "eth_syncing" => {
+                    if let Some(params) = req.params.as_deref()
+                        && !params.is_empty()
+                    {
+                        return Some(Err(RpcErr::BadParams(format!(
+                            "Expected no params and {} were provided",
+                            params.len()
+                        ))));
+                    }
+                    let local_head = self.ctx.store.get_latest_block_number().unwrap_or(0);
+                    let snap_active = self.ctx.store.is_snap_sync_active()
+                        || api_ctx
+                            .syncer
+                            .as_ref()
+                            .is_some_and(|s| s.is_snap_enabled());
+                    let state_ok = self
+                        .ctx
+                        .store
+                        .try_get_latest_block_header()
+                        .ok()
+                        .and_then(|h| self.ctx.store.has_state_root_memoized(h.state_root).ok())
+                        .unwrap_or(false);
+                    let highest_peer = self.ctx.highest_peer_block();
+                    if !snap_active
+                        && state_ok
+                        && (highest_peer == 0 || local_head.saturating_add(8) >= highest_peer)
+                    {
+                        return Some(Ok(Value::Bool(false)));
+                    }
+                    let starting = self
+                        .ctx
+                        .store
+                        .get_earliest_block_number_sync()
+                        .unwrap_or(0);
+                    let highest = highest_peer.max(local_head);
+                    return Some(Ok(json!({
+                        "startingBlock": format!("{starting:#x}"),
+                        "currentBlock": format!("{local_head:#x}"),
+                        "highestBlock": format!("{highest:#x}"),
+                    })));
+                }
+                "eth_getCAS20TokenInfo" | "eth_getCAS20TokenInfoBatch" => {
+                    let permit = match self.cas20_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Some(Err(RpcErr::Internal(
+                                "RPC cache build queue closed".to_string(),
+                            )));
+                        }
+                    };
+                    let req_owned = req.clone();
+                    let ctx = self.ctx.clone();
+                    let cache = self.cas20_cache.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        if req_owned.method == "eth_getCAS20TokenInfo" {
+                            handle_get_cas20_token_info_raw(&req_owned, &ctx, &cache)
+                        } else {
+                            handle_get_cas20_token_info_batch_raw(&req_owned, &ctx, &cache)
+                        }
+                    })
+                    .await;
+                    return Some(match res {
+                        Ok(Ok(bytes)) => serde_json::from_slice(&bytes)
+                            .map_err(|e| RpcErr::Internal(e.to_string())),
+                        Ok(Err(err)) => Err(err),
+                        Err(e) => Err(RpcErr::Internal(format!("CAS20 task join error: {e}"))),
+                    });
+                }
                 "eth_gasPrice" => {
                     if let Some(params) = req.params.as_deref()
                         && !params.is_empty()

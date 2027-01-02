@@ -31,8 +31,8 @@ pub const MAX_RATIO: u64 = 1_000;
 pub const PAGE_SIZE: u64 = 128;
 /// Hard ceiling on total listed payment contracts.
 pub const MAX_LISTED_CONTRACTS: u64 = 1_024;
-/// Read-only gas budget for each `0x2007` getter call.
-pub const GETTER_GAS_LIMIT: u64 = 5_000_000;
+/// Read-only gas budget for each `0x2007` getter call (matches `go-bsc` `getterGasLimit = 50_000_000`).
+pub const GETTER_GAS_LIMIT: u64 = 50_000_000;
 
 const PAYMENT_LANE_ABI_JSON: &str = r#"[
   {
@@ -245,75 +245,74 @@ pub fn load_meta(
 
     let mut listed = HashSet::new();
     let contracts_fn = &PAYMENT_LANE_ABI.functions["getPaymentContracts"][0];
-    if ratio > 0 {
-        let mut expected_total: Option<u64> = None;
-        let mut offset = 0u64;
-        loop {
-            let page_data: Bytes = contracts_fn
-                .abi_encode_input(&[
-                    DynSolValue::Uint(AlloyU256::from(offset), 256),
-                    DynSolValue::Uint(AlloyU256::from(PAGE_SIZE), 256),
-                ])
-                .map_err(|e| LaneError::CorruptConfig(format!("encode getPaymentContracts: {e}")))?
-                .into();
-            let ret = access.call_payment_lane_getter(page_data)?;
-            let out = contracts_fn
-                .abi_decode_output(&ret)
-                .map_err(|e| LaneError::CorruptConfig(format!("getPaymentContracts decode: {e}")))?;
-            if out.len() != 2 {
-                return Err(LaneError::CorruptConfig(
-                    "getPaymentContracts output arity != 2".into(),
-                ));
+    // Always validate `getPaymentContracts` pagination even when `ratio == 0` (matching `go-bsc`).
+    let mut expected_total: Option<u64> = None;
+    let mut offset = 0u64;
+    loop {
+        let page_data: Bytes = contracts_fn
+            .abi_encode_input(&[
+                DynSolValue::Uint(AlloyU256::from(offset), 256),
+                DynSolValue::Uint(AlloyU256::from(PAGE_SIZE), 256),
+            ])
+            .map_err(|e| LaneError::CorruptConfig(format!("encode getPaymentContracts: {e}")))?
+            .into();
+        let ret = access.call_payment_lane_getter(page_data)?;
+        let out = contracts_fn
+            .abi_decode_output(&ret)
+            .map_err(|e| LaneError::CorruptConfig(format!("getPaymentContracts decode: {e}")))?;
+        if out.len() != 2 {
+            return Err(LaneError::CorruptConfig(
+                "getPaymentContracts output arity != 2".into(),
+            ));
+        }
+        let (DynSolValue::Array(items), DynSolValue::Uint(raw_total, _)) = (&out[0], &out[1])
+        else {
+            return Err(LaneError::CorruptConfig(
+                "getPaymentContracts output types mismatch".into(),
+            ));
+        };
+        let total = u64::try_from(*raw_total).map_err(|_| {
+            LaneError::CorruptConfig(format!("totalLength overflows u64: {raw_total}"))
+        })?;
+        if total > MAX_LISTED_CONTRACTS {
+            return Err(LaneError::CorruptConfig(format!(
+                "payment contract count {total} exceeds {MAX_LISTED_CONTRACTS}"
+            )));
+        }
+        if let Some(prev) = expected_total {
+            if prev != total {
+                return Err(LaneError::CorruptConfig(format!(
+                    "totalLength changed mid-walk: {prev} -> {total}"
+                )));
             }
-            let (DynSolValue::Array(items), DynSolValue::Uint(raw_total, _)) = (&out[0], &out[1])
-            else {
+        } else {
+            expected_total = Some(total);
+        }
+        if total == 0 {
+            break;
+        }
+        let page_len = items.len() as u64;
+        if page_len == 0 || page_len > PAGE_SIZE || offset.saturating_add(page_len) > total {
+            return Err(LaneError::CorruptConfig(format!(
+                "invalid payment contract page len={page_len} at offset={offset} total={total}"
+            )));
+        }
+        for item in items {
+            let DynSolValue::Address(addr) = item else {
                 return Err(LaneError::CorruptConfig(
-                    "getPaymentContracts output types mismatch".into(),
+                    "non-address in paymentContracts array".into(),
                 ));
             };
-            let total = u64::try_from(*raw_total).map_err(|_| {
-                LaneError::CorruptConfig(format!("totalLength overflows u64: {raw_total}"))
-            })?;
-            if total > MAX_LISTED_CONTRACTS {
+            let h160 = Address::from_slice(addr.as_slice());
+            if !listed.insert(h160) {
                 return Err(LaneError::CorruptConfig(format!(
-                    "payment contract count {total} exceeds {MAX_LISTED_CONTRACTS}"
+                    "duplicate payment contract {h160:?}"
                 )));
             }
-            if let Some(prev) = expected_total {
-                if prev != total {
-                    return Err(LaneError::CorruptConfig(format!(
-                        "totalLength changed mid-walk: {prev} -> {total}"
-                    )));
-                }
-            } else {
-                expected_total = Some(total);
-            }
-            if total == 0 {
-                break;
-            }
-            let page_len = items.len() as u64;
-            if page_len == 0 || page_len > PAGE_SIZE || offset.saturating_add(page_len) > total {
-                return Err(LaneError::CorruptConfig(format!(
-                    "invalid payment contract page len={page_len} at offset={offset} total={total}"
-                )));
-            }
-            for item in items {
-                let DynSolValue::Address(addr) = item else {
-                    return Err(LaneError::CorruptConfig(
-                        "non-address in paymentContracts array".into(),
-                    ));
-                };
-                let h160 = Address::from_slice(addr.as_slice());
-                if !listed.insert(h160) {
-                    return Err(LaneError::CorruptConfig(format!(
-                        "duplicate payment contract {h160:?}"
-                    )));
-                }
-            }
-            offset += page_len;
-            if offset == total {
-                break;
-            }
+        }
+        offset += page_len;
+        if offset == total {
+            break;
         }
     }
 
@@ -517,5 +516,29 @@ mod tests {
         assert!(lane.verify(96_000_000).is_ok());
         // Total block gas 96_000_001 + 4M idle > 100M -> rejected
         assert!(lane.verify(96_000_001).is_err());
+    }
+
+    #[test]
+    fn test_payment_lane_resolve_preserves_call_failed_vs_corrupt_config() {
+        struct FailingGetter;
+        impl LaneParentState for FailingGetter {
+            fn call_payment_lane_getter(&mut self, _calldata: Bytes) -> Result<Bytes, LaneError> {
+                Err(LaneError::CallFailed("transient".into()))
+            }
+        }
+        struct CorruptGetter;
+        impl LaneParentState for CorruptGetter {
+            fn call_payment_lane_getter(&mut self, _calldata: Bytes) -> Result<Bytes, LaneError> {
+                Ok(Bytes::from_static(&[0x01, 0x02]))
+            }
+        }
+
+        let err_call = LaneState::resolve(&mut FailingGetter, H256::repeat_byte(0x01), 100_000)
+            .unwrap_err();
+        assert!(matches!(err_call, LaneError::CallFailed(_)));
+
+        let err_corrupt = LaneState::resolve(&mut CorruptGetter, H256::repeat_byte(0x02), 100_000)
+            .unwrap_err();
+        assert!(matches!(err_corrupt, LaneError::CorruptConfig(_)));
     }
 }

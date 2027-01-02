@@ -129,7 +129,11 @@ impl VotePool {
             return VoteInsertOutcome::BufferedFuture;
         }
 
-        Self::insert_into_cur_locked(&mut guard, vote)
+        let outcome = Self::insert_into_cur_locked(&mut guard, vote);
+        if !matches!(outcome, VoteInsertOutcome::Inserted) {
+            guard.seen_hashes.remove(&vote_hash);
+        }
+        outcome
     }
 
     fn insert_into_cur_locked(
@@ -191,7 +195,13 @@ impl VotePool {
             if let Some(votes) = guard.future_votes.remove(&h) {
                 guard.total_votes = guard.total_votes.saturating_sub(votes.len());
                 for vote in votes {
-                    let _ = Self::insert_into_cur_locked(&mut guard, vote);
+                    let vh = vote.hash();
+                    if !matches!(
+                        Self::insert_into_cur_locked(&mut guard, vote),
+                        VoteInsertOutcome::Inserted
+                    ) {
+                        guard.seen_hashes.remove(&vh);
+                    }
                 }
             }
         }
@@ -346,5 +356,33 @@ mod tests {
             pool.verify_and_insert(s0.sign_vote(conflicting), 100).unwrap(),
             VoteInsertOutcome::Equivocation
         );
+    }
+
+    #[test]
+    fn test_fetch_votes_by_block_hash_isolates_conflicting_target_numbers() {
+        let s0 = BlsSigner::from_seed(&[0x11; 32]).unwrap();
+        let s1 = BlsSigner::from_seed(&[0x12; 32]).unwrap();
+        let target_hash = H256::repeat_byte(0x42);
+
+        let pool = VotePool::new();
+        let v0 = s0.sign_vote(VoteData {
+            source_number: 99,
+            source_hash: H256::repeat_byte(0x09),
+            target_number: 100,
+            target_hash,
+        });
+        let v1 = s1.sign_vote(VoteData {
+            source_number: 99,
+            source_hash: H256::repeat_byte(0x09),
+            target_number: 101,
+            target_hash,
+        });
+
+        assert_eq!(pool.verify_and_insert(v0, 100).unwrap(), VoteInsertOutcome::Inserted);
+        assert_eq!(pool.verify_and_insert(v1, 100).unwrap(), VoteInsertOutcome::BufferedFuture);
+        pool.on_new_head(101, 64);
+
+        assert_eq!(pool.fetch_votes(100, target_hash).len(), 1);
+        assert_eq!(pool.fetch_votes(101, target_hash).len(), 1);
     }
 }

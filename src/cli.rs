@@ -577,8 +577,24 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
                 cfg.p2p_enabled,
                 cfg.mining_enabled,
             );
-            tokio::signal::ctrl_c().await?;
-            tracing::info!("[ethrex_bsc] received Ctrl-C, shutting down gracefully...");
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("[ethrex_bsc] received SIGINT, shutting down gracefully...");
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!("[ethrex_bsc] received SIGTERM, shutting down gracefully...");
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await?;
+                tracing::info!("[ethrex_bsc] received Ctrl-C, shutting down gracefully...");
+            }
             node.shutdown().await;
             Ok(())
         }

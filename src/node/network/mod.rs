@@ -38,12 +38,18 @@ use self::{
 /// Default BSC P2P TCP/UDP discovery & RLPx port (`30311` in `go-bsc` and `reth-bsc`).
 pub const DEFAULT_BSC_P2P_PORT: u16 = 30_311;
 
+/// Maximum concurrent `GetBlocksByRange` disk-serving tasks across all peers.
+const MAX_CONCURRENT_RANGE_SERVES: usize = 16;
+/// `go-bsc` `softResponseLimit` (`8 MiB`) keeping `BlocksByRangePacket` safely under `10 MiB`.
+const SOFT_RANGE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// [`P2PChainHooks`] wired into `ethrex_p2p::network::P2PContext` for BNB Smart Chain.
 #[derive(Debug, Clone)]
 pub struct BscP2PHooks {
     ctx: BscNodeContext,
     peers: Arc<BscPeerRegistry>,
     importer: BscBlockImporter,
+    range_serve_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl BscP2PHooks {
@@ -56,6 +62,7 @@ impl BscP2PHooks {
             ctx,
             peers,
             importer,
+            range_serve_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RANGE_SERVES)),
         }
     }
 
@@ -68,11 +75,13 @@ impl BscP2PHooks {
     }
 
     async fn collect_blocks_by_range(&self, req: &GetBlocksByRangePacket) -> Vec<Block> {
+        use ethrex_rlp::encode::RLPEncode;
         let count = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT) as usize;
         if count == 0 {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(count);
+        let mut total_bytes = 0usize;
 
         if !req.start_block_hash.is_zero() {
             let mut cursor = req.start_block_hash;
@@ -82,6 +91,11 @@ impl BscP2PHooks {
                 };
                 let parent = block.header.parent_hash;
                 let num = block.header.number;
+                let approx_size = block.length();
+                if !out.is_empty() && total_bytes.saturating_add(approx_size) > SOFT_RANGE_RESPONSE_BYTES {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(approx_size);
                 out.push(block);
                 if num == 0 {
                     break;
@@ -98,6 +112,11 @@ impl BscP2PHooks {
                 let Some(block) = self.ctx.store.get_block_by_hash(hash).await.ok().flatten() else {
                     break;
                 };
+                let approx_size = block.length();
+                if !out.is_empty() && total_bytes.saturating_add(approx_size) > SOFT_RANGE_RESPONSE_BYTES {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(approx_size);
                 out.push(block);
                 if height == 0 {
                     break;
@@ -203,17 +222,40 @@ impl P2PChainHooks for BscP2PHooks {
                 );
             }
             DecodedBscPacket::Votes(pkt) => {
-                if pkt.votes.is_empty() {
+                use crate::consensus::parlia::SnapshotProvider as _;
+                if pkt.votes.is_empty() || self.ctx.store.is_snap_sync_active() {
                     return;
                 }
                 let head_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
-                // Filter out historical vote dumps on initial peer connect and cap per-packet
-                // processing to 21 near-head votes (BSC active validator set size), offloading BLS
-                // pairing verification from the RLPx peer connection actor.
+                let head_hash = self
+                    .ctx
+                    .store
+                    .get_canonical_block_hash_sync(head_num)
+                    .ok()
+                    .flatten();
+                let active_voters: Option<std::collections::HashSet<_>> = head_hash
+                    .and_then(|h| self.ctx.snapshot_provider.snapshot(h).ok().flatten())
+                    .map(|snap| {
+                        snap.validators_map
+                            .values()
+                            .map(|info| info.vote_addr)
+                            .collect()
+                    });
+                // Filter out historical vote dumps, far-future votes, and non-validator BLS keys
+                // before expensive pairing verification and P2P relay.
+                let max_target =
+                    head_num.saturating_add(crate::consensus::parlia::FUTURE_VOTE_BLOCK_HORIZON);
                 let candidates: Vec<_> = pkt
                     .votes
                     .into_iter()
-                    .filter(|v| head_num == 0 || v.data.target_number.saturating_add(16) >= head_num)
+                    .filter(|v| {
+                        (head_num == 0
+                            || (v.data.target_number.saturating_add(16) >= head_num
+                                && v.data.target_number <= max_target))
+                            && active_voters
+                                .as_ref()
+                                .is_none_or(|set| set.contains(&v.vote_address))
+                    })
                     .take(21)
                     .collect();
                 if candidates.is_empty() {
@@ -263,11 +305,21 @@ impl P2PChainHooks for BscP2PHooks {
                 });
             }
             DecodedBscPacket::GetBlocksByRange(req) => {
+                if self.peers.peer_bsc_version(&peer_id) != Some(BSC_PROTO_V2 as u8) {
+                    return;
+                }
+                if req.count == 0 || req.count > MAX_REQUEST_RANGE_BLOCKS_COUNT {
+                    return;
+                }
                 let Some(mut conn) = connection else {
+                    return;
+                };
+                let Ok(permit) = self.range_serve_sem.clone().try_acquire_owned() else {
                     return;
                 };
                 let this = self.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let blocks = this.collect_blocks_by_range(&req).await;
                     let resp = BlocksByRangePacket {
                         request_id: req.request_id,
@@ -278,12 +330,14 @@ impl P2PChainHooks for BscP2PHooks {
                 });
             }
             DecodedBscPacket::BlocksByRange(resp) => {
-                if !self
-                    .peers
-                    .fulfill_range_response(peer_id, resp.request_id, resp.blocks.clone())
+                if self.peers.peer_bsc_version(&peer_id) != Some(BSC_PROTO_V2 as u8) {
+                    return;
+                }
+                if let Err(mut blocks) =
+                    self.peers
+                        .fulfill_range_response(peer_id, resp.request_id, resp.blocks)
                 {
                     // Unsolicited or timed-out range batch: import blocks in ascending order.
-                    let mut blocks = resp.blocks;
                     blocks.sort_by_key(|b| b.header.number);
                     for blk in blocks {
                         self.importer.enqueue_peer_block(peer_id, blk);

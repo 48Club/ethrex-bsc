@@ -24,19 +24,19 @@ pub const CHECKPOINT_INTERVAL: u64 = 1024;
 #[inline]
 pub fn next_epoch_length(
     mut epoch: u64,
-    child_number: u64,
+    next_block_number: u64,
     lorentz_active: bool,
     maxwell_active: bool,
 ) -> u64 {
     if epoch == DEFAULT_EPOCH_LENGTH
         && lorentz_active
-        && child_number.is_multiple_of(LORENTZ_EPOCH_LENGTH)
+        && next_block_number.is_multiple_of(LORENTZ_EPOCH_LENGTH)
     {
         epoch = LORENTZ_EPOCH_LENGTH;
     }
     if epoch == LORENTZ_EPOCH_LENGTH
         && maxwell_active
-        && child_number.is_multiple_of(MAXWELL_EPOCH_LENGTH)
+        && next_block_number.is_multiple_of(MAXWELL_EPOCH_LENGTH)
     {
         epoch = MAXWELL_EPOCH_LENGTH;
     }
@@ -276,6 +276,48 @@ impl Snapshot {
         self.vote_data.target_number
     }
 
+    /// Justified `(number, hash)` checkpoint matching `go-bsc` `GetJustifiedNumberAndHash`:
+    /// returns `(0, genesis_hash)` before the first attestation (`target_hash == 0x0`).
+    #[inline]
+    pub fn justified_number_and_hash(&self, genesis_hash: H256) -> (u64, H256) {
+        if self.vote_data.target_hash.is_zero() {
+            (0, genesis_hash)
+        } else {
+            (self.vote_data.target_number, self.vote_data.target_hash)
+        }
+    }
+
+    /// Updates `self.vote_data` matching `go-bsc` `Snapshot.updateAttestation`:
+    /// - Pre-Fermi: only applies when `target` is the direct parent of `child_number`.
+    /// - BEP-590 (Fermi+): when `self.vote_data` is already initialized and
+    ///   `source_number + 1 != target_number` (gap vote), advances ONLY `target` (justified),
+    ///   preserving `source` (finalized).
+    pub fn apply_attestation(
+        &mut self,
+        att: &VoteAttestation,
+        parent_hash: H256,
+        child_number: u64,
+        is_fermi: bool,
+    ) {
+        if !is_fermi
+            && (att.data.target_hash != parent_hash
+                || att.data.target_number.saturating_add(1) != child_number)
+        {
+            return;
+        }
+        if att.data.target_number <= self.vote_data.target_number {
+            return;
+        }
+        if !self.vote_data.target_hash.is_zero()
+            && att.data.source_number.saturating_add(1) != att.data.target_number
+        {
+            self.vote_data.target_number = att.data.target_number;
+            self.vote_data.target_hash = att.data.target_hash;
+        } else {
+            self.vote_data = att.data;
+        }
+    }
+
     /// Applies a single validated child block onto a cloned snapshot, returning the child snapshot.
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
@@ -293,9 +335,9 @@ impl Snapshot {
     ) -> Result<Self, ParliaConsensusError> {
         let mut snap = self.clone();
 
-        // Update epoch length at Lorentz (500) / Maxwell (1000) boundaries.
-        snap.epoch_num = next_epoch_length(snap.epoch_num, child_number, is_lorentz, is_maxwell);
-        snap.block_interval = block_interval_ms(is_lorentz, is_maxwell, is_fermi);
+        // Active epoch length for validating/switching on `child_number` is `parent_snap.epoch_num`
+        // (matching `go-bsc` `snapshot.go:349`: `epochLength := snap.EpochLength` saved first).
+        let epoch_length = snap.epoch_num;
 
         // Prune proposers outside the sliding `miner_history_check_len + 1` window.
         let window_len = snap.miner_history_check_len() + 1;
@@ -315,18 +357,50 @@ impl Snapshot {
         if snap.sign_recently(proposer) {
             return Err(ParliaConsensusError::RecentlySigned(proposer));
         }
+
+        // Apply BLS VoteAttestation (BEP-590 Fermi+ gap votes preserve finalized `source`).
+        if let Some(att) = attestation {
+            snap.apply_attestation(att, self.block_hash, child_number, is_fermi);
+        }
+
         snap.recent_proposers.insert(child_number, proposer);
+
+        // BEP-524 (Maxwell+): prune recent proposers at or below the newly finalized block height.
+        if is_maxwell {
+            let finalized = snap.get_finalized_number();
+            if finalized > 0 {
+                let finalized_keys: Vec<u64> = snap
+                    .recent_proposers
+                    .range(..=finalized)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in finalized_keys {
+                    snap.recent_proposers.remove(&k);
+                }
+            }
+        }
 
         if extra_data.len() >= EXTRA_VANITY_LEN {
             snap.recent_fork_hashes
                 .insert(child_number, hex::encode(&extra_data[28..32]));
         }
 
-        // Delayed epoch validator set switch when `child_number % epoch_num == miner_history_check_len()`.
+        snap.block_interval = block_interval_ms(is_lorentz, is_maxwell, is_fermi);
+
+        // Transition epoch length for `next_block_number = child_number + 1` when Lorentz/Maxwell
+        // is already active on `child_number` (matching `go-bsc` `snapshot.go:351-360`).
+        snap.epoch_num = next_epoch_length(
+            epoch_length,
+            child_number.saturating_add(1),
+            is_lorentz,
+            is_maxwell,
+        );
+
+        // Delayed epoch validator set switch when `child_number % epoch_length == miner_history_check_len()`.
         if let Some(mut transition) = epoch_transition {
             // BEP-404 (Bohr+): clear recents once per epoch when switching validator sets.
             if is_bohr {
-                let sentinel = u64::MAX - child_number / snap.epoch_num;
+                let sentinel = u64::MAX - child_number / epoch_length;
                 if !snap.recent_proposers.contains_key(&sentinel) {
                     snap.recent_proposers.clear();
                     snap.recent_proposers.insert(sentinel, Address::zero());
@@ -356,28 +430,6 @@ impl Snapshot {
                     .take(normal_count - new_limit)
                     .collect();
                 for k in to_remove {
-                    snap.recent_proposers.remove(&k);
-                }
-            }
-        }
-
-        // Apply BLS VoteAttestation (advances `vote_data` justified/finalized checkpoints).
-        if let Some(att) = attestation
-            && att.data.target_number > snap.vote_data.target_number
-        {
-            snap.vote_data = att.data;
-        }
-
-        // BEP-524 (Maxwell+): prune recent proposers at or below the newly finalized block height.
-        if is_maxwell {
-            let finalized = snap.get_finalized_number();
-            if finalized > 0 {
-                let finalized_keys: Vec<u64> = snap
-                    .recent_proposers
-                    .range(..=finalized)
-                    .map(|(&k, _)| k)
-                    .collect();
-                for k in finalized_keys {
                     snap.recent_proposers.remove(&k);
                 }
             }
@@ -458,5 +510,18 @@ mod tests {
         assert_eq!(next_epoch_length(500, 1000, true, true), 1000);
         // Local devnet where both Lorentz and Maxwell are active from genesis
         assert_eq!(next_epoch_length(200, 1000, true, true), 1000);
+    }
+
+    #[test]
+    fn test_justified_number_and_hash_returns_genesis_when_none() {
+        let genesis_hash = H256::repeat_byte(0x99);
+        let snap = Snapshot::new(
+            vec![Address::repeat_byte(0x01)],
+            0,
+            genesis_hash,
+            200,
+            None,
+        );
+        assert_eq!(snap.justified_number_and_hash(genesis_hash), (0, genesis_hash));
     }
 }

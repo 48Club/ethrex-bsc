@@ -268,7 +268,8 @@ impl BscNodeHandle {
         let cancel_token = CancellationToken::new();
         let tracker = TaskTracker::new();
         let peers = Arc::new(BscPeerRegistry::new());
-        let importer = BscBlockImporter::spawn(ctx.clone(), peers.clone(), cancel_token.clone());
+        let importer =
+            BscBlockImporter::spawn_tracked(ctx.clone(), peers.clone(), cancel_token.clone(), &tracker);
         let miner = cfg
             .miner_signer
             .clone()
@@ -397,7 +398,65 @@ impl BscNodeHandle {
             } else {
                 cfg.syncmode.clone()
             };
-        if !cfg.p2p_enabled || already_synced_db {
+        if already_synced_db
+            && !self
+                .ctx
+                .store
+                .is_snap_recovery_in_progress()
+                .unwrap_or(false)
+        {
+            let _ = self.ctx.store.recover_interrupted_deep_reorg();
+            if let Ok(latest_hdr) = self.ctx.store.try_get_latest_block_header()
+                && !self
+                    .ctx
+                    .store
+                    .can_extend_block_state(&latest_hdr)
+                    .unwrap_or(true)
+            {
+                let mut anc_num = latest_block_on_disk;
+                for _ in 0..256 {
+                    if anc_num == 0 {
+                        break;
+                    }
+                    anc_num -= 1;
+                    if let Ok(Some(anc_hdr)) = self.ctx.store.get_block_header(anc_num)
+                        && self
+                            .ctx
+                            .store
+                            .can_extend_block_state(&anc_hdr)
+                            .unwrap_or(false)
+                    {
+                        let store_clone = self.ctx.store.clone();
+                        let bc_clone = self.ctx.blockchain.clone();
+                        let start = anc_num + 1;
+                        let end = latest_block_on_disk;
+                        tracing::info!(
+                            "[bsc_node] replaying local blocks {start}..={end} to restore extendable head state"
+                        );
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for n in start..=end {
+                                if let Ok(Some(hdr)) = store_clone.get_block_header(n)
+                                    && let Ok(Some(body)) =
+                                        store_clone.get_block_body_by_hash_sync(hdr.hash())
+                                {
+                                    let _ = bc_clone
+                                        .add_block_pipeline(ethrex_common::types::Block::new(hdr, body), None);
+                                }
+                            }
+                        })
+                        .await;
+                        break;
+                    }
+                }
+            }
+        }
+        let head_extendable = self
+            .ctx
+            .store
+            .try_get_latest_block_header()
+            .ok()
+            .is_some_and(|h| self.ctx.store.can_extend_block_state(&h).unwrap_or(false));
+        if !cfg.p2p_enabled || (already_synced_db && head_extendable) {
             self.ctx.blockchain.set_synced();
         }
         let syncer = SyncManager::new(
@@ -560,7 +619,11 @@ impl BscNodeHandle {
         if cfg.mining_enabled
             && let Some(miner) = &self.miner
         {
-            miner.clone().spawn(self.cancel_token.clone());
+            let m = miner.clone();
+            let cancel = self.cancel_token.clone();
+            self.tracker.spawn(async move {
+                m.spawn_async(cancel).await;
+            });
         }
 
         Ok(())
@@ -570,10 +633,11 @@ impl BscNodeHandle {
         self.cancel_token.cancel();
         self.tracker.close();
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(5),
             self.tracker.wait(),
         )
         .await;
+        let _ = self.ctx.store.shutdown().await;
     }
 }
 

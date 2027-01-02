@@ -220,7 +220,16 @@ fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
 fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
     match tag {
         "latest" | "pending" => latest_canonical_hash(ctx),
-        "earliest" => Ok(ctx.chain_spec.genesis_hash()),
+        "earliest" => {
+            let earliest_num = ctx.store.get_earliest_block_number_sync().unwrap_or(0);
+            ctx.store
+                .get_canonical_block_hash_sync(earliest_num)
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    RpcErr::Internal(format!("missing earliest canonical block #{earliest_num}"))
+                })
+        }
         "safe" => {
             let head = latest_canonical_hash(ctx)?;
             let j = ctx

@@ -64,6 +64,11 @@ impl BscMiner {
         });
     }
 
+    /// Runs the turn-based PoSA mining loop directly inside the caller's tracked task.
+    pub async fn spawn_async(self, cancel: CancellationToken) {
+        self.run_loop(cancel).await;
+    }
+
     async fn run_loop(self, cancel: CancellationToken) {
         let mut poll = tokio::time::interval(Duration::from_millis(50));
         loop {
@@ -253,12 +258,37 @@ impl BscMiner {
 
         // Query epoch validator set & turn_length on parent state if `child_number % child_epoch == 0`.
         let (epoch_validators, epoch_turn_length) = if child_number.is_multiple_of(child_epoch) {
+            self.ctx.executor.apply_builtin_contract_upgrades(
+                &header,
+                &parent_header,
+                true,
+                &mut vm.db,
+                &NativeCrypto,
+            )?;
             let (vals, votes) = self.ctx.executor.query_validators_at_parent(
                 &parent_header,
                 &mut vm.db,
                 &NativeCrypto,
             )?;
-            let pairs: Vec<_> = vals.into_iter().zip(votes).collect();
+            let is_luban_transition = self
+                .ctx
+                .chain_spec
+                .is_luban_transition_at_block(child_number);
+            let mut pairs: Vec<_> = vals
+                .into_iter()
+                .zip(votes)
+                .map(|(a, va)| {
+                    (
+                        a,
+                        if is_luban_transition {
+                            crate::consensus::parlia::VoteAddress::ZERO
+                        } else {
+                            va
+                        },
+                    )
+                })
+                .collect();
+            pairs.sort_by_key(|(a, _)| *a);
             let tl = if is_bohr {
                 Some(self.ctx.executor.query_turn_length_at_parent(
                     &header,
@@ -355,38 +385,33 @@ impl BscMiner {
         parent_snap: &crate::consensus::parlia::Snapshot,
         is_fermi: bool,
     ) -> Option<crate::consensus::parlia::VoteAttestation> {
+        let total_expected_src = parent_snap.justified_number_and_hash(self.ctx.chain_spec.genesis_hash());
         let max_depth = if is_fermi {
             K_ANCESTOR_GENERATION_DEPTH_FERMI
         } else {
             K_ANCESTOR_GENERATION_DEPTH_DEFAULT
         };
         let mut target_hdr = parent_header.clone();
-        for step in 0..max_depth {
+        for _step in 0..max_depth {
+            if target_hdr.number <= total_expected_src.0 {
+                break;
+            }
             let target_hash = target_hdr.hash();
-            let target_snap = if step == 0 {
-                parent_snap.clone()
-            } else {
-                self.ctx.snapshot_provider.snapshot(target_hash).ok().flatten()?
-            };
-            let expected_src = (
-                target_snap.vote_data.target_number,
-                target_snap.vote_data.target_hash,
-            );
             let voter_snap = if target_hdr.number == 0 {
-                target_snap.clone()
+                parent_snap.clone()
             } else {
                 self.ctx
                     .snapshot_provider
                     .snapshot(target_hdr.parent_hash)
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| target_snap.clone())
+                    .unwrap_or_else(|| parent_snap.clone())
             };
             let ordered_keys = voter_snap.ordered_vote_addresses();
             if let Some(att) = self.ctx.vote_pool.assemble_attestation(
                 target_hdr.number,
                 target_hash,
-                Some(expected_src),
+                Some(total_expected_src),
                 &ordered_keys,
             ) {
                 return Some(att);

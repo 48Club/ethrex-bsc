@@ -92,6 +92,16 @@ impl HertzPatchManager {
         }
     }
 
+    /// Returns `true` on pre-HertzFix blocks affected by `go-bsc`'s `NeedBadSharedStorage`
+    /// (`params/config.go:1156`): Mainnet `33,851,236`; Chapel `35,547,779` & `35,548,081`.
+    #[inline]
+    pub fn needs_bad_shared_storage(chain_id: u64, block_number: u64) -> bool {
+        matches!(
+            (chain_id, block_number),
+            (56, 33_851_236) | (97, 35_547_779 | 35_548_081)
+        )
+    }
+
     #[inline]
     pub fn patch_before_tx(&self, tx_hash: H256, db: &mut GeneralizedDatabase) {
         if !self.active {
