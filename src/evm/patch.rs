@@ -115,9 +115,12 @@ impl HertzPatchManager {
     }
 
     fn apply_patch(patch: &StoragePatch, db: &mut GeneralizedDatabase) {
+        let cache = std::sync::Arc::make_mut(
+            db.bad_shared_storage_cache
+                .get_or_insert_with(|| std::sync::Arc::new(rustc_hash::FxHashMap::default())),
+        );
         for &(slot, val) in &patch.slots {
-            let baseline = db.storage_value(patch.address, slot).unwrap_or_default();
-            let _ = db.write_storage_slot(patch.address, slot, val, baseline);
+            cache.insert((patch.address, slot), val);
         }
     }
 }

@@ -112,10 +112,8 @@ impl BscEventHub {
         }
     }
 
-    /// Idempotent canonical-head hook invoked by `BscBlockImporter`, `SyncManager`, and `BscMiner`.
-    /// Updates `vote_pool`, emits finalized header notifications when finalized height advances,
-    /// and emits `CanonicalBlockReceiptsEvent` in ascending order across multi-block advances /
-    /// reorgs (walking up to 64 ancestors back to `last_receipt_head`).
+    /// Serializes `on_canonical_head_committed` so concurrent callers cannot rewind
+    /// `last_receipt_head` or emit duplicate receipt/finalized events.
     pub fn on_canonical_head_committed(
         &self,
         store: &Store,
@@ -123,8 +121,14 @@ impl BscEventHub {
         vote_pool: &VotePool,
         new_head: &BlockHeader,
     ) {
-        let head_hash = new_head.hash();
-        vote_pool.on_new_head(new_head.number, 256);
+        let mut guard = self.last_receipt_head.lock();
+        let canonical_head = store
+            .try_get_latest_block_header()
+            .ok()
+            .filter(|h| h.number >= new_head.number)
+            .unwrap_or_else(|| Arc::new(new_head.clone()));
+        let head_hash = canonical_head.hash();
+        vote_pool.on_new_head(canonical_head.number, 256);
 
         if let Some(snap) = snapshot_provider.snapshot(head_hash).ok().flatten() {
             let fin_hash = snap.vote_data.source_hash;
@@ -135,15 +139,11 @@ impl BscEventHub {
             }
         }
 
-        let prev_head = {
-            let mut guard = self.last_receipt_head.lock();
-            if *guard == Some(head_hash) {
-                return;
-            }
-            let prev = *guard;
-            *guard = Some(head_hash);
-            prev
-        };
+        if *guard == Some(head_hash) {
+            return;
+        }
+        let prev_head = *guard;
+        *guard = Some(head_hash);
 
         if !self.has_receipt_subscribers() {
             return;
@@ -151,7 +151,7 @@ impl BscEventHub {
 
         let mut chain_desc: Vec<(u64, H256)> = Vec::new();
         let mut cursor = head_hash;
-        for _ in 0..64 {
+        for _ in 0..1_024 {
             if Some(cursor) == prev_head {
                 break;
             }
@@ -164,6 +164,7 @@ impl BscEventHub {
             }
             cursor = hdr.parent_hash;
         }
+        drop(guard);
         for (blk_num, blk_hash) in chain_desc.into_iter().rev() {
             if let Ok(Some(body)) = store.get_block_body_by_hash_sync(blk_hash) {
                 let tx_hashes = body
@@ -495,7 +496,49 @@ impl BscNodeContext {
             .fetch_max(height, Ordering::Relaxed);
     }
 
+    pub fn reset_highest_peer_block(&self, height: u64) {
+        self.highest_known_peer_block
+            .store(height, Ordering::Relaxed);
+    }
+
     pub fn highest_peer_block(&self) -> u64 {
         self.highest_known_peer_block.load(Ordering::Relaxed)
+    }
+
+    /// Computes the effective fast-finalized `(number, hash)` mirroring `go-bsc`
+    /// `parlia.go:2310-2325`: starts from `snap.vote_data.source` and advances by 1 block to
+    /// `snap.vote_data.target` when `target_number == head.number - 1` and `vote_pool` holds
+    /// `>= ceil(2/3 * validators.len())` valid votes for `head.hash()`.
+    pub fn effective_fast_finalized_block(&self) -> Option<(u64, H256)> {
+        use crate::consensus::parlia::SnapshotProvider;
+        let head = self.store.try_get_latest_block_header().ok()?;
+        let head_hash = head.hash();
+        let snap = self.snapshot_provider.snapshot(head_hash).ok().flatten()?;
+        let mut fin_num = snap.vote_data.source_number;
+        let mut fin_hash = snap.vote_data.source_hash;
+        if head.number > 0
+            && snap.vote_data.target_number == head.number - 1
+            && snap.vote_data.target_hash == head.parent_hash
+            && !snap.validators.is_empty()
+        {
+            let threshold = (snap.validators.len() * 2).div_ceil(3);
+            let votes = self
+                .vote_pool
+                .fetch_votes(head.number, head_hash);
+            let distinct: std::collections::HashSet<_> = votes
+                .into_iter()
+                .filter_map(|v| {
+                    snap.validators_map
+                        .iter()
+                        .find(|(_, info)| info.vote_addr == v.vote_address)
+                        .map(|(addr, _)| *addr)
+                })
+                .collect();
+            if distinct.len() >= threshold {
+                fin_num = snap.vote_data.target_number;
+                fin_hash = snap.vote_data.target_hash;
+            }
+        }
+        Some((fin_num, fin_hash))
     }
 }

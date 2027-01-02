@@ -66,8 +66,8 @@ fn ensure_parent_state_available(bsc_ctx: &BscNodeContext, block: &Block) -> Res
         .unwrap_or(false)
         && bsc_ctx
             .store
-            .state_trie(parent_hdr.state_root)
-            .map_err(|e| RpcErr::ServerError(format!("missing parent state trie: {e}")))?
+            .state_view(parent_hdr.state_root)
+            .map_err(|e| RpcErr::ServerError(format!("missing parent state view: {e}")))?
             .is_none()
     {
         return Err(RpcErr::ServerError(format!(

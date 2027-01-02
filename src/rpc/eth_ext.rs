@@ -243,7 +243,7 @@ pub fn handle_get_cas20_token_info_raw(
     let mut out = read_cas20_token_infos_raw(&[addr], req, 1, bsc_ctx, cache)?;
     out.pop()
         .flatten()
-        .ok_or_else(|| RpcErr::Internal(InfoError::NotToken.to_string()))
+        .ok_or_else(|| RpcErr::ServerError(InfoError::NotToken.to_string()))
 }
 
 /// Synchronous raw-JSON fast path for `eth_getCAS20TokenInfoBatch`.
@@ -265,7 +265,7 @@ pub fn handle_get_cas20_token_info_batch_raw(
     let addrs: Vec<alloy_primitives::Address> =
         serde_json::from_str(params[0].get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
     if addrs.len() > CAS20_BATCH_LIMIT {
-        return Err(RpcErr::BadParams(format!(
+        return Err(RpcErr::ServerError(format!(
             "batch of {} exceeds the limit of {CAS20_BATCH_LIMIT}",
             addrs.len()
         )));
@@ -306,7 +306,7 @@ fn read_cas20_token_infos_raw(
         .chain_spec
         .is_jenner_active_at_timestamp(header.number, header.timestamp)
     {
-        return Err(RpcErr::BadParams("CAS20 is not active at this block".into()));
+        return Err(RpcErr::ServerError("CAS20 is not active at this block".into()));
     }
     if addresses.is_empty() {
         return Ok(Vec::new());
@@ -480,16 +480,16 @@ async fn handle_get_finalized_block(
     bsc_ctx: &BscNodeContext,
 ) -> Result<Value, RpcErr> {
     let params_len = req.params.as_ref().map_or(0, Vec::len);
-    if params_len == 0 || params_len > 2 {
+    if params_len != 2 {
         return Err(RpcErr::BadParams(format!(
-            "Expected 1 or 2 params and {params_len} were provided"
+            "Expected 2 params and {params_len} were provided"
         )));
     }
     let verified_num = parse_verified_num_param(req, 0)?;
     let full_tx = match req.params.as_ref().and_then(|p| p.get(1)) {
         Some(raw) => serde_json::from_str::<bool>(raw.get())
             .map_err(|e| RpcErr::BadParams(e.to_string()))?,
-        None => false,
+        None => return Err(RpcErr::BadParams("missing fullTx parameter".into())),
     };
     let finalized_num = get_finalized_number_bsc(verified_num, bsc_ctx)?;
     let num_raw = RawValue::from_string(format!("\"0x{finalized_num:x}\"")).unwrap();
@@ -597,7 +597,10 @@ pub fn get_finalized_number_bsc(
         }
     };
 
-    let fast_finalized_num = snap.get_finalized_number();
+    let fast_finalized_num = bsc_ctx
+        .effective_fast_finalized_block()
+        .map(|(n, _)| n)
+        .unwrap_or_else(|| snap.get_finalized_number());
     let min_walk_floor = fast_finalized_num.max(1);
 
     let mut last_hdr = latest_hdr;

@@ -38,7 +38,7 @@ pub const BYTES_PER_PROOF: usize = 48;
 pub const DA_WINDOW_SECS: u64 = 1_572_480;
 
 const SIDECAR_CACHE_CAPACITY: usize = 256;
-const SIDECAR_RETENTION_BLOCKS: u64 = 4_096;
+const SIDECAR_RETENTION_BLOCKS: u64 = 3_500_000;
 const SIDECAR_PRUNE_HEIGHTS_PER_WRITE: usize = 64;
 const KEY_PREFIX_SIDECAR: &[u8; 3] = b"bs:";
 const KEY_PREFIX_HEIGHT: &[u8; 3] = b"bh:";
@@ -136,6 +136,11 @@ impl RLPDecode for BscBlobSidecar {
         // Ignore optional trailing `version` if present.
         let _ = inner_dec.finish_unchecked();
 
+        if blobs.is_empty() {
+            return Err(RLPDecodeError::Custom(
+                "blob sidecar must contain at least 1 blob".to_string(),
+            ));
+        }
         if blobs.len() != commitments.len() || blobs.len() != proofs.len() {
             return Err(RLPDecodeError::Custom(format!(
                 "blob sidecar length mismatch: blobs={} commitments={} proofs={}",
@@ -347,6 +352,9 @@ impl BscBlobSidecarStore {
         block_hash: H256,
         sidecars: Vec<BscBlobSidecar>,
     ) {
+        if sidecars.is_empty() {
+            return;
+        }
         let anchor_head = store
             .get_latest_block_number()
             .unwrap_or(block_number)
@@ -357,8 +365,6 @@ impl BscBlobSidecarStore {
         }
 
         let arc = Arc::new(sidecars);
-        self.cache.lock().put(block_hash, arc.clone());
-
         let mut encoded = Vec::new();
         (*arc).encode(&mut encoded);
 
@@ -376,6 +382,7 @@ impl BscBlobSidecarStore {
         let mut puts = vec![(sidecar_key(block_hash), encoded), (hk, hval)];
         let mut deletes = vec![KEY_LEGACY_LOWEST_HEIGHT.to_vec()];
         let mut evicted = Vec::new();
+        let mut to_prune = Vec::new();
 
         {
             let mut heights_guard = self.persisted_heights.lock();
@@ -387,17 +394,17 @@ impl BscBlobSidecarStore {
                     .map(|b| decode_height_set(&b))
                     .unwrap_or_default()
             });
-            set.insert(block_number);
+            let mut next_set = set.clone();
+            next_set.insert(block_number);
 
-            let mut pruned = 0usize;
-            while pruned < SIDECAR_PRUNE_HEIGHTS_PER_WRITE {
-                let Some(&oldest) = set.first() else {
-                    break;
-                };
+            for &oldest in next_set.iter().take(SIDECAR_PRUNE_HEIGHTS_PER_WRITE) {
                 if oldest >= cutoff {
                     break;
                 }
-                set.pop_first();
+                to_prune.push(oldest);
+            }
+            for &oldest in &to_prune {
+                next_set.remove(&oldest);
                 let old_hk = height_key(oldest);
                 if let Some(raw) = store.get_misc_bytes(&old_hk).ok().flatten() {
                     for chunk in raw.as_chunks::<32>().0 {
@@ -407,19 +414,27 @@ impl BscBlobSidecarStore {
                     }
                 }
                 deletes.push(old_hk);
-                pruned += 1;
             }
-            puts.push((KEY_HEIGHTS_META.to_vec(), encode_height_set(set)));
+            puts.push((KEY_HEIGHTS_META.to_vec(), encode_height_set(&next_set)));
         }
 
         if let Err(err) = store.write_misc_batch(&puts, &deletes) {
             tracing::warn!("[blob_sidecars] failed to persist sidecars for #{block_number}: {err}");
+            return;
         }
-        if !evicted.is_empty() {
-            let mut cache = self.cache.lock();
-            for h in evicted {
-                let _ = cache.pop(&h);
+        {
+            let mut heights_guard = self.persisted_heights.lock();
+            if let Some(set) = heights_guard.as_mut() {
+                set.insert(block_number);
+                for oldest in to_prune {
+                    set.remove(&oldest);
+                }
             }
+        }
+        let mut cache = self.cache.lock();
+        cache.put(block_hash, arc);
+        for h in evicted {
+            let _ = cache.pop(&h);
         }
     }
 

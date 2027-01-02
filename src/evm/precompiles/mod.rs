@@ -389,9 +389,15 @@ impl CustomPrecompiles for BscCustomPrecompiles {
                 .map_err(|e| InternalError::Custom(e.to_string()))?
                 .info
                 .balance;
+            let is_kepler = self
+                .chain_spec
+                .as_ref()
+                .is_some_and(|s| s.is_kepler_active_at_timestamp(header.number, header.timestamp));
             let transfer_amount = if tx.to() == TxKind::Call(SYSTEM_REWARD_CONTRACT) {
                 tx.value().min(sys_bal)
-            } else if tx.to() == TxKind::Call(VALIDATOR_CONTRACT) && !tx.value().is_zero() {
+            } else if (tx.to() == TxKind::Call(VALIDATOR_CONTRACT) && !tx.value().is_zero())
+                || (is_kepler && tx.to() == TxKind::Call(crate::system_contracts::SLASH_CONTRACT))
+            {
                 sys_bal
             } else {
                 ethereum_types::U256::zero()
@@ -407,6 +413,28 @@ impl CustomPrecompiles for BscCustomPrecompiles {
                 coinbase_acc.info.balance =
                     coinbase_acc.info.balance.saturating_add(transfer_amount);
             }
+        }
+        Ok(())
+    }
+
+    fn on_after_replay_block(
+        &self,
+        db: &mut ethrex_levm::db::gen_db::GeneralizedDatabase,
+        block: &ethrex_common::types::Block,
+    ) -> Result<(), VMError> {
+        if !self.feynman_upgraded.swap(true, Ordering::Relaxed)
+            && let (Some(chain_spec), Some(store)) = (&self.chain_spec, &self.store)
+            && let Ok(Some(parent_header)) = store.get_block_header_by_hash(block.header.parent_hash)
+        {
+            BscBlockExecutor::apply_builtin_contract_upgrades_for_chain(
+                chain_spec,
+                &block.header,
+                &parent_header,
+                false,
+                db,
+                &NativeCrypto,
+            )
+            .map_err(|e| InternalError::Custom(e.to_string()))?;
         }
         Ok(())
     }

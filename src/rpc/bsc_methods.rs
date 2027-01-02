@@ -228,12 +228,16 @@ pub async fn handle_get_transactions_by_block_number(
             params.len()
         )));
     }
-    let (block_tag_or_hex, _num) = parse_block_number_param(&params[0], bsc_ctx)?;
-    let block_req = make_builtin_req("eth_getBlockByNumber", vec![json!(block_tag_or_hex), json!(true)]);
+    let (_tag, block_number) = parse_block_number_param(&params[0], bsc_ctx)?;
+    let block_req = make_builtin_req(
+        "eth_getBlockByNumber",
+        vec![json!(format!("{block_number:#x}")), json!(true)],
+    );
     match dispatch_builtin_request_value(&block_req, api_ctx).await {
         Ok(Value::Null) => Ok(Value::Null),
         Ok(Value::Object(mut map)) => Ok(map.remove("transactions").unwrap_or_else(|| json!([]))),
         Ok(_) => Ok(Value::Null),
+        Err(RpcErr::PrunedHistoryUnavailable(_)) => Ok(Value::Null),
         Err(err) => Err(err),
     }
 }
@@ -511,11 +515,26 @@ pub async fn handle_send_raw_transaction_conditional(
             .map_err(|e| RpcErr::BadParams(format!("invalid knownAccounts: {e}")))?,
     };
 
+    if let (Some(min), Some(max)) = (block_min, block_max)
+        && min > max
+    {
+        return Err(RpcErr::ServerError(
+            "BlockNumberMin cannot be greater than BlockNumberMax".into(),
+        ));
+    }
+    if let (Some(min), Some(max)) = (ts_min, ts_max)
+        && min > max
+    {
+        return Err(RpcErr::ServerError(
+            "TimestampMin cannot be greater than TimestampMax".into(),
+        ));
+    }
+
     let mut total_entries = 0usize;
     for cond in known_accounts.values() {
         total_entries += match cond {
             KnownAccountMatch::StorageRoot(_) => 1,
-            KnownAccountMatch::StorageSlots(slots) => slots.len().max(1),
+            KnownAccountMatch::StorageSlots(slots) => slots.len(),
         };
     }
     if total_entries > MAX_CONDITIONAL_KNOWN_ACCOUNT_ENTRIES {
@@ -553,14 +572,14 @@ pub async fn handle_send_raw_transaction_conditional(
             return Ok(());
         }
 
-        let state_trie = store_clone
-            .state_trie(head.state_root)
-            .map_err(|e| RpcErr::ServerError(format!("missing head state trie: {e}")))?
-            .ok_or_else(|| RpcErr::ServerError("head state trie unavailable".into()))?;
+        let view = store_clone
+            .state_view(head.state_root)
+            .map_err(|e| RpcErr::ServerError(format!("missing head state view: {e}")))?
+            .ok_or_else(|| RpcErr::ServerError("head state unavailable".into()))?;
 
         for (addr, cond) in known_accounts {
-            let acc_state = store_clone
-                .get_account_state_by_root(head.state_root, addr)
+            let acc_state = view
+                .account_state(addr)
                 .map_err(|e| RpcErr::Internal(e.to_string()))?;
             match cond {
                 KnownAccountMatch::StorageRoot(expected) => {
@@ -576,25 +595,13 @@ pub async fn handle_send_raw_transaction_conditional(
                         continue;
                     }
                     let storage_root = acc_state.map(|s| s.storage_root).unwrap_or_else(H256::zero);
-                    let storage_trie = if storage_root.is_zero() {
-                        None
-                    } else {
-                        store_clone
-                            .storage_trie(storage_root, addr)
-                            .map_err(|e| RpcErr::Internal(e.to_string()))?
-                    };
-                    let _ = &state_trie;
                     for (slot, expected) in slots {
-                        let stored = match &storage_trie {
-                            Some(t) => t
-                                .get(ethrex_crypto::keccak::keccak_hash(slot.as_bytes()).as_ref())
-                                .ok()
-                                .flatten()
-                                .and_then(|v| {
-                                    ethrex_rlp::decode::RLPDecode::decode(&v).ok()
-                                })
-                                .unwrap_or(U256::zero()),
-                            None => U256::zero(),
+                        let stored = if storage_root.is_zero() {
+                            U256::zero()
+                        } else {
+                            view.storage_at(addr, slot)
+                                .map_err(|e| RpcErr::Internal(e.to_string()))?
+                                .unwrap_or(U256::zero())
                         };
                         let actual = H256::from(stored.to_big_endian());
                         if actual != expected {
@@ -779,6 +786,11 @@ pub async fn handle_fill_transaction(
                 r#"missing "to" in blob transaction"#.into(),
             ));
         }
+        if commitments_input.is_some() != proofs_input.is_some() {
+            return Err(RpcErr::ServerError(
+                "must provide both commitments and proofs or neither".into(),
+            ));
+        }
         let mut commitments = Vec::with_capacity(blobs.len());
         let mut proofs = Vec::with_capacity(blobs.len());
         let mut derived_hashes = Vec::with_capacity(blobs.len());
@@ -931,11 +943,36 @@ pub async fn handle_fill_transaction(
         }
     };
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RpcAccessListEntry {
+        address: Address,
+        #[serde(default)]
+        storage_keys: Vec<H256>,
+    }
+
     let access_list: Vec<AccessListItem> = match obj.get("accessList").filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| RpcErr::BadParams(format!("invalid accessList: {e}")))?,
+        Some(v) => {
+            let entries: Vec<RpcAccessListEntry> = serde_json::from_value(v.clone())
+                .map_err(|e| RpcErr::BadParams(format!("invalid accessList: {e}")))?;
+            entries
+                .into_iter()
+                .map(|e| (e.address, e.storage_keys))
+                .collect()
+        }
         None => Vec::new(),
     };
+    let access_list_json = Value::Array(
+        access_list
+            .iter()
+            .map(|(addr, keys)| {
+                json!({
+                    "address": format!("{addr:#x}"),
+                    "storageKeys": keys.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    );
     let auth_list: Option<Vec<AuthorizationTuple>> =
         match obj.get("authorizationList").filter(|v| !v.is_null()) {
             Some(v) => Some(
@@ -944,6 +981,22 @@ pub async fn handle_fill_transaction(
             ),
             None => None,
         };
+    let auth_list_json = auth_list.as_ref().map(|al| {
+        Value::Array(
+            al.iter()
+                .map(|a| {
+                    json!({
+                        "chainId": format!("{:#x}", a.chain_id),
+                        "address": format!("{:#x}", a.address),
+                        "nonce": format!("{:#x}", a.nonce),
+                        "yParity": format!("{:#x}", a.y_parity),
+                        "r": format!("{:#x}", a.r_signature),
+                        "s": format!("{:#x}", a.s_signature),
+                    })
+                })
+                .collect(),
+        )
+    });
     if auth_list.is_some() && to.is_none() {
         return Err(RpcErr::ServerError(
             "contract creation does not allow authorization list".into(),
@@ -977,7 +1030,7 @@ pub async fn handle_fill_transaction(
                 );
             }
             if !access_list.is_empty() {
-                est_obj.insert("accessList".to_string(), json!(access_list));
+                est_obj.insert("accessList".to_string(), access_list_json.clone());
             }
             if let Some(bf) = blob_fee_cap {
                 est_obj.insert("maxFeePerBlobGas".to_string(), json!(format!("{bf:#x}")));
@@ -985,8 +1038,8 @@ pub async fn handle_fill_transaction(
             if let Some(bh) = &blob_hashes {
                 est_obj.insert("blobVersionedHashes".to_string(), json!(bh));
             }
-            if let Some(al) = &auth_list {
-                est_obj.insert("authorizationList".to_string(), json!(al));
+            if let Some(al_json) = &auth_list_json {
+                est_obj.insert("authorizationList".to_string(), al_json.clone());
             }
             let est_req = make_builtin_req(
                 "eth_estimateGas",
@@ -1011,7 +1064,20 @@ pub async fn handle_fill_transaction(
     // `types.Transaction.MarshalJSON()` (`core/types/transaction_marshalling.go:53-170`).
     let is_london = head.base_fee_per_gas.is_some();
     let use_legacy = gas_price.is_some() || (!is_london && blob_hashes.is_none() && auth_list.is_none());
-    let tx = if use_legacy && !access_list.is_empty() {
+    let tx = if use_legacy {
+        Transaction::LegacyTransaction(LegacyTransaction {
+            nonce,
+            gas_price: gas_price.or(max_fee_per_gas).unwrap_or_default(),
+            gas,
+            to: tx_kind,
+            value,
+            data: calldata.clone(),
+            v: U256::zero(),
+            r: U256::zero(),
+            s: U256::zero(),
+            ..Default::default()
+        })
+    } else if !access_list.is_empty() && blob_hashes.is_none() && auth_list.is_none() && max_fee_per_gas.is_none() {
         Transaction::EIP2930Transaction(EIP2930Transaction {
             chain_id,
             nonce,
@@ -1024,19 +1090,6 @@ pub async fn handle_fill_transaction(
             signature_y_parity: U256::zero(),
             signature_r: U256::zero(),
             signature_s: U256::zero(),
-            ..Default::default()
-        })
-    } else if use_legacy {
-        Transaction::LegacyTransaction(LegacyTransaction {
-            nonce,
-            gas_price: gas_price.or(max_fee_per_gas).unwrap_or_default(),
-            gas,
-            to: tx_kind,
-            value,
-            data: calldata.clone(),
-            v: U256::zero(),
-            r: U256::zero(),
-            s: U256::zero(),
             ..Default::default()
         })
     } else if let Some(al) = auth_list.clone() {
@@ -1142,7 +1195,7 @@ pub async fn handle_fill_transaction(
     }
     if tx_type != 0 {
         tx_obj.insert("chainId".to_string(), json!(format!("{chain_id:#x}")));
-        tx_obj.insert("accessList".to_string(), json!(access_list));
+        tx_obj.insert("accessList".to_string(), access_list_json);
         tx_obj.insert("yParity".to_string(), json!("0x0"));
     }
     if tx_type >= 2 {
@@ -1155,29 +1208,33 @@ pub async fn handle_fill_transaction(
             json!(format!("{:#x}", max_priority_fee_per_gas.unwrap_or_default())),
         );
     }
-    if let Some(hashes) = blob_hashes {
+    if tx_type == 3
+        && let Some(hashes) = blob_hashes
+    {
         tx_obj.insert("blobVersionedHashes".to_string(), json!(hashes));
         tx_obj.insert(
             "maxFeePerBlobGas".to_string(),
             json!(format!("{:#x}", blob_fee_cap.unwrap_or_default())),
         );
+        if let Some((blobs, commitments, proofs)) = derived_sidecar {
+            tx_obj.insert(
+                "blobs".to_string(),
+                json!(blobs.iter().map(|b| format!("0x{}", hex::encode(b))).collect::<Vec<_>>()),
+            );
+            tx_obj.insert(
+                "commitments".to_string(),
+                json!(commitments.iter().map(|c| format!("0x{}", hex::encode(c))).collect::<Vec<_>>()),
+            );
+            tx_obj.insert(
+                "proofs".to_string(),
+                json!(proofs.iter().map(|p| format!("0x{}", hex::encode(p))).collect::<Vec<_>>()),
+            );
+        }
     }
-    if let Some((blobs, commitments, proofs)) = derived_sidecar {
-        tx_obj.insert(
-            "blobs".to_string(),
-            json!(blobs.iter().map(|b| format!("0x{}", hex::encode(b))).collect::<Vec<_>>()),
-        );
-        tx_obj.insert(
-            "commitments".to_string(),
-            json!(commitments.iter().map(|c| format!("0x{}", hex::encode(c))).collect::<Vec<_>>()),
-        );
-        tx_obj.insert(
-            "proofs".to_string(),
-            json!(proofs.iter().map(|p| format!("0x{}", hex::encode(p))).collect::<Vec<_>>()),
-        );
-    }
-    if let Some(al) = auth_list {
-        tx_obj.insert("authorizationList".to_string(), json!(al));
+    if tx_type == 4
+        && let Some(al_json) = auth_list_json
+    {
+        tx_obj.insert("authorizationList".to_string(), al_json);
     }
 
     Ok(json!({

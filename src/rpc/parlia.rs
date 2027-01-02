@@ -266,6 +266,7 @@ pub(crate) fn parse_strict_block_number(
                 .or_else(|| hex_str.strip_prefix("0X"))
                 .ok_or_else(|| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
             if digits.is_empty()
+                || digits.starts_with('+')
                 || digits.len() > 16
                 || (digits.len() > 1 && digits.starts_with('0'))
             {
@@ -313,13 +314,9 @@ fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, 
             })
         }
         "finalized" => {
-            let head = latest_canonical_hash(ctx)?;
             let f = ctx
-                .snapshot_provider
-                .snapshot(head)
-                .ok()
-                .flatten()
-                .map(|s| s.vote_data.source_hash)
+                .effective_fast_finalized_block()
+                .map(|(_, hash)| hash)
                 .unwrap_or_default();
             Ok(if f.is_zero() {
                 ctx.chain_spec.genesis_hash()
@@ -333,6 +330,7 @@ fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, 
                 .or_else(|| hex_str.strip_prefix("0X"))
                 .ok_or_else(|| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
             if digits.is_empty()
+                || digits.starts_with('+')
                 || digits.len() > 16
                 || (digits.len() > 1 && digits.starts_with('0'))
             {

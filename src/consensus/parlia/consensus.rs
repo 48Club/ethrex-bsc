@@ -19,10 +19,9 @@ use crate::{chainspec::BscChainSpec, hardforks::BscHardforks};
 use super::{
     constants::{
         BACKOFF_TIME_OF_INITIAL_MS, BACKOFF_TIME_OF_WIGGLE_MS, DEFAULT_TURN_LENGTH,
-        EXTRA_SEAL_LEN, EXTRA_VANITY_LEN, FIXED_BACKOFF_BEFORE_RAMANUJAN_MS,
+        EXTRA_SEAL_LEN, EXTRA_VANITY_LEN,
         LORENTZ_BACKOFF_TIME_OF_INITIAL_MS, MIN_EXTRA_DATA_LEN, TURN_LENGTH_SIZE,
         VALIDATOR_BYTES_LEN_AFTER_LUBAN, VALIDATOR_BYTES_LEN_BEFORE_LUBAN, VALIDATOR_NUMBER_SIZE,
-        WIGGLE_TIME_BEFORE_PLANCK_MS,
     },
     error::ParliaConsensusError,
     go_rng::{RngSource, Shuffle},
@@ -334,6 +333,10 @@ impl Parlia {
             return Ok(None);
         }
         if !self.chain_spec.is_luban_active_at_block(header.number) {
+            let is_epoch = header.number > 0 && header.number.is_multiple_of(epoch_length);
+            if is_epoch {
+                return Ok(None);
+            }
             return Err(ParliaConsensusError::InvalidExtraData {
                 block: header.number,
                 reason: format!("unexpected extra_data bytes pre-Luban (len={})", extra.len()),
@@ -447,11 +450,6 @@ impl Parlia {
         }
 
         let is_planck = self.chain_spec.is_planck_active_at_block(header.number);
-        if !is_planck {
-            // Pre-Planck Ramanujan deterministic minimum backoff: `FIXED_BACKOFF_BEFORE_RAMANUJAN_MS` (`200ms`).
-            return FIXED_BACKOFF_BEFORE_RAMANUJAN_MS;
-        }
-
         let is_bohr = self
             .chain_spec
             .is_bohr_active_at_timestamp(header.number, header.timestamp);
@@ -465,27 +463,30 @@ impl Parlia {
             BACKOFF_TIME_OF_INITIAL_MS
         };
 
-        let inturn_addr = snap.inturn_validator();
-        if snap.sign_recently(inturn_addr) {
-            delay = 0;
-        }
-
-        // Build candidate backup validator list excluding recently-signed validators (and
-        // excluding `inturn_addr` from Bohr+).
-        let mut candidates: Vec<Address> = snap
-            .validators
-            .iter()
-            .copied()
-            .filter(|&addr| {
-                if snap.sign_recently(addr) {
-                    return false;
-                }
-                if is_bohr && addr == inturn_addr {
-                    return false;
-                }
-                true
-            })
-            .collect();
+        let mut candidates: Vec<Address> = if is_planck {
+            let inturn_addr = snap.inturn_validator();
+            if snap.sign_recently(inturn_addr) {
+                delay = 0;
+            }
+            if snap.sign_recently(validator) {
+                return 0;
+            }
+            snap.validators
+                .iter()
+                .copied()
+                .filter(|&addr| {
+                    if snap.sign_recently(addr) {
+                        return false;
+                    }
+                    if is_bohr && addr == inturn_addr {
+                        return false;
+                    }
+                    true
+                })
+                .collect()
+        } else {
+            snap.validators.clone()
+        };
 
         if candidates.is_empty() {
             return 0;
@@ -546,22 +547,15 @@ impl Parlia {
             self.chain_spec.parlia.period.saturating_mul(1_000)
         };
 
-        let mut min_ms = parent_ms.saturating_add(period_ms);
         let is_ramanujan = self.chain_spec.is_ramanujan_active_at_block(header.number);
-        let is_planck = self.chain_spec.is_planck_active_at_block(header.number);
-
-        if is_ramanujan && !is_planck && !snap.is_inturn(proposer) {
-            // Between Ramanujan and Planck, go-bsc added deterministic `FIXED_BACKOFF` (`200ms`) +
-            // PRNG wiggle seeded by `snap.block_number`.
-            let mut rng = RngSource::new(snap.block_number as i64);
-            let max_range = (snap.validators.len() / 2 + 1) as i64;
-            let rand_steps = rng.int63n(max_range.max(1)) as u64;
-            min_ms = min_ms.saturating_add(
-                FIXED_BACKOFF_BEFORE_RAMANUJAN_MS + rand_steps * WIGGLE_TIME_BEFORE_PLANCK_MS,
-            );
-        } else {
-            min_ms = min_ms.saturating_add(self.back_off_time(snap, parent, header, proposer));
+        if !is_ramanujan {
+            // Pre-Ramanujan `go-bsc` only enforces `header.Time > parent.Time`.
+            return parent_ms.saturating_add(1_000);
         }
+
+        let min_ms = parent_ms
+            .saturating_add(period_ms)
+            .saturating_add(self.back_off_time(snap, parent, header, proposer));
 
         // Pre-Lorentz timestamps had 1-second resolution (`header.timestamp * 1000`), so go-bsc
         // truncated milliseconds to whole seconds (`min_ms / 1000 * 1000`).

@@ -14,6 +14,14 @@ use crate::{consensus::parlia::EXTRA_VANITY_LEN, shared::BscNodeContext};
 pub fn handle_miner_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         "miner_start" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
             ctx.mining.set_mining(true);
             Ok(json!(true))
         }
@@ -79,12 +87,17 @@ pub fn handle_miner_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value,
 }
 
 fn first_string_param(req: &RpcRequest, name: &str) -> Result<String, RpcErr> {
-    let raw = req
+    let params = req
         .params
-        .as_ref()
-        .and_then(|p| p.first())
+        .as_deref()
         .ok_or_else(|| RpcErr::MissingParam(name.to_string()))?;
-    serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))
+    if params.len() != 1 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 param and {} were provided",
+            params.len()
+        )));
+    }
+    serde_json::from_str(params[0].get()).map_err(|e| RpcErr::BadParams(e.to_string()))
 }
 
 fn first_u256_param(req: &RpcRequest, name: &str) -> Result<U256, RpcErr> {

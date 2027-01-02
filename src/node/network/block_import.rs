@@ -283,14 +283,21 @@ impl BscBlockImporter {
         {
             return false;
         }
-        let (base_num, base_ts) = if local_num > 0
+        let (base_num, base_ts, base_hash) = if local_num > 0
             && let Some(base_hdr) = self.ctx.store.get_block_header(local_num).ok().flatten()
         {
-            (base_hdr.number, base_hdr.timestamp)
+            (base_hdr.number, base_hdr.timestamp, Some(base_hdr.hash()))
         } else {
-            (0, self.ctx.chain_spec.genesis.timestamp)
+            (0, self.ctx.chain_spec.genesis.timestamp, None)
         };
         if hdr.timestamp < base_ts {
+            return false;
+        }
+        if let Some(bh) = base_hash
+            && let Some(snap) = self.ctx.snapshot_provider.snapshot(bh).ok().flatten()
+            && hdr.number.saturating_sub(base_num) < snap.epoch_num
+            && !snap.validators.contains(&hdr.coinbase)
+        {
             return false;
         }
         let max_delta_blocks = hdr
@@ -326,7 +333,6 @@ impl BscBlockImporter {
         if !self.is_plausible_parlia_sync_header(&hdr, local_num, max_allowed_ts) {
             return None;
         }
-        self.ctx.note_highest_peer_block(hdr.number);
         Some(hdr)
     }
 
@@ -608,8 +614,14 @@ impl BscBlockImporter {
                 let Some(settled_hdr) = settled.last() else {
                     return Ok(());
                 };
-                if (settled.len() <= SNAP_TARGET_SETTLE_LAG_BLOCKS && settled_hdr.number != 0)
-                    || !self.is_plausible_parlia_sync_header(settled_hdr, local_num, max_allowed_ts)
+                let contiguous = settled
+                    .windows(2)
+                    .all(|w| w[0].parent_hash == w[1].hash() || w[1].parent_hash == w[0].hash());
+                if !contiguous
+                    || (settled.len() <= SNAP_TARGET_SETTLE_LAG_BLOCKS && settled_hdr.number != 0)
+                    || !settled
+                        .iter()
+                        .all(|h| self.is_plausible_parlia_sync_header(h, local_num, max_allowed_ts))
                     || (syncer_active && !stale_retarget && settled_hdr.number <= prev_highest)
                 {
                     return Ok(());
@@ -1004,10 +1016,15 @@ impl BscBlockImporter {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         if origin_peer.is_some() && block.header.timestamp > now_secs {
-            return Err(eyre::eyre!(
-                "block #{block_number} ({block_hash:?}) rejected: timestamp {} is in the future (now={now_secs})",
-                block.header.timestamp
-            ));
+            let delta = block.header.timestamp.saturating_sub(now_secs);
+            if delta <= 2 {
+                tokio::time::sleep(Duration::from_millis((delta * 1_000).min(1_500))).await;
+            } else {
+                return Err(eyre::eyre!(
+                    "block #{block_number} ({block_hash:?}) rejected: timestamp {} is in the future (now={now_secs})",
+                    block.header.timestamp
+                ));
+            }
         }
 
         // Validate blob sidecars (DA + KZG) before importing/executing when not already cached.

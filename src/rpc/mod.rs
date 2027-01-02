@@ -108,9 +108,24 @@ impl CustomRpcHandler for BscRpcHandler {
         _api_ctx: &RpcApiContext,
     ) -> Option<Result<Bytes, RpcErr>> {
         match req.method.as_str() {
-            "eth_callBundle" => Some(Err(RpcErr::MethodNotFound(
-                "eth_callBundle".to_string(),
-            ))),
+            "eth_callBundle" | "eth_getBlockAccessList" | "eth_capabilities" => {
+                Some(Err(RpcErr::MethodNotFound(req.method.clone())))
+            }
+            "eth_blobBaseFee" => {
+                if let Some(params) = req.params.as_deref()
+                    && !params.is_empty()
+                {
+                    return Some(Err(RpcErr::BadParams(
+                        "too many arguments, want at most 0".to_owned(),
+                    )));
+                }
+                if let Ok(hdr) = self.ctx.store.try_get_latest_block_header()
+                    && hdr.excess_blob_gas.is_none()
+                {
+                    return Some(Ok(Bytes::from_static(b"null")));
+                }
+                None
+            }
             "eth_health" => {
                 if let Some(params) = req.params.as_deref()
                     && !params.is_empty()
@@ -302,11 +317,21 @@ impl CustomRpcHandler for BscRpcHandler {
                     })));
                 }
                 "eth_getCAS20TokenInfo" | "eth_getCAS20TokenInfoBatch" => {
-                    let permit = match self.cas20_semaphore.clone().acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => {
+                    let permit = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.cas20_semaphore.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => {
                             return Some(Err(RpcErr::Internal(
                                 "RPC cache build queue closed".to_string(),
+                            )));
+                        }
+                        Err(_) => {
+                            return Some(Err(RpcErr::ServerError(
+                                "CAS20 query concurrency limit timeout".to_string(),
                             )));
                         }
                     };
@@ -362,6 +387,109 @@ impl CustomRpcHandler for BscRpcHandler {
                             .map(|p| json!(format!("{p:#x}")))
                             .map_err(RpcErr::Internal),
                     );
+                }
+                "eth_getStorageValues" => {
+                    return Some(
+                        ethrex_rpc::dispatch_builtin_request_value(req, api_ctx)
+                            .await
+                            .map_err(|err| match err {
+                                RpcErr::LimitExceeded(msg) => RpcErr::MethodError {
+                                    code: -38026,
+                                    message: format!("client limit exceeded: {msg}"),
+                                    data: None,
+                                },
+                                other => other,
+                            }),
+                    );
+                }
+                "eth_sendRawTransaction" => {
+                    if let Some(params) = req.params.as_deref()
+                        && params.len() == 1
+                        && let Ok(hex_str) = serde_json::from_str::<String>(params[0].get())
+                        && let Some(hex_body) =
+                            hex_str.strip_prefix("0x").or_else(|| hex_str.strip_prefix("0X"))
+                        && hex_body.len().is_multiple_of(2)
+                        && let Ok(bytes) = hex::decode(hex_body)
+                    {
+                        let decode_res = if bytes.first() == Some(&0x03) {
+                            ethrex_rlp::decode::RLPDecode::decode(&bytes[1..]).map(
+                                |_: ethrex_common::types::WrappedEIP4844Transaction| (),
+                            )
+                        } else {
+                            ethrex_common::types::Transaction::decode_canonical(&bytes)
+                                .map(|_| ())
+                        };
+                        if let Err(err) = decode_res {
+                            return Some(Err(RpcErr::ServerError(format!(
+                                "invalid raw transaction: {err}"
+                            ))));
+                        }
+                    }
+                    return None;
+                }
+                "eth_getHeaderByNumber" => {
+                    let is_pending = req
+                        .params
+                        .as_deref()
+                        .and_then(|p| (p.len() == 1).then(|| p[0].get().trim()))
+                        .is_some_and(|raw| raw == "\"pending\"");
+                    if !is_pending {
+                        return None;
+                    }
+                    let latest_req = RpcRequest {
+                            id: req.id.clone(),
+                            jsonrpc: req.jsonrpc.clone(),
+                            method: "eth_getHeaderByNumber".to_string(),
+                            params: Some(vec![
+                                serde_json::value::RawValue::from_string("\"latest\"".to_string())
+                                    .unwrap(),
+                            ]),
+                        };
+                        return Some(
+                            ethrex_rpc::dispatch_builtin_request_value(&latest_req, api_ctx)
+                                .await
+                                .map(|mut v| {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        for k in ["hash", "nonce", "miner"] {
+                                            obj.insert(k.to_string(), Value::Null);
+                                        }
+                                    }
+                                    v
+                                }),
+                        );
+                }
+                "eth_getBlockByNumber" => {
+                    let is_pending = req
+                        .params
+                        .as_deref()
+                        .and_then(|p| (p.len() == 2).then(|| p[0].get().trim()))
+                        .is_some_and(|raw| raw == "\"pending\"");
+                    if !is_pending {
+                        return None;
+                    }
+                    let full_tx_raw = req.params.as_deref().unwrap()[1].clone();
+                        let latest_req = RpcRequest {
+                            id: req.id.clone(),
+                            jsonrpc: req.jsonrpc.clone(),
+                            method: "eth_getBlockByNumber".to_string(),
+                            params: Some(vec![
+                                serde_json::value::RawValue::from_string("\"latest\"".to_string())
+                                    .unwrap(),
+                                full_tx_raw,
+                            ]),
+                        };
+                        return Some(
+                            ethrex_rpc::dispatch_builtin_request_value(&latest_req, api_ctx)
+                                .await
+                                .map(|mut v| {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        for k in ["hash", "nonce", "miner"] {
+                                            obj.insert(k.to_string(), Value::Null);
+                                        }
+                                    }
+                                    v
+                                }),
+                        );
                 }
                 "eth_getBlockMevInfo" => {
                     return Some(bsc_methods::handle_get_block_mev_info(req, &self.ctx));

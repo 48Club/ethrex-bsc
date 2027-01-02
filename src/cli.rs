@@ -557,9 +557,15 @@ fn parse_diffblock_arg(raw: &str) -> Result<u64, String> {
     if trimmed.eq_ignore_ascii_case("false") {
         return Ok(0);
     }
-    trimmed
+    let val = trimmed
         .parse::<u64>()
-        .map_err(|e| format!("invalid --diffblock value '{raw}': expected block count, true, or false ({e})"))
+        .map_err(|e| format!("invalid --diffblock value '{raw}': expected block count, true, or false ({e})"))?;
+    if val > 2_000_000 {
+        return Err(format!(
+            "invalid --diffblock value '{raw}': exceeds max retention of 2000000 blocks"
+        ));
+    }
+    Ok(val)
 }
 
 fn parse_duration_arg(raw: &str, flag_name: &str) -> eyre::Result<Duration> {

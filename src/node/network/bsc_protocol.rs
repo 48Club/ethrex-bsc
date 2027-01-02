@@ -240,6 +240,8 @@ impl BlocksByRangePacket {
         let mut list_dec = Decoder::new(blocks_raw)?;
         let mut blocks = Vec::new();
         let mut sidecars = Vec::new();
+        let mut decoded_tx_bytes: usize = 0;
+        const MAX_RANGE_TX_BYTES: usize = 16 * 1024 * 1024;
         while !list_dec.is_done() {
             if blocks.len() >= MAX_REQUEST_RANGE_BLOCKS_COUNT as usize {
                 return Err(RLPDecodeError::Custom(format!(
@@ -249,6 +251,17 @@ impl BlocksByRangePacket {
             let (item_rlp, next_dec) = list_dec.get_encoded_item_ref()?;
             list_dec = next_dec;
             let (blk, opt_sidecars) = decode_bsc_range_block_item_with_sidecars(item_rlp)?;
+            if blk.body.transactions.iter().any(|tx| tx.tx_type().is_l2_only()) {
+                return Err(RLPDecodeError::Custom(
+                    "BlocksByRange contains disallowed L2-only transaction type".to_string(),
+                ));
+            }
+            decoded_tx_bytes = decoded_tx_bytes.saturating_add(item_rlp.len());
+            if decoded_tx_bytes > MAX_RANGE_TX_BYTES {
+                return Err(RLPDecodeError::Custom(format!(
+                    "BlocksByRange exceeded max decoded bytes ({decoded_tx_bytes} > {MAX_RANGE_TX_BYTES})"
+                )));
+            }
             if let Some(sc) = opt_sidecars {
                 sidecars.push((blk.header.number, blk.header.hash(), sc));
             }

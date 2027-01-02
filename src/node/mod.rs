@@ -478,12 +478,14 @@ impl BscNodeHandle {
                     {
                         let store_clone = self.ctx.store.clone();
                         let bc_clone = self.ctx.blockchain.clone();
+                        let diff_clone = self.ctx.diff_manager.clone();
                         let start = anc_num + 1;
                         let end = latest_block_on_disk;
                         tracing::info!(
                             "[bsc_node] replaying local blocks {start}..={end} to restore extendable head state"
                         );
                         let _ = tokio::task::spawn_blocking(move || {
+                            diff_clone.set_paused(true);
                             for n in start..=end {
                                 match store_clone.get_block_header(n) {
                                     Ok(Some(hdr)) => match store_clone.get_block_body_by_hash_sync(hdr.hash()) {
@@ -530,6 +532,7 @@ impl BscNodeHandle {
                                     }
                                 }
                             }
+                            diff_clone.set_paused(false);
                         })
                         .await;
                         break;
@@ -729,14 +732,19 @@ impl BscNodeHandle {
         }
         self.cancel_token.cancel();
         self.tracker.close();
-        let _ = tokio::time::timeout(
+        let drained = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             self.tracker.wait(),
         )
-        .await;
+        .await
+        .is_ok();
         // Drain 100% of committed diff records after block import/sync tasks have exited.
         self.ctx.diff_manager.shutdown().await;
-        let _ = self.ctx.store.shutdown().await;
+        if drained {
+            let _ = self.ctx.store.shutdown().await;
+        } else {
+            tracing::warn!("[bsc_node] background tasks did not exit within 10s; skipping store.shutdown() to avoid concurrent RocksDB close");
+        }
     }
 }
 

@@ -522,27 +522,24 @@ impl BscBlockExecutor {
     /// Queries `turnLength` on `parent_header`'s post-state (used by PoSA miner at Bohr+ epoch blocks).
     pub fn query_turn_length_at_parent(
         &self,
-        child_header_env: &BlockHeader,
+        parent_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         crypto: &dyn Crypto,
     ) -> Result<u8, EvmError> {
         if !self
             .chain_spec
-            .is_bohr_active_at_timestamp(child_header_env.number, child_header_env.timestamp)
+            .is_bohr_active_at_timestamp(parent_header.number, parent_header.timestamp)
         {
             return Ok(1);
         }
         let (to, data) = self.system_contracts.get_turn_length();
-        let out = match self.read_only_system_view_call(child_header_env, db, to, data, crypto, false) {
-            Ok(out) => out,
-            Err(_) => return Ok(1),
-        };
+        let out = self.read_only_system_view_call(parent_header, db, to, data, crypto, false)?;
         let tl = self
             .system_contracts
             .unpack_data_into_turn_length(&out)
-            .map(|v| v.low_u64() as u8)
+            .map(|v| (v.low_u64() & 0xff) as u8)
             .unwrap_or(1);
-        Ok(if tl == 0 { 1 } else { tl })
+        Ok(tl)
     }
 
     /// Executes a read-only system view call against parent `db.store` using an isolated
@@ -725,7 +722,6 @@ impl BscBlockExecutor {
         acc.info.code_hash = code_hash;
         if set_nonce_to_one {
             acc.info.nonce = 1;
-            acc.info.balance = U256::zero();
         }
         db.codes.entry(code_hash).or_insert(code);
         Ok(())
@@ -773,11 +769,18 @@ impl BscBlockExecutor {
                 )?;
             }
 
+            let prague_transition = chain_spec.is_london_active_at_block(header.number)
+                && chain_spec
+                    .hardforks
+                    .eth_fork(crate::hardforks::EthereumHardfork::Prague)
+                    .as_timestamp()
+                    .is_some_and(|ts| parent_header.timestamp < ts && header.timestamp >= ts);
             if chain_spec.is_pascal_transition_at_timestamp(
                 header.number,
                 header.timestamp,
                 parent_header.timestamp,
-            ) {
+            ) || prague_transition
+            {
                 let raw = hex::decode(EIP2935_HISTORY_STORAGE_CODE_HEX)
                     .expect("valid EIP-2935 bytecode hex");
                 Self::install_contract_bytecode(
@@ -957,10 +960,6 @@ impl BscBlockExecutor {
 
         // 1. Pre-execution reads on untouched parent post-state:
         //    - Epoch boundary `getMiningValidators()` & `getTurnLength()` (verified in post-check)
-        // 1. Apply block-begin system contract upgrades, Prague EIP-2935 deploy/ring-buffer write,
-        //    and Jenner CAS20 registry sentinels before reading epoch/PaymentLane state.
-        self.apply_builtin_contract_upgrades(header, parent_header, true, db, crypto)?;
-
         let active_epoch = parent_snap.epoch_num;
         let expected_epoch_validators = if is_import
             && header.number > 0
@@ -975,12 +974,16 @@ impl BscBlockExecutor {
             && header.number.is_multiple_of(active_epoch)
             && self
                 .chain_spec
-                .is_bohr_active_at_timestamp(header.number, header.timestamp)
+                .is_bohr_active_at_timestamp(parent_header.number, parent_header.timestamp)
         {
-            Some(self.query_turn_length_at_parent(header, db, crypto)?)
+            Some(self.query_turn_length_at_parent(parent_header, db, crypto)?)
         } else {
             None
         };
+
+        // 2. Apply block-begin system contract upgrades, Prague EIP-2935 deploy/ring-buffer write,
+        //    and Jenner CAS20 registry sentinels before user/PaymentLane execution.
+        self.apply_builtin_contract_upgrades(header, parent_header, true, db, crypto)?;
 
         let mut lane = if self
             .chain_spec
@@ -1068,11 +1071,12 @@ impl BscBlockExecutor {
         if self
             .chain_spec
             .is_pascal_active_at_timestamp(header.number, header.timestamp)
-            || self
-                .chain_spec
-                .hardforks
-                .eth_fork(crate::hardforks::EthereumHardfork::Prague)
-                .active_at_timestamp(header.timestamp)
+            || (self.chain_spec.is_london_active_at_block(header.number)
+                && self
+                    .chain_spec
+                    .hardforks
+                    .eth_fork(crate::hardforks::EthereumHardfork::Prague)
+                    .active_at_timestamp(header.timestamp))
         {
             LEVM::process_block_hash_history(header, db, VMType::L1, crypto)?;
         }
@@ -1163,9 +1167,22 @@ impl BscBlockExecutor {
                 }
                 hertz_patcher.patch_before_tx(tx.hash(crypto), db);
             } else {
+                let is_feynman_transition = self.chain_spec.is_feynman_transition_at_timestamp(
+                    header.number,
+                    header.timestamp,
+                    parent_header.timestamp,
+                );
+                let sys_reserve = if header.number == 1
+                    || is_feynman_transition
+                    || breathe_election_inputs.is_some()
+                {
+                    20_000_000u64
+                } else {
+                    SYSTEM_GAS_RESERVE
+                };
                 let producer_budget = header
                     .gas_limit
-                    .saturating_sub(SYSTEM_GAS_RESERVE)
+                    .saturating_sub(sys_reserve)
                     .saturating_sub(cumulative_gas_used);
                 if tx_gas_limit > producer_budget || !lane.admits(producer_budget, lane_type, tx_gas_limit)
                 {
@@ -1376,8 +1393,22 @@ impl BscBlockExecutor {
             lane.inherit_to(header.state_root);
         }
 
-        // Persist Parlia snapshot and cumulative Total Difficulty when importing a sealed block.
+        // Persist Parlia snapshot and cumulative Total Difficulty only after header gas post-checks pass.
         if is_import {
+            if header.gas_used != cumulative_gas_used {
+                return Err(EvmError::Custom(format!(
+                    "invalid BSC block {} gas_used: header={} executed={cumulative_gas_used}",
+                    header.number, header.gas_used
+                )));
+            }
+            if let Some(expected_blob_gas) = header.blob_gas_used
+                && expected_blob_gas != total_blob_gas_used
+            {
+                return Err(EvmError::Custom(format!(
+                    "invalid BSC block {} blob_gas_used: header={expected_blob_gas} executed={total_blob_gas_used}",
+                    header.number
+                )));
+            }
             let block_hash = header.hash();
             self.snapshot_provider.insert(child_snap);
             let parent_td =
@@ -1826,6 +1857,14 @@ impl SystemTxExecCtx<'_, '_> {
             self.included_txs.push(actual_tx);
         }
         if let Some(col) = self.diff_collector.as_mut() {
+            col.record_user_tx_balance_theory(
+                sender,
+                template_legacy.to.clone(),
+                template_legacy.value,
+                report.gas_used,
+                U256::zero(),
+                succeeded,
+            );
             col.record_tx(
                 self.db,
                 actual_tx_hash,

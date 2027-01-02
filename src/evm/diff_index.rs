@@ -341,6 +341,7 @@ struct DiffManagerInner {
 #[derive(Clone, Default)]
 pub struct BscDiffManager {
     inner: Option<Arc<DiffManagerInner>>,
+    paused: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl std::fmt::Debug for BscDiffManager {
@@ -356,7 +357,10 @@ impl BscDiffManager {
     /// Returns a zero-overhead disabled handle (`--diffblock` omitted or `0`).
     #[inline]
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            paused: None,
+        }
     }
 
     /// Creates an enabled [`BscDiffManager`] with a dedicated shutdown-drained writer task.
@@ -401,12 +405,24 @@ impl BscDiffManager {
                 notify,
                 worker_handle: Mutex::new(Some(handle)),
             })),
+            paused: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        }
+    }
+
+    #[inline]
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(flag) = &self.paused {
+            flag.store(paused, std::sync::atomic::Ordering::Release);
         }
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
+            && self
+                .paused
+                .as_ref()
+                .is_none_or(|f| !f.load(std::sync::atomic::Ordering::Acquire))
     }
 
     #[inline]
@@ -420,6 +436,13 @@ impl BscDiffManager {
         let Some(inner) = &self.inner else {
             return;
         };
+        if self
+            .paused
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
         let hash = record.block_hash;
         let num = record.block_number;
         let arc = Arc::new(record);
@@ -596,7 +619,7 @@ async fn flush_batch(
     let batch = std::mem::take(pending);
     let store_clone = store.clone();
     let cache_clone = cache.clone();
-    let mut heights_clone = std::mem::take(persisted_heights);
+    let mut heights_clone = persisted_heights.clone();
     let cur_highest = *highest_seen;
 
     let res = tokio::task::spawn_blocking(move || {

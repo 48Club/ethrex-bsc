@@ -25,7 +25,6 @@ use crate::{
             EMPTY_OMMERS_HASH, EMPTY_REQUESTS_HASH, EMPTY_WITHDRAWALS_HASH,
             K_ANCESTOR_GENERATION_DEPTH_DEFAULT, K_ANCESTOR_GENERATION_DEPTH_FERMI,
             SnapshotProvider,
-            snapshot::next_epoch_length,
             util::{calculate_difficulty, set_millisecond_timestamp},
         },
     },
@@ -212,7 +211,7 @@ impl BscMiner {
         };
         let target_secs = target_ms / 1_000;
         let is_lorentz = spec.is_lorentz_active_at_timestamp(child_number, target_secs);
-        let is_maxwell = spec.is_maxwell_active_at_timestamp(child_number, target_secs);
+        let _is_maxwell = spec.is_maxwell_active_at_timestamp(child_number, target_secs);
         let is_fermi = spec.is_fermi_active_at_timestamp(child_number, target_secs);
         let is_bohr = spec.is_bohr_active_at_timestamp(child_number, target_secs);
         let is_cancun = spec.is_cancun_active_at_timestamp(child_number, target_secs);
@@ -222,8 +221,7 @@ impl BscMiner {
             .eth_fork(EthereumHardfork::London)
             .active_at_block(child_number);
 
-        let child_epoch =
-            next_epoch_length(parent_snap.epoch_num, child_number, is_lorentz, is_maxwell);
+        let child_epoch = parent_snap.epoch_num;
         let gas_limit = self.clamp_next_gas_limit(parent_header.gas_limit, is_lorentz);
 
         // Open parent EVM state once to read epoch headers (if any) and execute transactions.
@@ -269,15 +267,8 @@ impl BscMiner {
         };
         set_millisecond_timestamp(&mut header, target_ms, is_lorentz);
 
-        // Query epoch validator set & turn_length on parent state if `child_number % child_epoch == 0`.
+        // Query epoch validator set & turn_length on untouched parent state if `child_number % child_epoch == 0`.
         let (epoch_validators, epoch_turn_length) = if child_number.is_multiple_of(child_epoch) {
-            self.ctx.executor.apply_builtin_contract_upgrades(
-                &header,
-                &parent_header,
-                true,
-                &mut vm.db,
-                &NativeCrypto,
-            )?;
             let (vals, votes) = self.ctx.executor.query_validators_at_parent(
                 &parent_header,
                 &mut vm.db,
@@ -304,7 +295,7 @@ impl BscMiner {
             pairs.sort_by_key(|(a, _)| *a);
             let tl = if is_bohr {
                 Some(self.ctx.executor.query_turn_length_at_parent(
-                    &header,
+                    &parent_header,
                     &mut vm.db,
                     &NativeCrypto,
                 )?)
@@ -406,9 +397,11 @@ impl BscMiner {
                     }
                 }
             }
-            self.ctx
-                .blob_sidecars
-                .put(&self.ctx.store, sealed_block.header.number, block_hash, sidecars);
+            if !sidecars.is_empty() {
+                self.ctx
+                    .blob_sidecars
+                    .put(&self.ctx.store, sealed_block.header.number, block_hash, sidecars);
+            }
         }
 
         Ok(sealed_block)
@@ -434,6 +427,10 @@ impl BscMiner {
         parent_snap: &crate::consensus::parlia::Snapshot,
         is_fermi: bool,
     ) -> Option<crate::consensus::parlia::VoteAttestation> {
+        let child_number = parent_header.number.saturating_add(1);
+        if !self.ctx.chain_spec.is_luban_active_at_block(child_number) || child_number < 3 {
+            return None;
+        }
         let total_expected_src = parent_snap.justified_number_and_hash(self.ctx.chain_spec.genesis_hash());
         let max_depth = if is_fermi {
             K_ANCESTOR_GENERATION_DEPTH_FERMI
