@@ -26,9 +26,23 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
+    let rustc_version = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string()))
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| o.status.success().then(|| String::from_utf8(o.stdout).ok()).flatten())
+        .map(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .unwrap_or("nightly")
+                .to_string()
+        })
+        .unwrap_or_else(|| "nightly".to_string());
+
     println!("cargo:rustc-env=ETHREX_BSC_VERSION={bsc_version}");
     println!("cargo:rustc-env=ETHREX_BSC_GIT_SHA={git_sha_short}");
     println!("cargo:rustc-env=ETHREX_BSC_GIT_SHA_LONG={git_sha_long}");
+    println!("cargo:rustc-env=ETHREX_BSC_RUSTC_VERSION={rustc_version}");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads");
     println!("cargo:rerun-if-changed=.git/refs/tags");

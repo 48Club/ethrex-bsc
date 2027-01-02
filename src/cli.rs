@@ -85,6 +85,22 @@ pub struct NodeOpts {
     #[arg(long = "http.port", default_value_t = 8545)]
     pub http_port: u16,
 
+    /// Comma-separated list of JSON-RPC API namespaces exposed over HTTP.
+    #[arg(long = "http.api", default_value = "eth,net,web3", value_delimiter = ',')]
+    pub http_api: Vec<String>,
+
+    /// Comma-separated list of virtual hostnames from which to accept HTTP requests.
+    #[arg(long = "http.vhosts", default_value = "localhost", value_delimiter = ',')]
+    pub http_vhosts: Vec<String>,
+
+    /// Comma-separated list of domains from which to accept cross-origin requests.
+    #[arg(long = "http.corsdomain", value_delimiter = ',')]
+    pub http_cors_domains: Vec<String>,
+
+    /// HTTP path prefix on which JSON-RPC is served (empty means `/`).
+    #[arg(long = "http.rpcprefix", default_value = "")]
+    pub http_prefix: String,
+
     /// Enable WebSocket JSON-RPC server.
     #[arg(long = "ws.enabled", alias = "ws", default_value_t = false)]
     pub ws_enabled: bool,
@@ -96,6 +112,62 @@ pub struct NodeOpts {
     /// WebSocket JSON-RPC listen port.
     #[arg(long = "ws.port", default_value_t = 8546)]
     pub ws_port: u16,
+
+    /// Comma-separated list of JSON-RPC API namespaces exposed over WebSocket.
+    #[arg(long = "ws.api", default_value = "eth,net,web3", value_delimiter = ',')]
+    pub ws_api: Vec<String>,
+
+    /// Comma-separated list of Origins from which to accept WebSocket requests.
+    #[arg(long = "ws.origins", value_delimiter = ',')]
+    pub ws_origins: Vec<String>,
+
+    /// WebSocket path prefix on which JSON-RPC is served (empty means `/`).
+    #[arg(long = "ws.rpcprefix", default_value = "")]
+    pub ws_prefix: String,
+
+    /// Timeout in seconds for RPC EVM calls (`--rpc.evmtimeout`).
+    #[arg(long = "rpc.evmtimeout", default_value_t = 5)]
+    pub rpc_evm_timeout: u64,
+
+    /// Maximum transaction fee (in BNB) allowed over RPC (`0` disables cap).
+    #[arg(long = "rpc.txfeecap", default_value_t = 1.0)]
+    pub rpc_tx_fee_cap: f64,
+
+    /// Allow unprotected (non-EIP-155) transactions to be submitted via RPC.
+    #[arg(long = "rpc.allow-unprotected-txs", default_value_t = false)]
+    pub rpc_allow_unprotected_txs: bool,
+
+    /// Sets a cap on gas that can be used in `eth_call`/`eth_estimateGas` (`0` = unlimited).
+    #[arg(long = "rpc.gascap", default_value_t = 50_000_000)]
+    pub rpc_gas_cap: u64,
+
+    /// Maximum block range for `eth_getLogs` and filter queries (`0` = unlimited).
+    #[arg(long = "rpc.rangelimit", default_value_t = 5_000)]
+    pub rpc_range_limit: u64,
+
+    /// Maximum number of logs returned by log queries (`0` = unlimited).
+    #[arg(long = "rpc.logquerylimit", default_value_t = 0)]
+    pub rpc_log_query_limit: usize,
+
+    /// Maximum number of requests in a single JSON-RPC batch.
+    #[arg(long = "rpc.batch-request-limit", default_value_t = 1_000)]
+    pub batch_request_limit: usize,
+
+    /// Default timeout for `eth_sendRawTransactionSync` (e.g. `5s`, `500ms`, or seconds).
+    #[arg(long = "rpc.txsync.defaulttimeout", default_value = "5s")]
+    pub rpc_tx_sync_default_timeout: String,
+
+    /// Maximum timeout for `eth_sendRawTransactionSync` (e.g. `10s`, `2000ms`, or seconds).
+    #[arg(long = "rpc.txsync.maxtimeout", default_value = "10s")]
+    pub rpc_tx_sync_max_timeout: String,
+
+    /// Enable `eth_getDiffAccounts` and `eth_getDiffAccountsWithScope` (default `false`).
+    #[arg(long = "diffblock", default_value_t = false)]
+    pub diff_block: bool,
+
+    /// Maximum total bytes of responses in a single JSON-RPC batch.
+    #[arg(long = "rpc.batch-response-max-size", default_value_t = 25_000_000)]
+    pub batch_response_max_size: usize,
 
     /// Engine AuthRPC listen address.
     #[arg(long = "authrpc.addr", default_value = "127.0.0.1")]
@@ -193,6 +265,10 @@ pub struct NodeOpts {
     /// Comma-separated 32-byte hex peer node IDs whitelisted for EVN transaction broadcast.
     #[arg(long = "evn.whitelist-nodeids", value_delimiter = ',')]
     pub evn_whitelist_nodeids: Vec<String>,
+
+    /// Custom node identity string appended to `web3_clientVersion`.
+    #[arg(long = "identity", default_value = "")]
+    pub identity: String,
 
     /// Tracing log filter level (`info`, `debug`, `warn`, `error`, `trace`).
     #[arg(long = "log.level", default_value = "info", global = true)]
@@ -343,6 +419,25 @@ impl NodeOpts {
             self.mining_gas_limit
         };
 
+        let parse_namespaces = |items: &[String], flag: &str| -> eyre::Result<std::collections::HashSet<ethrex_rpc::RpcNamespace>> {
+            let mut out = std::collections::HashSet::new();
+            for raw in items {
+                let name = raw.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let ns = ethrex_rpc::RpcNamespace::from_prefix(name)
+                    .ok_or_else(|| eyre::eyre!("unknown namespace '{name}' in {flag}"))?;
+                if ns == ethrex_rpc::RpcNamespace::Engine {
+                    eyre::bail!("namespace 'engine' is not allowed on {flag}; use --authrpc.port");
+                }
+                out.insert(ns);
+            }
+            Ok(out)
+        };
+        let http_api = parse_namespaces(&self.http_api, "--http.api")?;
+        let ws_api = parse_namespaces(&self.ws_api, "--ws.api")?;
+
         Ok(BscNodeConfig {
             chain_spec,
             datadir,
@@ -370,8 +465,55 @@ impl NodeOpts {
             target_gas_limit,
             bls_signer,
             evn,
+            http_api,
+            ws_api,
+            http_vhosts: self.http_vhosts.clone(),
+            http_cors_domains: self.http_cors_domains.clone(),
+            ws_origins: self.ws_origins.clone(),
+            http_prefix: self.http_prefix.clone(),
+            ws_prefix: self.ws_prefix.clone(),
+            rpc_evm_timeout: std::time::Duration::from_secs(self.rpc_evm_timeout),
+            rpc_tx_fee_cap: self.rpc_tx_fee_cap,
+            rpc_allow_unprotected_txs: self.rpc_allow_unprotected_txs,
+            rpc_gas_cap: self.rpc_gas_cap,
+            rpc_range_limit: self.rpc_range_limit,
+            rpc_log_query_limit: self.rpc_log_query_limit,
+            batch_request_limit: self.batch_request_limit,
+            batch_response_max_size: self.batch_response_max_size,
+            rpc_tx_sync_default_timeout: parse_duration_arg(
+                &self.rpc_tx_sync_default_timeout,
+                "--rpc.txsync.defaulttimeout",
+            )?,
+            rpc_tx_sync_max_timeout: parse_duration_arg(
+                &self.rpc_tx_sync_max_timeout,
+                "--rpc.txsync.maxtimeout",
+            )?,
+            diff_block: self.diff_block,
+            identity: self.identity.clone(),
         })
     }
+}
+
+fn parse_duration_arg(raw: &str, flag: &str) -> eyre::Result<std::time::Duration> {
+    let s = raw.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v: u64 = ms
+            .trim()
+            .parse()
+            .map_err(|e| eyre::eyre!("invalid duration '{raw}' for {flag}: {e}"))?;
+        return Ok(std::time::Duration::from_millis(v));
+    }
+    if let Some(secs) = s.strip_suffix('s') {
+        let v: u64 = secs
+            .trim()
+            .parse()
+            .map_err(|e| eyre::eyre!("invalid duration '{raw}' for {flag}: {e}"))?;
+        return Ok(std::time::Duration::from_secs(v));
+    }
+    let secs: u64 = s
+        .parse()
+        .map_err(|e| eyre::eyre!("invalid duration '{raw}' for {flag}: {e}"))?;
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 /// Executes the parsed [`Cli`] command.
@@ -382,10 +524,11 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
             let mut node = BscNodeHandle::init_core(&cfg).await?;
             node.start_services(&cfg).await?;
             tracing::info!(
-                "[ethrex_bsc] started chain_id={} genesis={:?} http={:?} p2p_enabled={} mining={}",
+                "[ethrex_bsc] started chain_id={} genesis={:?} http={:?} ws={:?} p2p_enabled={} mining={}",
                 cfg.chain_spec.chain_id,
                 cfg.chain_spec.genesis_hash(),
                 node.http_local_addr,
+                node.ws_local_addr,
                 cfg.p2p_enabled,
                 cfg.mining_enabled,
             );

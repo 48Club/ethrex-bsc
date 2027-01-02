@@ -116,7 +116,12 @@ pub async fn handle_bsc_eth_or_admin_rpc(
     bsc_ctx: &BscNodeContext,
 ) -> Option<Result<Value, RpcErr>> {
     match req.method.as_str() {
-        "eth_coinbase" => Some(Ok(json!(format!("{:#x}", bsc_ctx.mining.etherbase())))),
+        "eth_coinbase" | "eth_etherbase" => match bsc_ctx.mining.etherbase() {
+            Some(addr) => Some(Ok(json!(format!("{addr:#x}")))),
+            None => Some(Err(RpcErr::ServerError(
+                "etherbase must be explicitly specified".to_string(),
+            ))),
+        },
         "eth_health" => Some(Ok(json!(true))),
         "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
         "eth_getCAS20TokenInfo" => {
@@ -142,7 +147,9 @@ pub async fn handle_bsc_eth_or_admin_rpc(
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
             Some(enrich_block_response_with_milli_timestamp(req, api_ctx, bsc_ctx).await)
         }
-        "admin_nodeInfo" => Some(enrich_admin_node_info(req, api_ctx, bsc_ctx).await),
+        "admin_nodeInfo" | "net_nodeInfo" => {
+            Some(enrich_admin_node_info(req, api_ctx, bsc_ctx).await)
+        }
         _ => None,
     }
 }
@@ -420,30 +427,31 @@ async fn handle_get_finalized_block(
     enrich_block_response_with_milli_timestamp(&sub_req, api_ctx, bsc_ctx).await
 }
 
-fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<u64, RpcErr> {
-    let Some(raw) = req.params.as_ref().and_then(|p| p.get(index)) else {
-        return Ok(2);
-    };
+fn parse_verified_num_param(req: &RpcRequest, index: usize) -> Result<i64, RpcErr> {
+    let raw = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get(index))
+        .ok_or_else(|| RpcErr::BadParams("missing verifiedValidatorNum parameter".into()))?;
     let val: Value =
         serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
     match val {
         Value::Number(n) => n
-            .as_u64()
-            .ok_or_else(|| RpcErr::BadParams("invalid verifiedNum".into())),
-        Value::String(s) => {
-            if let Some(hex_s) = s.strip_prefix("0x") {
-                u64::from_str_radix(hex_s, 16).map_err(|e| RpcErr::BadParams(e.to_string()))
-            } else {
-                s.parse::<u64>().map_err(|e| RpcErr::BadParams(e.to_string()))
-            }
-        }
-        _ => Err(RpcErr::BadParams("invalid verifiedNum parameter".into())),
+            .as_i64()
+            .ok_or_else(|| RpcErr::BadParams("invalid verifiedValidatorNum".into())),
+        _ => Err(RpcErr::BadParams(
+            "invalid argument 0: cannot unmarshal into Go value of type int64".into(),
+        )),
     }
 }
 
-/// Resolves the highest block guaranteed by at least `verified_num` validator confirmations or
-/// Plato Fast Finality (`max(fast_finalized_height, head_height - verified_num)`).
-fn resolve_finalized_at_depth(verified_num: u64, bsc_ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+/// Resolves the highest block guaranteed by at least `verified_validator_num` distinct validator
+/// confirmations or Plato Fast Finality (`max(fastFinalizedHeight, lastHeader.number)`),
+/// strictly aligned with `go-bsc v1.8.3` (`internal/ethapi/api.go:591-638`).
+fn resolve_finalized_at_depth(
+    verified_validator_num: i64,
+    bsc_ctx: &BscNodeContext,
+) -> Result<H256, RpcErr> {
     let head_hash = latest_canonical_hash(bsc_ctx)?;
     let head_hdr = bsc_ctx
         .store
@@ -455,10 +463,43 @@ fn resolve_finalized_at_depth(verified_num: u64, bsc_ctx: &BscNodeContext) -> Re
         .snapshot_provider
         .snapshot(head_hash)
         .map_err(|e| RpcErr::Internal(e.to_string()))?;
-    let ff_num = snap.as_ref().map(|s| s.get_finalized_number()).unwrap_or(0);
-    let prob_num = head_hdr.number.saturating_sub(verified_num);
-    let best_num = ff_num.max(prob_num).min(head_hdr.number);
+    let val_len = snap
+        .as_ref()
+        .map(|s| s.validators.len())
+        .unwrap_or(1)
+        .max(1);
+    let threshold: usize = match verified_validator_num {
+        -1 => val_len.div_ceil(2),
+        -2 => (val_len * 2).div_ceil(3),
+        -3 => val_len,
+        n if n >= 1 && (n as usize) <= val_len => n as usize,
+        n => {
+            return Err(RpcErr::ServerError(format!(
+                "{n} neither within the range [1,{val_len}] nor the range [-3,-1]"
+            )));
+        }
+    };
 
+    let ff_num = snap.as_ref().map(|s| s.get_finalized_number()).unwrap_or(0);
+    let min_walk = ff_num.max(1);
+    let mut last_hdr = head_hdr;
+    let mut confirmed = std::collections::HashSet::with_capacity(val_len);
+    confirmed.insert(last_hdr.coinbase);
+    let mut count = 1usize;
+    while confirmed.len() < threshold && count <= 1000 && last_hdr.number > min_walk {
+        let Some(parent) = bsc_ctx
+            .store
+            .get_block_header_by_hash(last_hdr.parent_hash)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        else {
+            break;
+        };
+        confirmed.insert(parent.coinbase);
+        last_hdr = parent;
+        count += 1;
+    }
+
+    let best_num = ff_num.max(last_hdr.number);
     let hdr = bsc_ctx
         .store
         .get_block_header(best_num)
@@ -505,6 +546,9 @@ async fn enrich_admin_node_info(
             .entry("protocols")
             .or_insert_with(|| Value::Object(Default::default()));
         if let Value::Object(p_obj) = protocols {
+            if let Some(Value::Object(eth_obj)) = p_obj.get_mut("eth") {
+                eth_obj.insert("difficulty".to_string(), json!(format!("{td:#x}")));
+            }
             p_obj.insert(
                 "bsc".to_string(),
                 json!({

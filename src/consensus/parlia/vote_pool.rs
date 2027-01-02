@@ -45,9 +45,19 @@ struct VotePoolInner {
 
 /// Concurrent Fast Finality vote pool shared by BSC P2P (`VotesPacket` `0x01`), block import,
 /// and PoSA miner.
-#[derive(Default)]
 pub struct VotePool {
     inner: RwLock<VotePoolInner>,
+    new_votes_tx: tokio::sync::broadcast::Sender<VoteEnvelope>,
+}
+
+impl Default for VotePool {
+    fn default() -> Self {
+        let (new_votes_tx, _) = tokio::sync::broadcast::channel(1024);
+        Self {
+            inner: RwLock::new(VotePoolInner::default()),
+            new_votes_tx,
+        }
+    }
 }
 
 impl std::fmt::Debug for VotePool {
@@ -60,6 +70,11 @@ impl std::fmt::Debug for VotePool {
 impl VotePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Subscribes to newly inserted or promoted [`VoteEnvelope`]s for WS `newVotes` and filters.
+    pub fn subscribe_new_votes(&self) -> tokio::sync::broadcast::Receiver<VoteEnvelope> {
+        self.new_votes_tx.subscribe()
     }
 
     pub fn len(&self) -> usize {
@@ -129,7 +144,12 @@ impl VotePool {
             return VoteInsertOutcome::BufferedFuture;
         }
 
-        Self::insert_into_cur_locked(&mut guard, vote)
+        let outcome = Self::insert_into_cur_locked(&mut guard, vote.clone());
+        drop(guard);
+        if outcome == VoteInsertOutcome::Inserted {
+            let _ = self.new_votes_tx.send(vote);
+        }
+        outcome
     }
 
     fn insert_into_cur_locked(
@@ -187,11 +207,16 @@ impl VotePool {
             .range(..=new_head_number)
             .map(|(&h, _)| h)
             .collect();
+        let mut promoted = Vec::new();
         for h in ready_heights {
             if let Some(votes) = guard.future_votes.remove(&h) {
                 guard.total_votes = guard.total_votes.saturating_sub(votes.len());
                 for vote in votes {
-                    let _ = Self::insert_into_cur_locked(&mut guard, vote);
+                    if Self::insert_into_cur_locked(&mut guard, vote.clone())
+                        == VoteInsertOutcome::Inserted
+                    {
+                        promoted.push(vote);
+                    }
                 }
             }
         }
@@ -211,6 +236,10 @@ impl VotePool {
                     }
                 }
             }
+        }
+        drop(guard);
+        for vote in promoted {
+            let _ = self.new_votes_tx.send(vote);
         }
     }
 

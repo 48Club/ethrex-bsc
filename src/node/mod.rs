@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -29,7 +29,11 @@ use ethrex_p2p::{
     utils::public_key_from_signing_key,
 };
 use ethrex_rpc::{
-    ClientVersion, LogQueryLimits, RpcNamespace, WebSocketConfig, bind_api_with_custom_handler,
+    ClientVersion, DEFAULT_BATCH_RESPONSE_MAX_SIZE, DEFAULT_HTTP_BODY_LIMIT,
+    DEFAULT_HTTP_WRITE_TIMEOUT, DEFAULT_RPC_EVM_TIMEOUT, DEFAULT_RPC_GAS_CAP,
+    DEFAULT_RPC_TX_FEE_CAP, DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT, DEFAULT_RPC_TX_SYNC_TIMEOUT,
+    LogQueryLimits, PublicRpcSecurityConfig, RpcNamespace, WS_MAX_MESSAGE_SIZE, WebSocketConfig,
+    bind_api_with_security,
 };
 use ethrex_storage::{EngineType, Store};
 use rand::rngs::OsRng;
@@ -38,7 +42,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     chainspec::BscChainSpec,
-    consensus::parlia::{BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, VotePool},
+    consensus::parlia::{
+        BlsSigner, DbSnapshotProvider, HeaderVerifier, Parlia, SnapshotProvider, VotePool,
+    },
     evm::{BscBlockExecutor, BscChainExtension},
     rpc::BscRpcHandler,
     shared::{BscNodeContext, EvnConfig, MiningControl},
@@ -80,6 +86,31 @@ pub struct BscNodeConfig {
     pub target_gas_limit: u64,
     pub bls_signer: Option<Arc<BlsSigner>>,
     pub evn: Arc<EvnConfig>,
+    pub http_api: HashSet<RpcNamespace>,
+    pub ws_api: HashSet<RpcNamespace>,
+    pub http_vhosts: Vec<String>,
+    pub http_cors_domains: Vec<String>,
+    pub ws_origins: Vec<String>,
+    pub http_prefix: String,
+    pub ws_prefix: String,
+    pub rpc_evm_timeout: Duration,
+    pub rpc_tx_fee_cap: f64,
+    pub rpc_allow_unprotected_txs: bool,
+    pub rpc_gas_cap: u64,
+    pub rpc_range_limit: u64,
+    pub rpc_log_query_limit: usize,
+    pub batch_request_limit: usize,
+    pub batch_response_max_size: usize,
+    pub rpc_tx_sync_default_timeout: Duration,
+    pub rpc_tx_sync_max_timeout: Duration,
+    pub diff_block: bool,
+    pub identity: String,
+}
+
+pub fn default_public_rpc_namespaces() -> HashSet<RpcNamespace> {
+    [RpcNamespace::Eth, RpcNamespace::Net, RpcNamespace::Web3]
+        .into_iter()
+        .collect()
 }
 
 impl BscNodeConfig {
@@ -87,6 +118,7 @@ impl BscNodeConfig {
     pub fn in_memory_dev(chain_spec: Arc<BscChainSpec>, signer: Option<MinerSigner>) -> Self {
         let etherbase = signer.as_ref().map(|s| s.address());
         let gas_limit = chain_spec.genesis.gas_limit;
+        let default_ns = default_public_rpc_namespaces();
         Self {
             chain_spec,
             datadir: PathBuf::new(),
@@ -112,6 +144,25 @@ impl BscNodeConfig {
             target_gas_limit: gas_limit,
             bls_signer: None,
             evn: Arc::new(EvnConfig::default()),
+            http_api: default_ns.clone(),
+            ws_api: default_ns,
+            http_vhosts: vec!["localhost".to_string()],
+            http_cors_domains: Vec::new(),
+            ws_origins: Vec::new(),
+            http_prefix: String::new(),
+            ws_prefix: String::new(),
+            rpc_evm_timeout: DEFAULT_RPC_EVM_TIMEOUT,
+            rpc_tx_fee_cap: DEFAULT_RPC_TX_FEE_CAP,
+            rpc_allow_unprotected_txs: false,
+            rpc_gas_cap: DEFAULT_RPC_GAS_CAP,
+            rpc_range_limit: 5_000,
+            rpc_log_query_limit: 0,
+            batch_request_limit: 1_000,
+            batch_response_max_size: DEFAULT_BATCH_RESPONSE_MAX_SIZE,
+            rpc_tx_sync_default_timeout: DEFAULT_RPC_TX_SYNC_TIMEOUT,
+            rpc_tx_sync_max_timeout: DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT,
+            diff_block: false,
+            identity: String::new(),
         }
     }
 }
@@ -123,6 +174,7 @@ pub struct BscNodeHandle {
     pub importer: BscBlockImporter,
     pub miner: Option<BscMiner>,
     pub http_local_addr: Option<SocketAddr>,
+    pub ws_local_addr: Option<SocketAddr>,
     pub authrpc_local_addr: Option<SocketAddr>,
     pub cancel_token: CancellationToken,
     pub tracker: TaskTracker,
@@ -170,6 +222,40 @@ impl BscNodeHandle {
 
         let snapshot_provider =
             Arc::new(DbSnapshotProvider::new(store.clone(), cfg.chain_spec.clone(), 2048));
+        // Sync Store safe/finalized pointers at startup so `safe`/`finalized` tags resolve immediately.
+        if let Ok(latest_num) = store.get_latest_block_number()
+            && let Ok(Some(head_hdr)) = store.get_block_header(latest_num)
+        {
+            let head_hash = head_hdr.hash();
+            let snap = snapshot_provider.snapshot(head_hash).ok().flatten();
+            let safe_hash = snap
+                .as_ref()
+                .filter(|s| !s.vote_data.target_hash.is_zero())
+                .map(|s| s.vote_data.target_hash)
+                .unwrap_or_else(|| cfg.chain_spec.genesis_hash());
+            let finalized_hash = snap
+                .as_ref()
+                .filter(|s| !s.vote_data.source_hash.is_zero())
+                .map(|s| s.vote_data.source_hash)
+                .unwrap_or_else(|| cfg.chain_spec.genesis_hash());
+            if store
+                .get_finalized_block_number()
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let _ = ethrex_blockchain::fork_choice::apply_fork_choice(
+                    &store,
+                    head_hash,
+                    safe_hash,
+                    finalized_hash,
+                    None,
+                )
+                .await;
+            }
+        }
+
         let header_verifier = Arc::new(HeaderVerifier::new(Parlia::new(cfg.chain_spec.clone())));
         let executor = Arc::new(BscBlockExecutor::new(
             cfg.chain_spec.clone(),
@@ -189,8 +275,7 @@ impl BscNodeHandle {
 
         let etherbase = cfg
             .etherbase
-            .or_else(|| cfg.miner_signer.as_ref().map(|s| s.address()))
-            .unwrap_or_default();
+            .or_else(|| cfg.miner_signer.as_ref().map(|s| s.address()));
         let mining = Arc::new(MiningControl::new(
             cfg.mining_enabled,
             etherbase,
@@ -200,7 +285,7 @@ impl BscNodeHandle {
         ));
         let vote_pool = Arc::new(VotePool::new());
 
-        let ctx = BscNodeContext::new(
+        let mut ctx = BscNodeContext::new(
             cfg.chain_spec.clone(),
             store,
             blockchain,
@@ -212,6 +297,7 @@ impl BscNodeHandle {
             mining,
             cfg.evn.clone(),
         );
+        ctx.diff_block = cfg.diff_block;
 
         let cancel_token = CancellationToken::new();
         let tracker = TaskTracker::new();
@@ -228,6 +314,7 @@ impl BscNodeHandle {
             importer,
             miner,
             http_local_addr: None,
+            ws_local_addr: None,
             authrpc_local_addr: None,
             cancel_token,
             tracker,
@@ -356,33 +443,60 @@ impl BscNodeHandle {
         )
         .await;
 
-        let ws_cfg = cfg.ws_addr.map(|addr| WebSocketConfig {
-            addr,
-            subscription_manager: ethrex_rpc::SubscriptionManager::spawn(self.ctx.store.clone()),
+        let ws_mgr = cfg
+            .ws_addr
+            .map(|_| ethrex_rpc::SubscriptionManager::spawn(self.ctx.store.clone()));
+        let ws_cfg = cfg.ws_addr.zip(ws_mgr.clone()).map(|(addr, subscription_manager)| {
+            WebSocketConfig {
+                addr,
+                subscription_manager,
+            }
         });
 
-        let allowed_namespaces: HashSet<RpcNamespace> = [
-            RpcNamespace::Eth,
-            RpcNamespace::Net,
-            RpcNamespace::Web3,
-            RpcNamespace::Mempool,
-            RpcNamespace::Admin,
-            RpcNamespace::Debug,
-        ]
-        .into_iter()
-        .collect();
+        let allowed_namespaces = cfg.http_api.clone();
+        let security = PublicRpcSecurityConfig {
+            http_vhosts: cfg.http_vhosts.clone(),
+            http_cors_domains: cfg.http_cors_domains.clone(),
+            ws_origins: cfg.ws_origins.clone(),
+            http_prefix: cfg.http_prefix.clone(),
+            ws_prefix: cfg.ws_prefix.clone(),
+            http_body_limit: DEFAULT_HTTP_BODY_LIMIT,
+            ws_message_size_limit: WS_MAX_MESSAGE_SIZE,
+            batch_request_limit: cfg.batch_request_limit,
+            batch_response_max_size: cfg.batch_response_max_size,
+            http_write_timeout: DEFAULT_HTTP_WRITE_TIMEOUT,
+            strict_http_validation: true,
+            ws_allowed_namespaces: Some(cfg.ws_api.clone()),
+            rpc_evm_timeout: cfg.rpc_evm_timeout,
+            rpc_tx_fee_cap: cfg.rpc_tx_fee_cap,
+            rpc_allow_unprotected_txs: cfg.rpc_allow_unprotected_txs,
+            rpc_tx_sync_default_timeout: cfg.rpc_tx_sync_default_timeout,
+            rpc_tx_sync_max_timeout: cfg.rpc_tx_sync_max_timeout,
+            rpc_log_query_limit: cfg.rpc_log_query_limit,
+        };
+        let log_query_limits = LogQueryLimits::new(
+            cfg.rpc_range_limit,
+            ethrex_rpc::DEFAULT_MAX_LOGS_PER_RESPONSE,
+            ethrex_rpc::DEFAULT_MAX_LOG_QUERY_WORK,
+            ethrex_rpc::DEFAULT_LOG_QUERY_WORK_BUDGET,
+        );
 
+        let client_name = if cfg.identity.trim().is_empty() {
+            "ethrex-bsc".to_string()
+        } else {
+            format!("ethrex-bsc/{}", cfg.identity.trim())
+        };
         let client_version = ClientVersion::new(
-            "ethrex-bsc".to_string(),
+            client_name,
             env!("CARGO_PKG_VERSION").to_string(),
             "bsc".to_string(),
             env!("ETHREX_BSC_GIT_SHA").to_string(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
-            "nightly".to_string(),
+            env!("ETHREX_BSC_RUSTC_VERSION").to_string(),
         );
 
         let rpc_handler = Arc::new(BscRpcHandler::new(self.ctx.clone()));
-        let bound_rpc = bind_api_with_custom_handler(
+        let bound_rpc = bind_api_with_security(
             self.cancel_token.clone(),
             cfg.http_addr,
             ws_cfg,
@@ -396,14 +510,15 @@ impl BscNodeHandle {
             client_version,
             None,
             cfg.target_gas_limit,
-            50_000_000,
+            cfg.rpc_gas_cap,
             String::from_utf8_lossy(&cfg.extra_data).into_owned(),
             allowed_namespaces,
-            LogQueryLimits::default(),
+            log_query_limits,
             128 * 1024 * 1024,
             Default::default(),
             None,
             Some(rpc_handler),
+            security,
         )
         .await?;
 
@@ -412,8 +527,67 @@ impl BscNodeHandle {
                 .attach_p2p_sync(shared_syncer, peer_handler);
         }
 
-        self.http_local_addr = Some(bound_rpc.http_local_addr()?);
+        let http_local_addr = bound_rpc.http_local_addr()?;
+        self.http_local_addr = Some(http_local_addr);
+        self.ws_local_addr = if cfg.ws_addr == Some(cfg.http_addr) {
+            Some(http_local_addr)
+        } else {
+            bound_rpc.ws_local_addr().transpose()?
+        };
         self.authrpc_local_addr = Some(bound_rpc.authrpc_local_addr()?);
+
+        if let Some(sub_mgr) = ws_mgr {
+            use ethrex_rpc::SubscriptionManagerProtocol as _;
+            // Forward canonical heads from BscEventBus (P2P import + local miner) and
+            // SyncManager store notifications.
+            let mut heads_rx = self.ctx.events.new_heads.subscribe();
+            let mut finalized_rx = self.ctx.events.finalized_headers.subscribe();
+            let mut receipts_rx = self.ctx.events.block_receipts.subscribe();
+            let mut votes_rx = self.ctx.vote_pool.subscribe_new_votes();
+            let mut sync_rx = self.ctx.store.sync_status_changes();
+            let store_for_ws = self.ctx.store.clone();
+            let cancel = self.cancel_token.clone();
+            self.tracker.spawn(async move {
+                let mut last_head = store_for_ws
+                    .get_latest_block_number()
+                    .ok()
+                    .and_then(|n| store_for_ws.get_block_header(n).ok().flatten())
+                    .map(|h| h.hash());
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        Ok(header) = heads_rx.recv() => {
+                            let h = header.hash();
+                            if last_head != Some(h) {
+                                last_head = Some(h);
+                                let _ = sub_mgr.new_head(header);
+                            }
+                        }
+                        Ok(fin_header) = finalized_rx.recv() => {
+                            let _ = sub_mgr.new_finalized_header(fin_header);
+                        }
+                        Ok(receipts) = receipts_rx.recv() => {
+                            let _ = sub_mgr.new_block_receipts(receipts);
+                        }
+                        Ok(vote) = votes_rx.recv() => {
+                            let _ = sub_mgr.new_vote(vote.to_go_bsc_json().to_string());
+                        }
+                        Ok(()) = sync_rx.changed() => {
+                            if let Ok(n) = store_for_ws.get_latest_block_number()
+                                && let Ok(Some(header)) = store_for_ws.get_block_header(n)
+                            {
+                                let h = header.hash();
+                                if last_head != Some(h) {
+                                    last_head = Some(h);
+                                    let _ = sub_mgr.new_head(header);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         self.tracker.spawn(async move {
             let _ = bound_rpc.serve().await;
         });
