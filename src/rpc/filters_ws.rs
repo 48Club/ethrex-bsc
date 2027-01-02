@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -13,19 +13,24 @@ use std::{
 use ethereum_types::H256;
 use ethrex_common::types::BlockHeader;
 use ethrex_rpc::{RpcApiContext, RpcErr, dispatch_builtin_request_value, utils::RpcRequest};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    consensus::parlia::{VoteEnvelope, util::calculate_millisecond_timestamp},
-    evm::executor::resolve_or_backfill_total_difficulty,
+    consensus::parlia::VoteEnvelope,
     shared::{BscNodeContext, CanonicalBlockReceiptsEvent},
 };
 
 const FILTER_TTL: Duration = Duration::from_secs(300);
+const FILTER_REAP_INTERVAL: Duration = Duration::from_secs(60);
 const FILTER_MAX_HASHES: usize = 4_096;
+/// Hard cap on concurrently active BSC polling filters.
+pub const MAX_BSC_ACTIVE_FILTERS: usize = 1_024;
+/// Hard cap on concurrently active BSC WebSocket subscriptions.
+pub const MAX_BSC_WS_SUBSCRIPTIONS: usize = 4_096;
 /// Matches `maxTxHashes = 200` in `go-bsc` `eth/filters/api.go`.
 pub const MAX_TX_RECEIPT_SUBSCRIPTION_HASHES: usize = 200;
 const TX_RECEIPT_GRACE_PERIOD: Duration = Duration::from_secs(12);
@@ -40,6 +45,19 @@ fn next_bsc_filter_id() -> String {
 fn next_bsc_sub_id() -> String {
     let n = NEXT_BSC_ID.fetch_add(1, Ordering::Relaxed);
     format!("0xb5c1000000000000{n:016x}")
+}
+
+/// Returns `true` if `id` is a valid hex quantity strictly wider than `u64` (up to 128 bits),
+/// which upstream `ethrex-rpc` would otherwise reject with a `u64` parse error instead of
+/// `"filter not found"`.
+pub fn is_wide_bsc_hex_filter_id(id: &str) -> bool {
+    let Some(digits) = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) else {
+        return false;
+    };
+    if digits.len() <= 16 || digits.len() > 32 || digits.starts_with('0') {
+        return false;
+    }
+    digits.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 struct BscFilterEntry {
@@ -57,14 +75,31 @@ pub struct BscFilterRegistry {
 impl std::fmt::Debug for BscFilterRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BscFilterRegistry")
-            .field("active_filters", &self.filters.lock().unwrap().len())
+            .field("active_filters", &self.filters.lock().len())
             .finish()
     }
 }
 
 impl BscFilterRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let reg = Self::default();
+        let weak: Weak<Mutex<HashMap<String, BscFilterEntry>>> = Arc::downgrade(&reg.filters);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(FILTER_REAP_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut map = arc.lock();
+                    Self::prune_expired_locked(&mut map);
+                }
+            });
+        }
+        reg
     }
 
     fn prune_expired_locked(map: &mut HashMap<String, BscFilterEntry>) {
@@ -79,7 +114,14 @@ impl BscFilterRegistry {
         });
     }
 
-    pub fn new_votes_filter(&self, mut rx: broadcast::Receiver<VoteEnvelope>) -> String {
+    pub fn new_votes_filter(&self, mut rx: broadcast::Receiver<VoteEnvelope>) -> Result<String, RpcErr> {
+        {
+            let mut map = self.filters.lock();
+            Self::prune_expired_locked(&mut map);
+            if map.len() >= MAX_BSC_ACTIVE_FILTERS {
+                return Err(RpcErr::ServerError("max filter limit reached".into()));
+            }
+        }
         let id = next_bsc_filter_id();
         let hashes = Arc::new(Mutex::new(Vec::new()));
         let cancel = CancellationToken::new();
@@ -93,7 +135,7 @@ impl BscFilterRegistry {
                     res = rx.recv() => match res {
                         Ok(vote) => {
                             let h = vote.hash();
-                            let mut g = task_hashes.lock().unwrap();
+                            let mut g = task_hashes.lock();
                             if g.len() < FILTER_MAX_HASHES {
                                 g.push(h);
                             }
@@ -105,9 +147,7 @@ impl BscFilterRegistry {
             }
         });
 
-        let mut map = self.filters.lock().unwrap();
-        Self::prune_expired_locked(&mut map);
-        map.insert(
+        self.filters.lock().insert(
             id.clone(),
             BscFilterEntry {
                 hashes,
@@ -115,13 +155,20 @@ impl BscFilterRegistry {
                 cancel,
             },
         );
-        id
+        Ok(id)
     }
 
     pub fn new_finalized_header_filter(
         &self,
         mut rx: broadcast::Receiver<BlockHeader>,
-    ) -> String {
+    ) -> Result<String, RpcErr> {
+        {
+            let mut map = self.filters.lock();
+            Self::prune_expired_locked(&mut map);
+            if map.len() >= MAX_BSC_ACTIVE_FILTERS {
+                return Err(RpcErr::ServerError("max filter limit reached".into()));
+            }
+        }
         let id = next_bsc_filter_id();
         let hashes = Arc::new(Mutex::new(Vec::new()));
         let cancel = CancellationToken::new();
@@ -135,7 +182,7 @@ impl BscFilterRegistry {
                     res = rx.recv() => match res {
                         Ok(hdr) => {
                             let h = hdr.hash();
-                            let mut g = task_hashes.lock().unwrap();
+                            let mut g = task_hashes.lock();
                             if g.len() < FILTER_MAX_HASHES {
                                 g.push(h);
                             }
@@ -147,9 +194,7 @@ impl BscFilterRegistry {
             }
         });
 
-        let mut map = self.filters.lock().unwrap();
-        Self::prune_expired_locked(&mut map);
-        map.insert(
+        self.filters.lock().insert(
             id.clone(),
             BscFilterEntry {
                 hashes,
@@ -157,22 +202,29 @@ impl BscFilterRegistry {
                 cancel,
             },
         );
-        id
+        Ok(id)
     }
 
-    /// Returns `Some(Ok(changes))` if `id` is owned by this registry, or `None` to fall through.
+    /// Returns `true` if `id` is currently owned by this registry (after pruning expired entries).
+    pub fn contains(&self, id: &str) -> bool {
+        let mut map = self.filters.lock();
+        Self::prune_expired_locked(&mut map);
+        map.contains_key(id)
+    }
+
+    /// Returns `Some(changes)` if `id` is owned by this registry, or `None` to fall through.
     pub fn get_filter_changes(&self, id: &str) -> Option<Vec<H256>> {
-        let mut map = self.filters.lock().unwrap();
+        let mut map = self.filters.lock();
         Self::prune_expired_locked(&mut map);
         let entry = map.get_mut(id)?;
         entry.last_polled = Instant::now();
-        let mut g = entry.hashes.lock().unwrap();
+        let mut g = entry.hashes.lock();
         Some(std::mem::take(&mut *g))
     }
 
     /// Returns `true` if `id` was owned and uninstalled, or `false` to fall through.
     pub fn uninstall_filter(&self, id: &str) -> bool {
-        let mut map = self.filters.lock().unwrap();
+        let mut map = self.filters.lock();
         Self::prune_expired_locked(&mut map);
         if let Some(entry) = map.remove(id) {
             entry.cancel.cancel();
@@ -183,23 +235,67 @@ impl BscFilterRegistry {
     }
 }
 
+type WsSubMap = HashMap<String, (CancellationToken, mpsc::Sender<String>)>;
+
 /// Manages active custom WebSocket subscriptions (`newVotes`, `newFinalizedHeaders`, `transactionReceipts`).
 #[derive(Debug, Default, Clone)]
 pub struct BscWsSubscriptionRegistry {
-    subs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    subs: Arc<Mutex<WsSubMap>>,
 }
 
 impl BscWsSubscriptionRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let reg = Self::default();
+        let weak = Arc::downgrade(&reg.subs);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(FILTER_REAP_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut map = arc.lock();
+                    map.retain(|_, (cancel, tx)| {
+                        if tx.is_closed() {
+                            cancel.cancel();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            });
+        }
+        reg
     }
 
-    pub fn insert(&self, id: String, cancel: CancellationToken) {
-        self.subs.lock().unwrap().insert(id, cancel);
+    pub fn try_insert(
+        &self,
+        id: String,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<String>,
+    ) -> Result<(), RpcErr> {
+        let mut map = self.subs.lock();
+        map.retain(|_, (c, t)| {
+            if t.is_closed() {
+                c.cancel();
+                false
+            } else {
+                true
+            }
+        });
+        if map.len() >= MAX_BSC_WS_SUBSCRIPTIONS {
+            return Err(RpcErr::ServerError("max subscription limit reached".into()));
+        }
+        map.insert(id, (cancel, tx));
+        Ok(())
     }
 
     pub fn unsubscribe(&self, id: &str) -> bool {
-        if let Some(cancel) = self.subs.lock().unwrap().remove(id) {
+        if let Some((cancel, _)) = self.subs.lock().remove(id) {
             cancel.cancel();
             true
         } else {
@@ -236,13 +332,9 @@ fn format_ws_notification(sub_id: &str, result: &Value) -> String {
     .unwrap_or_default()
 }
 
-/// Formats a finalized `BlockHeader` using the built-in RPC header schema enriched with BSC
-/// `milliTimestamp` and `totalDifficulty`.
-async fn format_finalized_header_json(
-    header: &BlockHeader,
-    api_ctx: &RpcApiContext,
-    bsc_ctx: &BscNodeContext,
-) -> Value {
+/// Formats a finalized `BlockHeader` matching `go-bsc` `types.Header.MarshalJSON()`
+/// (`core/types/gen_header_json.go`), which omits `totalDifficulty` and `milliTimestamp`.
+async fn format_finalized_header_json(header: &BlockHeader, api_ctx: &RpcApiContext) -> Value {
     let block_hash = header.hash();
     let hash_hex = format!("{block_hash:#x}");
     let req = RpcRequest {
@@ -254,38 +346,67 @@ async fn format_finalized_header_json(
         ]),
     };
     if let Ok(Value::Object(mut map)) = dispatch_builtin_request_value(&req, api_ctx).await {
-        let td = resolve_or_backfill_total_difficulty(&bsc_ctx.store, header, block_hash);
-        let ms = calculate_millisecond_timestamp(header);
-        map.insert("totalDifficulty".to_string(), json!(format!("{td:#x}")));
-        map.insert("milliTimestamp".to_string(), json!(format!("{ms:#x}")));
+        map.remove("totalDifficulty");
+        map.remove("milliTimestamp");
         return Value::Object(map);
     }
 
     // Fallback when header is formatted outside stored canonical view.
-    let td = resolve_or_backfill_total_difficulty(&bsc_ctx.store, header, block_hash);
-    let ms = calculate_millisecond_timestamp(header);
-    json!({
-        "number": format!("{:#x}", header.number),
-        "hash": hash_hex,
-        "parentHash": format!("{:#x}", header.parent_hash),
-        "miner": format!("{:#x}", header.coinbase),
-        "stateRoot": format!("{:#x}", header.state_root),
-        "transactionsRoot": format!("{:#x}", header.transactions_root),
-        "receiptsRoot": format!("{:#x}", header.receipts_root),
-        "difficulty": format!("{:#x}", header.difficulty),
-        "totalDifficulty": format!("{td:#x}"),
-        "gasLimit": format!("{:#x}", header.gas_limit),
-        "gasUsed": format!("{:#x}", header.gas_used),
-        "timestamp": format!("{:#x}", header.timestamp),
-        "milliTimestamp": format!("{ms:#x}"),
-        "extraData": format!("0x{}", hex::encode(&header.extra_data)),
-    })
+    let mut map = serde_json::Map::new();
+    map.insert("parentHash".to_string(), json!(format!("{:#x}", header.parent_hash)));
+    map.insert("sha3Uncles".to_string(), json!(format!("{:#x}", header.ommers_hash)));
+    map.insert("miner".to_string(), json!(format!("{:#x}", header.coinbase)));
+    map.insert("stateRoot".to_string(), json!(format!("{:#x}", header.state_root)));
+    map.insert("transactionsRoot".to_string(), json!(format!("{:#x}", header.transactions_root)));
+    map.insert("receiptsRoot".to_string(), json!(format!("{:#x}", header.receipts_root)));
+    map.insert("logsBloom".to_string(), json!(format!("{:#x}", header.logs_bloom)));
+    map.insert("difficulty".to_string(), json!(format!("{:#x}", header.difficulty)));
+    map.insert("number".to_string(), json!(format!("{:#x}", header.number)));
+    map.insert("gasLimit".to_string(), json!(format!("{:#x}", header.gas_limit)));
+    map.insert("gasUsed".to_string(), json!(format!("{:#x}", header.gas_used)));
+    map.insert("timestamp".to_string(), json!(format!("{:#x}", header.timestamp)));
+    map.insert("extraData".to_string(), json!(format!("0x{}", hex::encode(&header.extra_data))));
+    map.insert("mixHash".to_string(), json!(format!("{:#x}", header.prev_randao)));
+    map.insert("nonce".to_string(), json!(format!("0x{:016x}", header.nonce)));
+    map.insert("hash".to_string(), json!(hash_hex));
+    if let Some(base_fee) = header.base_fee_per_gas {
+        map.insert("baseFeePerGas".to_string(), json!(format!("{base_fee:#x}")));
+    }
+    if let Some(wr) = header.withdrawals_root {
+        map.insert("withdrawalsRoot".to_string(), json!(format!("{wr:#x}")));
+    }
+    if let Some(bgu) = header.blob_gas_used {
+        map.insert("blobGasUsed".to_string(), json!(format!("{bgu:#x}")));
+    }
+    if let Some(ebg) = header.excess_blob_gas {
+        map.insert("excessBlobGas".to_string(), json!(format!("{ebg:#x}")));
+    }
+    if let Some(pbr) = header.parent_beacon_block_root {
+        map.insert("parentBeaconBlockRoot".to_string(), json!(format!("{pbr:#x}")));
+    }
+    if let Some(rh) = header.requests_hash {
+        map.insert("requestsHash".to_string(), json!(format!("{rh:#x}")));
+    }
+    if let Some(bal) = header.block_access_list_hash {
+        map.insert("blockAccessListHash".to_string(), json!(format!("{bal:#x}")));
+    }
+    Value::Object(map)
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct TransactionReceiptsFilter {
     #[serde(rename = "transactionHashes", default)]
     transaction_hashes: Vec<H256>,
+}
+
+/// Non-blocking send helper that drops notification on slow consumers and signals disconnect on
+/// closed sockets so fanout never blocks or spawns unbounded tasks.
+fn try_send_notification(out_tx: &mpsc::Sender<String>, msg: String) -> bool {
+    match out_tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 /// Handles `eth_subscribe` for BSC extension types (`"newVotes"`, `"newFinalizedHeaders"`,
@@ -307,7 +428,9 @@ pub async fn handle_bsc_subscribe(
             }
             let id = next_bsc_sub_id();
             let cancel = CancellationToken::new();
-            ws_subs.insert(id.clone(), cancel.clone());
+            if let Err(e) = ws_subs.try_insert(id.clone(), cancel.clone(), out_tx.clone()) {
+                return Some(Err(e));
+            }
             let mut rx = bsc_ctx.events.subscribe_votes();
             let task_id = id.clone();
             let registry = ws_subs.clone();
@@ -315,10 +438,11 @@ pub async fn handle_bsc_subscribe(
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = out_tx.closed() => break,
                         res = rx.recv() => match res {
                             Ok(vote) => {
                                 let payload = format_vote_envelope_json(&vote);
-                                if out_tx.send(format_ws_notification(&task_id, &payload)).await.is_err() {
+                                if !try_send_notification(&out_tx, format_ws_notification(&task_id, &payload)) {
                                     break;
                                 }
                             }
@@ -339,20 +463,22 @@ pub async fn handle_bsc_subscribe(
             }
             let id = next_bsc_sub_id();
             let cancel = CancellationToken::new();
-            ws_subs.insert(id.clone(), cancel.clone());
+            if let Err(e) = ws_subs.try_insert(id.clone(), cancel.clone(), out_tx.clone()) {
+                return Some(Err(e));
+            }
             let mut rx = bsc_ctx.events.subscribe_finalized_headers();
             let task_id = id.clone();
             let api_ctx = api_ctx.clone();
-            let bsc_ctx = bsc_ctx.clone();
             let registry = ws_subs.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = out_tx.closed() => break,
                         res = rx.recv() => match res {
                             Ok(hdr) => {
-                                let payload = format_finalized_header_json(&hdr, &api_ctx, &bsc_ctx).await;
-                                if out_tx.send(format_ws_notification(&task_id, &payload)).await.is_err() {
+                                let payload = format_finalized_header_json(&hdr, &api_ctx).await;
+                                if !try_send_notification(&out_tx, format_ws_notification(&task_id, &payload)) {
                                     break;
                                 }
                             }
@@ -394,7 +520,9 @@ pub async fn handle_bsc_subscribe(
 
             let id = next_bsc_sub_id();
             let cancel = CancellationToken::new();
-            ws_subs.insert(id.clone(), cancel.clone());
+            if let Err(e) = ws_subs.try_insert(id.clone(), cancel.clone(), out_tx.clone()) {
+                return Some(Err(e));
+            }
             let mut rx = bsc_ctx.events.subscribe_block_receipts();
             let task_id = id.clone();
             let api_ctx = api_ctx.clone();
@@ -413,13 +541,14 @@ pub async fn handle_bsc_subscribe(
                     };
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = out_tx.closed() => break,
                         _ = sleep_fut => break,
                         res = rx.recv() => match res {
                             Ok(ev) => {
                                 let matched = collect_matching_receipts(&ev, wanted.as_ref(), &api_ctx).await;
                                 if !matched.is_empty() {
                                     let payload = Value::Array(matched.clone());
-                                    if out_tx.send(format_ws_notification(&task_id, &payload)).await.is_err() {
+                                    if !try_send_notification(&out_tx, format_ws_notification(&task_id, &payload)) {
                                         break;
                                     }
                                     if let Some(rem) = &mut pending {

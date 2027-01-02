@@ -133,7 +133,12 @@ impl BscNodeConfig {
             ws_api: dev_api,
             ws_origins: Some(Vec::new()),
             authrpc_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            jwt_secret: Bytes::from_static(&[0x42; 32]),
+            jwt_secret: {
+                use rand::RngCore;
+                let mut key = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut key);
+                Bytes::from(key.to_vec())
+            },
             rpc_gas_cap: 50_000_000,
             rpc_evm_timeout: Duration::from_secs(5),
             rpc_tx_sync_default_timeout: Duration::from_secs(5),
@@ -174,6 +179,7 @@ pub struct BscNodeHandle {
     pub http_local_addr: Option<SocketAddr>,
     pub ws_local_addr: Option<SocketAddr>,
     pub authrpc_local_addr: Option<SocketAddr>,
+    pub p2p_context: Option<P2PContext>,
     pub cancel_token: CancellationToken,
     pub tracker: TaskTracker,
 }
@@ -245,12 +251,31 @@ impl BscNodeHandle {
             diff_manager,
         ));
         let head_notifier = HeadNotifierSlot::default();
-        let chain_ext = Arc::new(BscChainExtension::with_rpc_policy_and_notifier(
-            executor.clone(),
-            cfg.rpc_tx_fee_cap_wei,
-            cfg.rpc_allow_unprotected_txs,
-            head_notifier.clone(),
-        ));
+        let vote_pool = Arc::new(VotePool::new());
+        let events = Arc::new(crate::shared::BscEventHub::new());
+        let init_head_num = store.get_latest_block_number().unwrap_or(0);
+        let init_head_hash = store
+            .get_canonical_block_hash_sync(init_head_num)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cfg.chain_spec.genesis_hash());
+        let init_finalized = store
+            .get_finalized_block_number_sync()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        events.seed_initial_head(init_head_hash, init_finalized);
+        vote_pool.set_vote_notifier(events.vote_sender());
+
+        let chain_ext = Arc::new(
+            BscChainExtension::with_rpc_policy_and_notifier(
+                executor.clone(),
+                cfg.rpc_tx_fee_cap_wei,
+                cfg.rpc_allow_unprotected_txs,
+                head_notifier.clone(),
+            )
+            .with_event_hub(events.clone(), vote_pool.clone()),
+        );
 
         let bc_opts = BlockchainOptions {
             chain_extension: Some(chain_ext),
@@ -272,9 +297,8 @@ impl BscNodeHandle {
             cfg.min_gas_price,
             cfg.target_gas_limit,
         ));
-        let vote_pool = Arc::new(VotePool::new());
 
-        let ctx = BscNodeContext::new_with_head_notifier(
+        let mut ctx = BscNodeContext::new_with_head_notifier(
             cfg.chain_spec.clone(),
             store,
             blockchain,
@@ -287,6 +311,8 @@ impl BscNodeHandle {
             cfg.evn.clone(),
             head_notifier,
         );
+        ctx.events = events;
+        ctx.vote_pool.set_vote_notifier(ctx.events.vote_sender());
 
         let peers = Arc::new(BscPeerRegistry::new());
         let importer =
@@ -304,6 +330,7 @@ impl BscNodeHandle {
             http_local_addr: None,
             ws_local_addr: None,
             authrpc_local_addr: None,
+            p2p_context: None,
             cancel_token,
             tracker,
         })
@@ -392,7 +419,9 @@ impl BscNodeHandle {
 
         let initiator = RLPxInitiator::spawn(p2p_context.clone());
         let bootnode_initiator = initiator.clone();
-        let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
+        let peer_handler = PeerHandler::new(peer_table.clone(), initiator)
+            .with_shared_chain_hooks(p2p_context.chain_hooks.clone());
+        self.p2p_context = cfg.p2p_enabled.then(|| p2p_context.clone());
 
         let backfill_config = BackfillConfig {
             mode: HistoryChain::Off,
@@ -456,12 +485,49 @@ impl BscNodeHandle {
                         );
                         let _ = tokio::task::spawn_blocking(move || {
                             for n in start..=end {
-                                if let Ok(Some(hdr)) = store_clone.get_block_header(n)
-                                    && let Ok(Some(body)) =
-                                        store_clone.get_block_body_by_hash_sync(hdr.hash())
-                                {
-                                    let _ = bc_clone
-                                        .add_block_pipeline(ethrex_common::types::Block::new(hdr, body), None);
+                                match store_clone.get_block_header(n) {
+                                    Ok(Some(hdr)) => match store_clone.get_block_body_by_hash_sync(hdr.hash()) {
+                                        Ok(Some(body)) => {
+                                            if let Err(err) = bc_clone.add_block_pipeline(
+                                                ethrex_common::types::Block::new(hdr, body),
+                                                None,
+                                            ) {
+                                                tracing::warn!(
+                                                    block = n,
+                                                    "[bsc_node] startup head-state replay failed: {err}"
+                                                );
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            tracing::warn!(
+                                                block = n,
+                                                "[bsc_node] startup head-state replay missing body"
+                                            );
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                block = n,
+                                                "[bsc_node] startup head-state replay body read error: {err}"
+                                            );
+                                            break;
+                                        }
+                                    },
+                                    Ok(None) => {
+                                        tracing::warn!(
+                                            block = n,
+                                            "[bsc_node] startup head-state replay missing header"
+                                        );
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            block = n,
+                                            "[bsc_node] startup head-state replay header read error: {err}"
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         })
@@ -559,7 +625,7 @@ impl BscNodeHandle {
             cfg.jwt_secret.clone(),
             shared_local_node.clone(),
             syncer,
-            peer_handler.clone(),
+            cfg.p2p_enabled.then_some(peer_handler.clone()),
             client_version,
             None,
             cfg.target_gas_limit,
@@ -655,14 +721,21 @@ impl BscNodeHandle {
     }
 
     pub async fn shutdown(self) {
+        if let Some(p2p_ctx) = &self.p2p_context {
+            let _ = p2p_ctx.stop_discovery(std::time::Duration::from_secs(3)).await;
+            let _ = p2p_ctx
+                .shutdown_snap_serving(std::time::Duration::from_secs(5))
+                .await;
+        }
         self.cancel_token.cancel();
-        self.ctx.diff_manager.flush().await;
         self.tracker.close();
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
             self.tracker.wait(),
         )
         .await;
+        // Drain 100% of committed diff records after block import/sync tasks have exited.
+        self.ctx.diff_manager.shutdown().await;
         let _ = self.ctx.store.shutdown().await;
     }
 }
@@ -678,7 +751,21 @@ fn load_or_create_node_key(datadir: &Path, in_memory: bool) -> eyre::Result<Secr
             .map_err(|e| eyre::eyre!("invalid node.key at {}: {e}", key_path.display()));
     }
     let sk = SecretKey::new(&mut OsRng);
-    fs::write(&key_path, sk.secret_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        f.write_all(&sk.secret_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&key_path, sk.secret_bytes())?;
+    }
     Ok(sk)
 }
 

@@ -409,14 +409,8 @@ impl NodeOpts {
             None => miner_signer.as_ref().map(|s| s.address()),
         };
 
-        let jwt_secret = match &self.authrpc_jwtsecret {
-            Some(path) => {
-                let txt = fs::read_to_string(path)?;
-                let raw = hex::decode(txt.trim().trim_start_matches("0x"))?;
-                Bytes::from(raw)
-            }
-            None => Bytes::from_static(&[0x48; 32]),
-        };
+        let jwt_secret =
+            load_or_create_jwt_secret(self.authrpc_jwtsecret.as_deref(), &datadir, in_memory)?;
 
         let mut whitelist = Vec::new();
         for id_str in &self.evn_whitelist_nodeids {
@@ -606,6 +600,120 @@ fn bnb_float_to_wei_opt(cap_bnb: f64) -> eyre::Result<Option<U256>> {
     Ok(Some(U256::from((wei_f.round() as u128).max(1))))
 }
 
+/// Loads or generates a cryptographically random 32-byte Engine API JWT secret (`0600` on Unix).
+pub fn load_or_create_jwt_secret(
+    jwt_path_opt: Option<&std::path::Path>,
+    datadir: &std::path::Path,
+    in_memory: bool,
+) -> eyre::Result<Bytes> {
+    use rand::RngCore;
+    if in_memory && jwt_path_opt.is_none() {
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        return Ok(Bytes::from(key.to_vec()));
+    }
+    let path = jwt_path_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(|| datadir.join("jwt.hex"));
+    if path.exists() {
+        let txt = fs::read_to_string(&path)?;
+        let stripped = txt
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| txt.trim().strip_prefix("0X"))
+            .unwrap_or_else(|| txt.trim());
+        let raw = hex::decode(stripped)
+            .map_err(|e| eyre::eyre!("invalid hex JWT secret at {}: {e}", path.display()))?;
+        eyre::ensure!(
+            raw.len() == 32,
+            "JWT secret at {} must be exactly 32 bytes (64 hex chars), got {} bytes",
+            path.display(),
+            raw.len()
+        );
+        return Ok(Bytes::from(raw));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    let hex_str = hex::encode(key);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(hex_str.as_bytes())?;
+        file.write_all(b"\n")?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, format!("{hex_str}\n"))?;
+    }
+    tracing::info!(path = %path.display(), "Generated random Engine API JWT secret");
+    Ok(Bytes::from(key.to_vec()))
+}
+
+/// Reads the next single RLP-encoded frame from a `BufReader` without buffering the whole file.
+fn read_next_rlp_frame<R: Read>(reader: &mut R) -> eyre::Result<Option<Vec<u8>>> {
+    const MAX_IMPORT_FRAME_BYTES: usize = 32 * 1024 * 1024;
+    let mut first = [0u8; 1];
+    match reader.read(&mut first)? {
+        0 => return Ok(None),
+        1 => {}
+        _ => unreachable!(),
+    }
+    let b0 = first[0];
+    let (prefix, payload_len) = if b0 < 0x80 {
+        (vec![b0], 0usize)
+    } else if b0 <= 0xb7 {
+        (vec![b0], (b0 - 0x80) as usize)
+    } else if b0 <= 0xbf {
+        let len_of_len = (b0 - 0xb7) as usize;
+        let mut len_buf = vec![0u8; len_of_len];
+        reader.read_exact(&mut len_buf)?;
+        let mut plen = 0usize;
+        for byte in &len_buf {
+            plen = plen.checked_shl(8).ok_or_else(|| eyre::eyre!("RLP length overflow"))? | (*byte as usize);
+        }
+        let mut p = Vec::with_capacity(1 + len_of_len);
+        p.push(b0);
+        p.extend_from_slice(&len_buf);
+        (p, plen)
+    } else if b0 <= 0xf7 {
+        (vec![b0], (b0 - 0xc0) as usize)
+    } else {
+        let len_of_len = (b0 - 0xf7) as usize;
+        let mut len_buf = vec![0u8; len_of_len];
+        reader.read_exact(&mut len_buf)?;
+        let mut plen = 0usize;
+        for byte in &len_buf {
+            plen = plen.checked_shl(8).ok_or_else(|| eyre::eyre!("RLP length overflow"))? | (*byte as usize);
+        }
+        let mut p = Vec::with_capacity(1 + len_of_len);
+        p.push(b0);
+        p.extend_from_slice(&len_buf);
+        (p, plen)
+    };
+    let total = prefix
+        .len()
+        .checked_add(payload_len)
+        .ok_or_else(|| eyre::eyre!("RLP frame size overflow"))?;
+    eyre::ensure!(
+        total <= MAX_IMPORT_FRAME_BYTES,
+        "RLP block frame size {total} exceeds limit {MAX_IMPORT_FRAME_BYTES}"
+    );
+    let mut frame = vec![0u8; total];
+    frame[..prefix.len()].copy_from_slice(&prefix);
+    reader.read_exact(&mut frame[prefix.len()..])?;
+    Ok(Some(frame))
+}
+
 /// Executes the parsed [`Cli`] command.
 pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
     match cli.command.unwrap_or(Subcommands::Node) {
@@ -664,14 +772,12 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
             cfg.mining_enabled = false;
             let node = BscNodeHandle::init_core(&cfg).await?;
 
-            let mut raw = Vec::new();
-            fs::File::open(&path)?.read_to_end(&mut raw)?;
-            let mut slice: &[u8] = &raw;
+            let file = fs::File::open(&path)?;
+            let mut reader = std::io::BufReader::new(file);
             let mut count = 0u64;
-            while !slice.is_empty() {
-                let (blk, rest) = Block::decode_unfinished(slice)
+            while let Some(frame) = read_next_rlp_frame(&mut reader)? {
+                let blk = Block::decode(&frame)
                     .map_err(|e| eyre::eyre!("failed to RLP-decode block after {count} blocks: {e}"))?;
-                slice = rest;
                 node.importer.import_block(blk, None).await?;
                 count += 1;
             }
@@ -761,5 +867,38 @@ mod tests {
 
         let true_cli = Cli::parse_from(["ethrex-bsc", "--chain", "dev", "--diffblock=true"]);
         assert_eq!(true_cli.opts.to_node_config().unwrap().diff_block_retention, Some(86_400));
+    }
+
+    #[test]
+    fn jwt_secret_generates_random_32_bytes_with_0600_and_rejects_bad_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = load_or_create_jwt_secret(None, dir.path(), false).unwrap();
+        assert_eq!(s1.len(), 32);
+        assert_ne!(s1.as_ref(), &[0u8; 32]);
+        assert_ne!(s1.as_ref(), &[0x48u8; 32]);
+
+        let jwt_path = dir.path().join("jwt.hex");
+        assert!(jwt_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&jwt_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reloading returns the exact same secret.
+        let s2 = load_or_create_jwt_secret(None, dir.path(), false).unwrap();
+        assert_eq!(s1, s2);
+
+        // Wrong byte length is rejected.
+        let bad = dir.path().join("bad.hex");
+        fs::write(&bad, "deadbeef\n").unwrap();
+        assert!(load_or_create_jwt_secret(Some(&bad), dir.path(), false).is_err());
+
+        // In-memory mode generates distinct random secrets per call.
+        let m1 = load_or_create_jwt_secret(None, dir.path(), true).unwrap();
+        let m2 = load_or_create_jwt_secret(None, dir.path(), true).unwrap();
+        assert_eq!(m1.len(), 32);
+        assert_ne!(m1, m2);
     }
 }

@@ -34,6 +34,8 @@ pub struct BscRpcHandler {
     ctx: BscNodeContext,
     cas20_cache: Arc<Cas20InfoCache>,
     cas20_semaphore: Arc<tokio::sync::Semaphore>,
+    diff_replay_semaphore: Arc<tokio::sync::Semaphore>,
+    tx_sync_semaphore: Arc<tokio::sync::Semaphore>,
     gpo: Arc<BscGasPriceOracle>,
     ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
     cors_domains: Option<Vec<String>>,
@@ -67,6 +69,8 @@ impl BscRpcHandler {
             ctx,
             cas20_cache: Arc::new(Cas20InfoCache::new()),
             cas20_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            diff_replay_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            tx_sync_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
             gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
             ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
             cors_domains,
@@ -85,8 +89,13 @@ impl BscRpcHandler {
     }
 
     pub fn with_tx_sync_timeouts(mut self, default_timeout: Duration, max_timeout: Duration) -> Self {
-        self.tx_sync_default_timeout = default_timeout;
-        self.tx_sync_max_timeout = max_timeout.max(default_timeout);
+        let max_t = if max_timeout.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            max_timeout
+        };
+        self.tx_sync_max_timeout = max_t;
+        self.tx_sync_default_timeout = default_timeout.min(max_t);
         self
     }
 }
@@ -144,27 +153,7 @@ impl CustomRpcHandler for BscRpcHandler {
                 Some(handle_get_uncle_null_raw(req, &self.ctx.store))
             }
             "eth_getDiffAccounts" | "eth_getDiffAccountsWithScope" => {
-                if !self.ctx.diff_manager.is_enabled() {
-                    return Some(Err(RpcErr::ServerError(
-                        "blockchain does not support get diff accounts (enable with --diffblock)"
-                            .to_string(),
-                    )));
-                }
-                let run = || {
-                    if req.method == "eth_getDiffAccounts" {
-                        diff::handle_get_diff_accounts_raw(req, &self.ctx)
-                    } else {
-                        diff::handle_get_diff_accounts_with_scope_raw(req, &self.ctx)
-                    }
-                };
-                let res = if tokio::runtime::Handle::try_current()
-                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-                {
-                    tokio::task::block_in_place(run)
-                } else {
-                    run()
-                };
-                Some(res)
+                diff::try_handle_diff_cached_raw(req, &self.ctx)
             }
             _ => None,
         }
@@ -192,6 +181,8 @@ impl CustomRpcHandler for BscRpcHandler {
                 | "eth_getTransactionsByBlockNumber"
                 | "eth_getTransactionReceiptsByBlockNumber"
                 | "eth_getTransactionDataAndReceipt"
+                | "eth_getDiffAccounts"
+                | "eth_getDiffAccountsWithScope"
                 | "eth_getBlobSidecars"
                 | "eth_getBlobSidecarByTxHash"
                 | "eth_sendRawTransactionSync"
@@ -200,9 +191,60 @@ impl CustomRpcHandler for BscRpcHandler {
                 | "eth_newVotesFilter"
                 | "eth_newFinalizedHeaderFilter"
                 | "eth_getFilterChanges"
+                | "eth_getFilterLogs"
                 | "eth_uninstallFilter"
                 | "admin_nodeInfo"
         )
+    }
+
+    fn handle_raw<'a>(
+        &'a self,
+        req: &'a RpcRequest,
+        _api_ctx: &'a RpcApiContext,
+    ) -> ethrex_rpc::rpc::CustomRpcRawFuture<'a> {
+        Box::pin(async move {
+            if req.method != "eth_getDiffAccounts" && req.method != "eth_getDiffAccountsWithScope" {
+                return None;
+            }
+            let timeout = self.rpc_evm_timeout;
+            let permit = match tokio::time::timeout(
+                timeout,
+                self.diff_replay_semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    return Some(Err(RpcErr::Internal("diff replay queue closed".into())));
+                }
+                Err(_) => {
+                    return Some(Err(RpcErr::ServerError(
+                        "diff replay concurrency limit reached (timed out)".into(),
+                    )));
+                }
+            };
+            let req_owned = req.clone();
+            let ctx = self.ctx.clone();
+            let joined = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if req_owned.method == "eth_getDiffAccounts" {
+                        diff::handle_get_diff_accounts_raw(&req_owned, &ctx)
+                    } else {
+                        diff::handle_get_diff_accounts_with_scope_raw(&req_owned, &ctx)
+                    }
+                }),
+            )
+            .await;
+            Some(match joined {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => Err(RpcErr::Internal(format!("diff replay task join error: {e}"))),
+                Err(_) => Err(RpcErr::ServerError(format!(
+                    "diff replay timed out after {timeout:?}"
+                ))),
+            })
+        })
     }
 
     fn handle<'a>(
@@ -349,14 +391,35 @@ impl CustomRpcHandler for BscRpcHandler {
                     );
                 }
                 "eth_getBlobSidecars" => {
-                    return Some(blob_sidecars::handle_get_blob_sidecars(req, &self.ctx));
+                    let req_owned = req.clone();
+                    let ctx = self.ctx.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        blob_sidecars::handle_get_blob_sidecars(&req_owned, &ctx)
+                    })
+                    .await;
+                    return Some(match res {
+                        Ok(r) => r,
+                        Err(e) => Err(RpcErr::Internal(format!("blob sidecar task join error: {e}"))),
+                    });
                 }
                 "eth_getBlobSidecarByTxHash" => {
-                    return Some(blob_sidecars::handle_get_blob_sidecar_by_tx_hash(
-                        req, &self.ctx,
-                    ));
+                    let req_owned = req.clone();
+                    let ctx = self.ctx.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        blob_sidecars::handle_get_blob_sidecar_by_tx_hash(&req_owned, &ctx)
+                    })
+                    .await;
+                    return Some(match res {
+                        Ok(r) => r,
+                        Err(e) => Err(RpcErr::Internal(format!("blob sidecar task join error: {e}"))),
+                    });
                 }
                 "eth_sendRawTransactionSync" => {
+                    let Ok(_permit) = self.tx_sync_semaphore.clone().try_acquire_owned() else {
+                        return Some(Err(RpcErr::ServerError(
+                            "too many concurrent sync transaction requests".into(),
+                        )));
+                    };
                     return Some(
                         bsc_methods::handle_send_raw_transaction_sync(
                             req,
@@ -391,10 +454,11 @@ impl CustomRpcHandler for BscRpcHandler {
                             params.len()
                         ))));
                     }
-                    let id = self
-                        .filter_registry
-                        .new_votes_filter(self.ctx.events.subscribe_votes());
-                    return Some(Ok(Value::String(id)));
+                    return Some(
+                        self.filter_registry
+                            .new_votes_filter(self.ctx.events.subscribe_votes())
+                            .map(Value::String),
+                    );
                 }
                 "eth_newFinalizedHeaderFilter" => {
                     if let Some(params) = req.params.as_deref()
@@ -405,20 +469,36 @@ impl CustomRpcHandler for BscRpcHandler {
                             params.len()
                         ))));
                     }
-                    let id = self
-                        .filter_registry
-                        .new_finalized_header_filter(self.ctx.events.subscribe_finalized_headers());
-                    return Some(Ok(Value::String(id)));
+                    return Some(
+                        self.filter_registry
+                            .new_finalized_header_filter(self.ctx.events.subscribe_finalized_headers())
+                            .map(Value::String),
+                    );
                 }
                 "eth_getFilterChanges" => {
                     if let Some(params) = req.params.as_deref()
                         && params.len() == 1
                         && let Ok(id) = serde_json::from_str::<String>(params[0].get())
-                        && let Some(hashes) = self.filter_registry.get_filter_changes(&id)
                     {
-                        let out: Vec<Value> =
-                            hashes.into_iter().map(|h| json!(format!("{h:#x}"))).collect();
-                        return Some(Ok(Value::Array(out)));
+                        if let Some(hashes) = self.filter_registry.get_filter_changes(&id) {
+                            let out: Vec<Value> =
+                                hashes.into_iter().map(|h| json!(format!("{h:#x}"))).collect();
+                            return Some(Ok(Value::Array(out)));
+                        }
+                        if filters_ws::is_wide_bsc_hex_filter_id(&id) {
+                            return Some(Err(RpcErr::ServerError("filter not found".into())));
+                        }
+                    }
+                    return None;
+                }
+                "eth_getFilterLogs" => {
+                    if let Some(params) = req.params.as_deref()
+                        && params.len() == 1
+                        && let Ok(id) = serde_json::from_str::<String>(params[0].get())
+                        && (self.filter_registry.contains(&id)
+                            || filters_ws::is_wide_bsc_hex_filter_id(&id))
+                    {
+                        return Some(Err(RpcErr::ServerError("filter not found".into())));
                     }
                     return None;
                 }
@@ -426,9 +506,13 @@ impl CustomRpcHandler for BscRpcHandler {
                     if let Some(params) = req.params.as_deref()
                         && params.len() == 1
                         && let Ok(id) = serde_json::from_str::<String>(params[0].get())
-                        && self.filter_registry.uninstall_filter(&id)
                     {
-                        return Some(Ok(Value::Bool(true)));
+                        if self.filter_registry.uninstall_filter(&id) {
+                            return Some(Ok(Value::Bool(true)));
+                        }
+                        if filters_ws::is_wide_bsc_hex_filter_id(&id) {
+                            return Some(Ok(Value::Bool(false)));
+                        }
                     }
                     return None;
                 }

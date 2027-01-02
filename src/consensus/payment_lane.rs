@@ -10,8 +10,9 @@
 use std::{
     collections::HashSet,
     num::NonZeroUsize,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
 };
+use parking_lot::Mutex;
 
 use alloy_dyn_abi::{DynSolValue, FunctionExt, JsonAbiExt};
 use alloy_json_abi::JsonAbi;
@@ -209,13 +210,13 @@ where
     Ok(LaneType::GeneralLane)
 }
 
-/// Loads `LaneMeta` from `parent_hash` cache or queries `0x2007` via `access`.
+/// Loads `LaneMeta` from `parent_state_root` cache or queries `0x2007` via `access`.
 pub fn load_meta(
     access: &mut impl LaneParentState,
-    parent_hash: H256,
+    parent_state_root: H256,
 ) -> Result<LaneMeta, LaneError> {
-    if !parent_hash.is_zero()
-        && let Some(cached) = META_CACHE.lock().unwrap().get(&parent_hash).cloned()
+    if !parent_state_root.is_zero()
+        && let Some(cached) = META_CACHE.lock().get(&parent_state_root).cloned()
     {
         return Ok(cached);
     }
@@ -320,16 +321,16 @@ pub fn load_meta(
         ratio,
         listed: Arc::new(listed),
     };
-    if !parent_hash.is_zero() {
-        META_CACHE.lock().unwrap().put(parent_hash, meta.clone());
+    if !parent_state_root.is_zero() {
+        META_CACHE.lock().put(parent_state_root, meta.clone());
     }
     Ok(meta)
 }
 
-/// Stores `meta` directly in the cache for `block_hash` (when `0x2007` was untouched by `block`).
-pub fn cache_inherit(block_hash: H256, meta: &LaneMeta) {
-    if !block_hash.is_zero() {
-        META_CACHE.lock().unwrap().put(block_hash, meta.clone());
+/// Stores `meta` directly in the cache for `state_root` (when `0x2007` was untouched by the block).
+pub fn cache_inherit(state_root: H256, meta: &LaneMeta) {
+    if !state_root.is_zero() {
+        META_CACHE.lock().put(state_root, meta.clone());
     }
 }
 
@@ -351,10 +352,10 @@ impl LaneState {
 
     pub fn resolve(
         access: &mut impl LaneParentState,
-        parent_hash: H256,
+        parent_state_root: H256,
         gas_limit: u64,
     ) -> Result<Self, LaneError> {
-        let meta = load_meta(access, parent_hash)?;
+        let meta = load_meta(access, parent_state_root)?;
         let payment_lane_quota = quota(meta.ratio, gas_limit);
         Ok(Self(Some(ActiveLane {
             meta,
@@ -418,9 +419,9 @@ impl LaneState {
         }
     }
 
-    pub fn inherit_to(&self, block_hash: H256) {
+    pub fn inherit_to(&self, next_state_root: H256) {
         if let Some(a) = self.0.as_ref() {
-            cache_inherit(block_hash, &a.meta);
+            cache_inherit(next_state_root, &a.meta);
         }
     }
 

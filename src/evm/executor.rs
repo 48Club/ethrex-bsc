@@ -61,6 +61,8 @@ use super::{
 /// Optional per-block diff collector active only when `--diffblock` is enabled or during replay.
 struct DiffCollector {
     pre_balances: HashMap<Address, U256>,
+    expected_spend: HashMap<Address, U256>,
+    expected_receive: HashMap<Address, U256>,
     tx_balance_diffs: Vec<TxBalanceDiff>,
 }
 
@@ -72,7 +74,30 @@ impl DiffCollector {
         }
         Self {
             pre_balances,
+            expected_spend: HashMap::new(),
+            expected_receive: HashMap::new(),
             tx_balance_diffs: Vec::new(),
+        }
+    }
+
+    fn record_user_tx_balance_theory(
+        &mut self,
+        from: Address,
+        to: TxKind,
+        value: U256,
+        gas_used: u64,
+        eff_gas_price: U256,
+        succeeded: bool,
+    ) {
+        let gas_cost = U256::from(gas_used).saturating_mul(eff_gas_price);
+        let s = self.expected_spend.entry(from).or_default();
+        *s = s.saturating_add(gas_cost);
+        if succeeded {
+            *s = s.saturating_add(value);
+            if let TxKind::Call(dest) = to {
+                let r = self.expected_receive.entry(dest).or_default();
+                *r = r.saturating_add(value);
+            }
         }
     }
 
@@ -128,10 +153,37 @@ impl DiffCollector {
             .collect();
         dirty_accounts.sort();
         dirty_accounts.dedup();
+
+        // Compute `unexplained_balance_accounts` matching `go-bsc` `needToReplay`.
+        let mut unexplained_balance_accounts: Vec<Address> = dirty_accounts
+            .iter()
+            .copied()
+            .filter(|addr| {
+                let init = db
+                    .initial_accounts_state
+                    .get(addr)
+                    .map(|a| a.info.balance)
+                    .unwrap_or_default();
+                let fin = db
+                    .current_accounts_state
+                    .get(addr)
+                    .map(|a| a.info.balance)
+                    .unwrap_or(init);
+                let rec = self.expected_receive.get(addr).copied().unwrap_or_default();
+                let sp = self.expected_spend.get(addr).copied().unwrap_or_default();
+                let (lhs, l_ovf) = init.overflowing_add(rec);
+                let (rhs, r_ovf) = fin.overflowing_add(sp);
+                l_ovf != r_ovf || lhs != rhs
+            })
+            .collect();
+        unexplained_balance_accounts.sort();
+        unexplained_balance_accounts.dedup();
+
         BlockDiffRecord {
             block_number,
             block_hash,
             dirty_accounts,
+            unexplained_balance_accounts,
             tx_balance_diffs: self.tx_balance_diffs,
         }
     }
@@ -407,10 +459,7 @@ impl BscBlockExecutor {
                 .map_err(|e| EvmError::Custom(e.to_string()))?,
         );
         let mut db = GeneralizedDatabase::new(Arc::new(vm_db));
-        let mut collector = Some(DiffCollector {
-            pre_balances: HashMap::new(),
-            tx_balance_diffs: Vec::new(),
-        });
+        let mut collector = Some(DiffCollector::seed_from_db(&db));
         let _ = self.execute_inner(
             &block.header,
             &block.body.transactions,
@@ -970,7 +1019,7 @@ impl BscBlockExecutor {
                 db,
                 crypto,
             };
-            LaneState::resolve(&mut getter, parent_hash, header.gas_limit)
+            LaneState::resolve(&mut getter, parent_header.state_root, header.gas_limit)
                 .map_err(|e| EvmError::Custom(format!("BEP-703 resolve failed: {e}")))?
         } else {
             LaneState::off()
@@ -1177,6 +1226,21 @@ impl BscBlockExecutor {
                 included_txs.push(tx.clone());
             }
             if let Some(col) = &mut diff_collector {
+                if let Ok(sender) = tx.sender(crypto) {
+                    let base_fee = U256::from(header.base_fee_per_gas.unwrap_or(0));
+                    let eff_price = match (tx.max_fee_per_gas(), tx.max_priority_fee()) {
+                        (Some(max_fee), Some(tip)) => max_fee.min(base_fee.saturating_add(tip)),
+                        _ => tx.gas_price(),
+                    };
+                    col.record_user_tx_balance_theory(
+                        sender,
+                        tx.to(),
+                        tx.value(),
+                        report.gas_used,
+                        eff_price,
+                        succeeded,
+                    );
+                }
                 col.record_tx(db, tx.hash(crypto), tx.to(), !tx.data().is_empty());
             }
         }
@@ -1241,6 +1305,32 @@ impl BscBlockExecutor {
                     .any(|(&blk, &v)| blk > cutoff && v == spoiled)
             };
             if !signed_recently {
+                // Match `go-bsc` pre-system-tx `Transfer(SYSTEM_ADDRESS -> coinbase)` on Kepler+
+                // so out-of-turn `[slash, deposit]` blocks attribute fees identically in `--diffblock`.
+                if self
+                    .chain_spec
+                    .is_kepler_active_at_timestamp(header.number, header.timestamp)
+                {
+                    let sys_bal = sys_ctx
+                        .db
+                        .get_account(SYSTEM_ADDRESS)
+                        .map_err(EvmError::from)?
+                        .info
+                        .balance;
+                    if !sys_bal.is_zero() {
+                        sys_ctx
+                            .db
+                            .get_account_mut(SYSTEM_ADDRESS)
+                            .map_err(EvmError::from)?
+                            .info
+                            .balance = U256::zero();
+                        let coinbase_acc = sys_ctx
+                            .db
+                            .get_account_mut(header.coinbase)
+                            .map_err(EvmError::from)?;
+                        coinbase_acc.info.balance = coinbase_acc.info.balance.saturating_add(sys_bal);
+                    }
+                }
                 let slash_tmpl = self.system_contracts.slash(spoiled);
                 sys_ctx.transact_system_tx(slash_tmpl, header.coinbase)?;
             }
@@ -1273,6 +1363,18 @@ impl BscBlockExecutor {
 
         lane.verify(cumulative_gas_used)
             .map_err(|e| EvmError::Custom(format!("BEP-703 verification failed: {e}")))?;
+
+        // Propagate cached BEP-703 metadata when `0x2007` was untouched during execution.
+        if is_import
+            && lane.is_on()
+            && !header.state_root.is_zero()
+            && db
+                .current_accounts_state
+                .get(&crate::consensus::payment_lane::PAYMENT_LANE_CONTRACT)
+                .is_none_or(|a| a.is_unmodified())
+        {
+            lane.inherit_to(header.state_root);
+        }
 
         // Persist Parlia snapshot and cumulative Total Difficulty when importing a sealed block.
         if is_import {
@@ -1496,33 +1598,40 @@ impl BscBlockExecutor {
         attesting_header: &BlockHeader,
         accumulated_weights: &mut HashMap<Address, U256>,
     ) -> Result<(), EvmError> {
-        let justified_hdr = self
+        let Some(justified_hdr) = self
             .snapshot_provider
             .header_by_hash(att.data.target_hash)
-            .ok_or_else(|| {
-                EvmError::Custom(format!(
-                    "missing justified header {:?} for finality reward",
-                    att.data.target_hash
-                ))
-            })?;
-        let target_parent_snap = self
+        else {
+            tracing::warn!(
+                block = attesting_header.number,
+                target = ?att.data.target_hash,
+                "skipping finality reward attestation with missing justified header"
+            );
+            return Ok(());
+        };
+        let Some(target_parent_snap) = self
             .snapshot_provider
             .snapshot(justified_hdr.parent_hash)
             .map_err(|e| EvmError::Custom(e.to_string()))?
-            .ok_or_else(|| {
-                EvmError::Custom(format!(
-                    "missing snapshot {:?} for finality reward",
-                    justified_hdr.parent_hash
-                ))
-            })?;
+        else {
+            tracing::warn!(
+                block = attesting_header.number,
+                parent = ?justified_hdr.parent_hash,
+                "skipping finality reward attestation with missing parent snapshot"
+            );
+            return Ok(());
+        };
 
         let validators = &target_parent_snap.validators;
         let voted_bits = att.vote_address_set.count_ones() as usize;
         if voted_bits > validators.len() {
-            return Err(EvmError::Custom(format!(
-                "attestation vote count {voted_bits} exceeds validator count {}",
-                validators.len()
-            )));
+            tracing::warn!(
+                block = attesting_header.number,
+                voted_bits,
+                validator_count = validators.len(),
+                "skipping finality reward attestation with vote popcount exceeding validators"
+            );
+            return Ok(());
         }
 
         let mut valid_vote_count = 0usize;
@@ -1741,6 +1850,8 @@ pub struct BscChainExtension {
     rpc_tx_fee_cap_wei: Option<U256>,
     allow_unprotected_txs: bool,
     head_notifier: crate::shared::HeadNotifierSlot,
+    events: Option<Arc<crate::shared::BscEventHub>>,
+    vote_pool: Option<Arc<crate::consensus::parlia::VotePool>>,
 }
 
 impl BscChainExtension {
@@ -1776,7 +1887,19 @@ impl BscChainExtension {
             rpc_tx_fee_cap_wei: rpc_tx_fee_cap_wei.filter(|c| !c.is_zero()),
             allow_unprotected_txs,
             head_notifier,
+            events: None,
+            vote_pool: None,
         }
+    }
+
+    pub fn with_event_hub(
+        mut self,
+        events: Arc<crate::shared::BscEventHub>,
+        vote_pool: Arc<crate::consensus::parlia::VotePool>,
+    ) -> Self {
+        self.events = Some(events);
+        self.vote_pool = Some(vote_pool);
+        self
     }
 
     pub fn executor(&self) -> &Arc<BscBlockExecutor> {
@@ -2034,17 +2157,19 @@ impl ChainExtension for BscChainExtension {
         header: &BlockHeader,
         parent_total_difficulty: Option<U256>,
     ) -> (Option<U256>, Option<u64>) {
+        // Match `go-bsc` `simBlockResult.MarshalJSON` -> `RPCMarshalBlock`: includes
+        // `totalDifficulty` and omits `milliTimestamp`.
         let td = Some(
             parent_total_difficulty
                 .unwrap_or_default()
                 .saturating_add(header.difficulty),
         );
-        let ms = Some(calculate_millisecond_timestamp(header));
-        (td, ms)
+        (td, None)
     }
 
-    fn new_head_header_extras(&self, header: &BlockHeader) -> (Option<U256>, Option<u64>) {
-        (None, Some(calculate_millisecond_timestamp(header)))
+    fn new_head_header_extras(&self, _header: &BlockHeader) -> (Option<U256>, Option<u64>) {
+        // Match `go-bsc` `types.Header.MarshalJSON()`: omits `totalDifficulty` and `milliTimestamp`.
+        (None, None)
     }
 
     fn required_blob_sidecar_version(&self, _fork: Fork) -> Option<u8> {
@@ -2107,6 +2232,14 @@ impl ChainExtension for BscChainExtension {
             return;
         }
         self.head_notifier.notify_versioned(version, head.clone());
+        if let (Some(events), Some(vote_pool)) = (&self.events, &self.vote_pool) {
+            events.on_canonical_head_committed(
+                &self.executor.store,
+                self.executor.snapshot_provider().as_ref(),
+                vote_pool,
+                head,
+            );
+        }
     }
 }
 

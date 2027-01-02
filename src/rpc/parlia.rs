@@ -150,13 +150,9 @@ pub(crate) fn resolve_block_param_hash(
         serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
 
     match val {
-        Value::Null => latest_canonical_hash(ctx),
-        Value::Number(n) => {
-            let num = n
-                .as_u64()
-                .ok_or_else(|| RpcErr::BadParams("invalid block number".into()))?;
-            canonical_hash_at_number(num, ctx)
-        }
+        Value::Null | Value::Number(_) => Err(RpcErr::BadParams(
+            "block number/hash parameter must be a hex string, tag, or EIP-1898 object".into(),
+        )),
         Value::String(tag) => resolve_tag_or_hex(&tag, ctx),
         Value::Object(obj) => {
             if obj.contains_key("blockHash") && obj.contains_key("blockNumber") {
@@ -217,6 +213,77 @@ fn resolve_tag_or_hex(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
     resolve_tag_or_block_number(tag, ctx)
 }
 
+/// Strict `go-bsc` `rpc.BlockNumber` parser: accepts `"latest"`, `"pending"`, `"earliest"`,
+/// `"safe"`, `"finalized"`, or a canonical `"0x"`-prefixed hex quantity (no leading zeros,
+/// fitting in `i64::MAX as u64`). Rejects `null`, bare JSON numbers, decimal strings, and hashes.
+pub(crate) fn parse_strict_block_number(
+    raw: &serde_json::value::RawValue,
+    ctx: &BscNodeContext,
+) -> Result<(String, u64), RpcErr> {
+    let val: Value =
+        serde_json::from_str(raw.get()).map_err(|e| RpcErr::BadParams(e.to_string()))?;
+    let Value::String(tag) = val else {
+        return Err(RpcErr::BadParams(
+            "block number must be a hex string or block tag".into(),
+        ));
+    };
+    let num = match tag.as_str() {
+        "latest" | "pending" => ctx.store.get_latest_block_number().unwrap_or(0),
+        "earliest" => ctx.store.get_earliest_block_number_sync().unwrap_or(0),
+        "safe" => ctx
+            .store
+            .get_safe_block_number_sync()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                latest_canonical_hash(ctx).ok().and_then(|head| {
+                    ctx.snapshot_provider
+                        .snapshot(head)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.vote_data.target_number)
+                })
+            })
+            .unwrap_or(0),
+        "finalized" => ctx
+            .store
+            .get_finalized_block_number_sync()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                latest_canonical_hash(ctx).ok().and_then(|head| {
+                    ctx.snapshot_provider
+                        .snapshot(head)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.vote_data.source_number)
+                })
+            })
+            .unwrap_or(0),
+        hex_str => {
+            let digits = hex_str
+                .strip_prefix("0x")
+                .or_else(|| hex_str.strip_prefix("0X"))
+                .ok_or_else(|| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
+            if digits.is_empty()
+                || digits.len() > 16
+                || (digits.len() > 1 && digits.starts_with('0'))
+            {
+                return Err(RpcErr::BadParams(format!("invalid block number: {hex_str}")));
+            }
+            let parsed = u64::from_str_radix(digits, 16)
+                .map_err(|_| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
+            if parsed > i64::MAX as u64 {
+                return Err(RpcErr::BadParams(format!(
+                    "block number overflows int64: {hex_str}"
+                )));
+            }
+            parsed
+        }
+    };
+    Ok((tag, num))
+}
+
 fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, RpcErr> {
     match tag {
         "latest" | "pending" => latest_canonical_hash(ctx),
@@ -260,28 +327,24 @@ fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, 
                 f
             })
         }
-        hex_or_dec => {
-            let num = if let Some(stripped) = hex_or_dec
+        hex_str => {
+            let digits = hex_str
                 .strip_prefix("0x")
-                .or_else(|| hex_or_dec.strip_prefix("0X"))
+                .or_else(|| hex_str.strip_prefix("0X"))
+                .ok_or_else(|| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
+            if digits.is_empty()
+                || digits.len() > 16
+                || (digits.len() > 1 && digits.starts_with('0'))
             {
-                if stripped.is_empty() || stripped.starts_with('+') {
-                    return Err(RpcErr::BadParams(format!(
-                        "invalid hex block number: {hex_or_dec}"
-                    )));
-                }
-                u64::from_str_radix(stripped, 16)
-                    .map_err(|e| RpcErr::BadParams(format!("invalid hex block number: {e}")))?
-            } else {
-                if hex_or_dec.starts_with('+') {
-                    return Err(RpcErr::BadParams(format!(
-                        "invalid block number: {hex_or_dec}"
-                    )));
-                }
-                hex_or_dec
-                    .parse::<u64>()
-                    .map_err(|e| RpcErr::BadParams(format!("invalid block number: {e}")))?
-            };
+                return Err(RpcErr::BadParams(format!("invalid block number: {hex_str}")));
+            }
+            let num = u64::from_str_radix(digits, 16)
+                .map_err(|_| RpcErr::BadParams(format!("invalid block number: {hex_str}")))?;
+            if num > i64::MAX as u64 {
+                return Err(RpcErr::BadParams(format!(
+                    "block number overflows int64: {hex_str}"
+                )));
+            }
             canonical_hash_at_number(num, ctx)
         }
     }

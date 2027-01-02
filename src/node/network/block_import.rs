@@ -48,6 +48,7 @@ pub enum ImportEvent {
     PeerBlock {
         peer_id: H256,
         block: Box<Block>,
+        sidecars: Vec<crate::rpc::blob_sidecars::BscBlobSidecar>,
     },
     PeerHashes {
         peer_id: H256,
@@ -661,9 +662,19 @@ impl BscBlockImporter {
     }
 
     pub fn enqueue_peer_block(&self, peer_id: H256, block: Block) {
+        self.enqueue_peer_block_with_sidecars(peer_id, block, Vec::new());
+    }
+
+    pub fn enqueue_peer_block_with_sidecars(
+        &self,
+        peer_id: H256,
+        block: Block,
+        sidecars: Vec<crate::rpc::blob_sidecars::BscBlobSidecar>,
+    ) {
         let _ = self.tx.try_send(ImportEvent::PeerBlock {
             peer_id,
             block: Box::new(block),
+            sidecars,
         });
     }
 
@@ -682,7 +693,11 @@ impl BscBlockImporter {
                 maybe_ev = rx.recv() => {
                     let Some(ev) = maybe_ev else { break; };
                     match ev {
-                        ImportEvent::PeerBlock { peer_id, block } => {
+                        ImportEvent::PeerBlock {
+                            peer_id,
+                            block,
+                            sidecars,
+                        } => {
                             if self.is_snap_pending() || self.needs_head_state_recovery() {
                                 let _ = self
                                     .trigger_deep_sync(peer_id, block.header.hash(), None)
@@ -709,7 +724,9 @@ impl BscBlockImporter {
                                     continue;
                                 }
                             }
-                            if let Err(err) = self.handle_peer_block(peer_id, *block).await {
+                            if let Err(err) =
+                                self.handle_peer_block(peer_id, *block, sidecars).await
+                            {
                                 tracing::debug!("[bsc_import] peer={peer_id:?} block import err={err}");
                             }
                         }
@@ -754,7 +771,12 @@ impl BscBlockImporter {
         }
     }
 
-    async fn handle_peer_block(&self, peer_id: H256, block: Block) -> eyre::Result<()> {
+    async fn handle_peer_block(
+        &self,
+        peer_id: H256,
+        block: Block,
+        sidecars: Vec<crate::rpc::blob_sidecars::BscBlobSidecar>,
+    ) -> eyre::Result<()> {
         let block_hash = block.header.hash();
         if self
             .ctx
@@ -781,7 +803,8 @@ impl BscBlockImporter {
                 .await?;
         }
 
-        self.import_block(block, Some(peer_id)).await?;
+        self.import_block_with_sidecars(block, sidecars, Some(peer_id))
+            .await?;
         Ok(())
     }
 
@@ -807,7 +830,8 @@ impl BscBlockImporter {
             return Ok(());
         }
 
-        let mut chain_desc: Vec<Block> = Vec::new();
+        let mut chain_desc: Vec<(Block, Vec<crate::rpc::blob_sidecars::BscBlobSidecar>)> =
+            Vec::new();
         let mut cursor_height = target_height;
         let mut cursor_hash = target_hash;
 
@@ -891,7 +915,7 @@ impl BscBlockImporter {
                     headers
                         .into_iter()
                         .zip(bodies)
-                        .map(|(h, b)| Block::new(h, b))
+                        .map(|(h, b)| (Block::new(h, b), Vec::new()))
                         .collect()
                 }
             };
@@ -902,10 +926,10 @@ impl BscBlockImporter {
             // `go-bsc` returns blocks in descending order `[start, start-1, ...]`; handle both
             // descending and ascending peer orderings cleanly.
             let mut sorted = fetched;
-            sorted.sort_by_key(|b| std::cmp::Reverse(b.header.number));
+            sorted.sort_by_key(|(b, _)| std::cmp::Reverse(b.header.number));
 
             let mut connected = false;
-            for blk in sorted {
+            for (blk, sc) in sorted {
                 let parent_known = self
                     .ctx
                     .store
@@ -915,7 +939,7 @@ impl BscBlockImporter {
                     .is_some();
                 cursor_height = blk.header.number.saturating_sub(1);
                 cursor_hash = blk.header.parent_hash;
-                chain_desc.push(blk);
+                chain_desc.push((blk, sc));
                 if parent_known || cursor_height == 0 {
                     connected = true;
                     break;
@@ -926,8 +950,9 @@ impl BscBlockImporter {
             }
         }
 
-        for blk in chain_desc.into_iter().rev() {
-            self.import_block(blk, Some(preferred_peer)).await?;
+        for (blk, sc) in chain_desc.into_iter().rev() {
+            self.import_block_with_sidecars(blk, sc, Some(preferred_peer))
+                .await?;
         }
         Ok(())
     }
@@ -935,7 +960,19 @@ impl BscBlockImporter {
     /// Validates, executes, stores, and applies Parlia + Fast Finality fork-choice to `block`.
     pub async fn import_block(
         &self,
+        block: Block,
+        origin_peer: Option<H256>,
+    ) -> eyre::Result<BlockImportStatus> {
+        self.import_block_with_sidecars(block, Vec::new(), origin_peer)
+            .await
+    }
+
+    /// Validates (including DA/KZG blob sidecars), executes, stores, and applies Parlia + Fast
+    /// Finality fork-choice to `(block, sidecars)`.
+    pub async fn import_block_with_sidecars(
+        &self,
         mut block: Block,
+        sidecars: Vec<crate::rpc::blob_sidecars::BscBlobSidecar>,
         origin_peer: Option<H256>,
     ) -> eyre::Result<BlockImportStatus> {
         // Normalize Cancun+ empty withdrawals (`Some(vec![])`) if peer omitted body withdrawals list.
@@ -962,16 +999,37 @@ impl BscBlockImporter {
             });
         }
 
-        if origin_peer.is_some()
-            && let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH)
-            && block.header.timestamp > dur.as_secs()
-        {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if origin_peer.is_some() && block.header.timestamp > now_secs {
             return Err(eyre::eyre!(
-                "block #{block_number} ({block_hash:?}) rejected: timestamp {} is in the future (now={})",
-                block.header.timestamp,
-                dur.as_secs()
+                "block #{block_number} ({block_hash:?}) rejected: timestamp {} is in the future (now={now_secs})",
+                block.header.timestamp
             ));
         }
+
+        // Validate blob sidecars (DA + KZG) before importing/executing when not already cached.
+        let validated_sidecars = if let Some(existing) = self
+            .ctx
+            .blob_sidecars
+            .get(&self.ctx.store, block_hash)
+        {
+            (*existing).clone()
+        } else {
+            let opt_sc = (!sidecars.is_empty()).then_some(sidecars.as_slice());
+            crate::rpc::blob_sidecars::validate_block_blob_sidecars(
+                &self.ctx.chain_spec,
+                &block.header,
+                &block.body,
+                opt_sc,
+                now_secs,
+            )
+            .map_err(|e| {
+                eyre::eyre!("block #{block_number} ({block_hash:?}) failed DA validation: {e}")
+            })?
+        };
 
         let included_hashes: Vec<H256> = block
             .body
@@ -988,6 +1046,12 @@ impl BscBlockImporter {
             .map_err(|e: ChainError| {
                 eyre::eyre!("block #{block_number} ({block_hash:?}) rejected: {e}")
             })?;
+
+        if !validated_sidecars.is_empty() {
+            self.ctx
+                .blob_sidecars
+                .put(&self.ctx.store, block_number, block_hash, validated_sidecars.clone());
+        }
 
         // Serialize canonical forkchoice evaluation & updates.
         let _fc_guard = self.ctx.forkchoice_lock.lock().await;
@@ -1094,24 +1158,15 @@ impl BscBlockImporter {
                 .remove_included_transactions(included_hashes.clone());
         }
 
-        self.ctx.vote_pool.on_new_head(block_number, 256);
         let (head_ver, _) = self.ctx.store.canonical_head_snapshot();
         self.ctx
             .notify_new_head_versioned(head_ver, block.header.clone());
-        if !finalized_hash.is_zero()
-            && let Ok(Some(fin_hdr)) = self.ctx.store.get_block_header_by_hash(finalized_hash)
-        {
-            self.ctx.events.notify_finalized_header_if_advanced(fin_hdr);
-        }
-        if self.ctx.events.has_receipt_subscribers() {
-            self.ctx
-                .events
-                .notify_block_receipts(crate::shared::CanonicalBlockReceiptsEvent {
-                    block_number,
-                    block_hash,
-                    tx_hashes: included_hashes,
-                });
-        }
+        self.ctx.events.on_canonical_head_committed(
+            &self.ctx.store,
+            self.ctx.snapshot_provider.as_ref(),
+            &self.ctx.vote_pool,
+            &block.header,
+        );
 
         // Cast & gossip a Fast Finality BLS vote if this node has an active validator BLS signer.
         if self.ctx.chain_spec.is_luban_active_at_block(block_number)
@@ -1159,7 +1214,17 @@ impl BscBlockImporter {
             new_snap.get_finalized_number()
         );
 
-        self.peers.propagate_block(block, new_td, origin_peer).await;
+        let raw_sidecars = if validated_sidecars.is_empty() {
+            None
+        } else {
+            use ethrex_rlp::encode::RLPEncode;
+            let mut buf = Vec::new();
+            validated_sidecars.encode(&mut buf);
+            Some(bytes::Bytes::from(buf))
+        };
+        self.peers
+            .propagate_block(block, new_td, raw_sidecars, origin_peer)
+            .await;
 
         Ok(BlockImportStatus::ImportedCanonical {
             number: block_number,

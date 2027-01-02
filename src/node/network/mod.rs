@@ -74,57 +74,77 @@ impl BscP2PHooks {
         &self.importer
     }
 
-    async fn collect_blocks_by_range(&self, req: &GetBlocksByRangePacket) -> Vec<Block> {
+    async fn collect_blocks_by_range(
+        &self,
+        req: &GetBlocksByRangePacket,
+    ) -> (
+        Vec<Block>,
+        Vec<(u64, H256, Vec<crate::rpc::blob_sidecars::BscBlobSidecar>)>,
+    ) {
         use ethrex_rlp::encode::RLPEncode;
         let count = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT) as usize;
         if count == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut out = Vec::with_capacity(count);
+        let mut sidecars_out = Vec::new();
         let mut total_bytes = 0usize;
 
-        if !req.start_block_hash.is_zero() {
-            let mut cursor = req.start_block_hash;
-            for _ in 0..count {
-                let Some(block) = self.ctx.store.get_block_by_hash(cursor).await.ok().flatten() else {
-                    break;
-                };
-                let parent = block.header.parent_hash;
-                let num = block.header.number;
-                let approx_size = block.length();
-                if !out.is_empty() && total_bytes.saturating_add(approx_size) > SOFT_RANGE_RESPONSE_BYTES {
-                    break;
-                }
-                total_bytes = total_bytes.saturating_add(approx_size);
-                out.push(block);
-                if num == 0 {
-                    break;
-                }
-                cursor = parent;
-            }
+        let start_hash = if !req.start_block_hash.is_zero() {
+            req.start_block_hash
         } else {
-            let mut height = req.start_block_height;
-            for _ in 0..count {
-                let Some(hdr) = self.ctx.store.get_block_header(height).ok().flatten() else {
-                    break;
-                };
-                let hash = hdr.hash();
-                let Some(block) = self.ctx.store.get_block_by_hash(hash).await.ok().flatten() else {
-                    break;
-                };
-                let approx_size = block.length();
-                if !out.is_empty() && total_bytes.saturating_add(approx_size) > SOFT_RANGE_RESPONSE_BYTES {
-                    break;
-                }
-                total_bytes = total_bytes.saturating_add(approx_size);
-                out.push(block);
-                if height == 0 {
-                    break;
-                }
-                height -= 1;
+            let Some(start_hdr) = self
+                .ctx
+                .store
+                .get_block_header(req.start_block_height)
+                .ok()
+                .flatten()
+            else {
+                return (Vec::new(), Vec::new());
+            };
+            start_hdr.hash()
+        };
+
+        let mut cursor = start_hash;
+        for _ in 0..count {
+            let Some(block) = self
+                .ctx
+                .store
+                .get_block_by_hash(cursor)
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            let blk_hash = block.header.hash();
+            let parent = block.header.parent_hash;
+            let num = block.header.number;
+            let opt_sc = self
+                .ctx
+                .blob_sidecars
+                .get(&self.ctx.store, blk_hash)
+                .filter(|s| !s.is_empty());
+            let sc_size = opt_sc
+                .as_ref()
+                .map_or(0, |s| s.iter().map(|item| item.length()).sum());
+            let approx_size = block.length().saturating_add(sc_size);
+            if !out.is_empty()
+                && total_bytes.saturating_add(approx_size) > SOFT_RANGE_RESPONSE_BYTES
+            {
+                break;
             }
+            total_bytes = total_bytes.saturating_add(approx_size);
+            if let Some(sc) = opt_sc {
+                sidecars_out.push((num, blk_hash, (*sc).clone()));
+            }
+            out.push(block);
+            if num == 0 {
+                break;
+            }
+            cursor = parent;
         }
-        out
+        (out, sidecars_out)
     }
 }
 
@@ -311,6 +331,12 @@ impl P2PChainHooks for BscP2PHooks {
                 if req.count == 0 || req.count > MAX_REQUEST_RANGE_BLOCKS_COUNT {
                     return;
                 }
+                if !self.peers.check_range_serve_rate_limit(peer_id) {
+                    tracing::debug!(
+                        "[bsc_p2p] peer={peer_id:?} exceeded GetBlocksByRange rate limit"
+                    );
+                    return;
+                }
                 let Some(mut conn) = connection else {
                     return;
                 };
@@ -320,11 +346,11 @@ impl P2PChainHooks for BscP2PHooks {
                 let this = self.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let blocks = this.collect_blocks_by_range(&req).await;
+                    let (blocks, sidecars) = this.collect_blocks_by_range(&req).await;
                     let resp = BlocksByRangePacket {
                         request_id: req.request_id,
                         blocks,
-                        sidecars: Vec::new(),
+                        sidecars,
                     };
                     let wire_msg = Message::BscSubprotocol(resp.into_subprotocol_message());
                     let _ = conn.outgoing_message(wire_msg).await;
@@ -334,19 +360,32 @@ impl P2PChainHooks for BscP2PHooks {
                 if self.peers.peer_bsc_version(&peer_id) != Some(BSC_PROTO_V2 as u8) {
                     return;
                 }
-                for (num, hash, sc) in resp.sidecars {
-                    self.ctx
-                        .blob_sidecars
-                        .put(&self.ctx.store, num, hash, sc);
-                }
-                if let Err(mut blocks) =
+                // Pair candidate sidecars with their blocks WITHOUT persisting unauthenticated data.
+                let mut sc_map: std::collections::HashMap<
+                    H256,
+                    Vec<crate::rpc::blob_sidecars::BscBlobSidecar>,
+                > = resp
+                    .sidecars
+                    .into_iter()
+                    .map(|(_, hash, sc)| (hash, sc))
+                    .collect();
+                let items: Vec<evn::RangeBlockItem> = resp
+                    .blocks
+                    .into_iter()
+                    .map(|blk| {
+                        let sc = sc_map.remove(&blk.header.hash()).unwrap_or_default();
+                        (blk, sc)
+                    })
+                    .collect();
+                if let Err(mut items) =
                     self.peers
-                        .fulfill_range_response(peer_id, resp.request_id, resp.blocks)
+                        .fulfill_range_response(peer_id, resp.request_id, items)
                 {
                     // Unsolicited or timed-out range batch: import blocks in ascending order.
-                    blocks.sort_by_key(|b| b.header.number);
-                    for blk in blocks {
-                        self.importer.enqueue_peer_block(peer_id, blk);
+                    items.sort_by_key(|(b, _)| b.header.number);
+                    for (blk, sc) in items {
+                        self.importer
+                            .enqueue_peer_block_with_sidecars(peer_id, blk, sc);
                     }
                 }
             }
@@ -359,7 +398,68 @@ impl P2PChainHooks for BscP2PHooks {
         _connection: Option<PeerConnection>,
         msg: NewBlockMessage,
     ) {
-        self.importer.enqueue_peer_block(peer_id, msg.block);
+        use ethrex_rlp::decode::RLPDecode;
+        let sidecars = match msg.raw_sidecars {
+            Some(raw) => {
+                match Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(&raw) {
+                    Ok(sc) => sc,
+                    Err(err) => {
+                        tracing::debug!(
+                            "[bsc_p2p] peer={peer_id:?} malformed NewBlock sidecars: {err}"
+                        );
+                        return;
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        self.importer
+            .enqueue_peer_block_with_sidecars(peer_id, msg.block, sidecars);
+    }
+
+    fn validate_and_store_block_body_sidecars(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        body: &ethrex_common::types::BlockBody,
+        raw_sidecars: Option<&[u8]>,
+    ) -> Result<(), String> {
+        use ethrex_rlp::decode::RLPDecode;
+        let decoded = match raw_sidecars {
+            Some(raw) if !raw.is_empty() && raw != [0xc0] => {
+                Some(Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(raw).map_err(
+                    |e| format!("malformed BlockBody sidecars RLP: {e}"),
+                )?)
+            }
+            _ => None,
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let validated = crate::rpc::blob_sidecars::validate_block_blob_sidecars(
+            &self.ctx.chain_spec,
+            header,
+            body,
+            decoded.as_deref(),
+            now_secs,
+        )?;
+        if !validated.is_empty() {
+            self.ctx
+                .blob_sidecars
+                .put(&self.ctx.store, header.number, header.hash(), validated);
+        }
+        Ok(())
+    }
+
+    fn encode_block_body_sidecars(&self, block_hash: H256) -> Option<bytes::Bytes> {
+        use ethrex_rlp::encode::RLPEncode;
+        let sc = self.ctx.blob_sidecars.get(&self.ctx.store, block_hash)?;
+        if sc.is_empty() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        (*sc).encode(&mut buf);
+        Some(bytes::Bytes::from(buf))
     }
 
     fn on_new_block_hashes(

@@ -15,10 +15,14 @@ use std::{
 use bytes::Bytes;
 use ethereum_types::{Address, H256, U256};
 use ethrex_common::types::{
-    AccessListItem, AuthorizationTuple, EIP1559Transaction, EIP4844Transaction, EIP7702Transaction,
-    LegacyTransaction, Transaction, TxKind,
+    AccessListItem, AuthorizationTuple, EIP1559Transaction, EIP2930Transaction, EIP4844Transaction,
+    EIP7702Transaction, LegacyTransaction, Transaction, TxKind, WrappedEIP4844Transaction,
 };
-use ethrex_crypto::NativeCrypto;
+use ethrex_crypto::{
+    NativeCrypto,
+    kzg::{blob_to_kzg_commitment_and_proof, verify_blob_kzg_proof},
+};
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_rpc::{RpcApiContext, RpcErr, dispatch_builtin_request_value, utils::RpcRequest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json, value::RawValue};
@@ -28,7 +32,13 @@ use crate::{
     shared::BscNodeContext,
 };
 
-use super::{gpo::BscGasPriceOracle, parlia::resolve_block_param_hash};
+use super::{
+    blob_sidecars::{
+        BYTES_PER_BLOB, BYTES_PER_COMMITMENT, BYTES_PER_PROOF, kzg_commitment_to_versioned_hash,
+    },
+    gpo::BscGasPriceOracle,
+    parlia::{parse_strict_block_number, resolve_block_param_hash},
+};
 
 /// Maximum total entries allowed across `knownAccounts` in `eth_sendRawTransactionConditional`.
 pub const MAX_CONDITIONAL_KNOWN_ACCOUNT_ENTRIES: usize = 1_000;
@@ -115,45 +125,30 @@ fn parse_hex_bytes_str(s: &str, field: &str) -> Result<Bytes, RpcErr> {
         .map_err(|e| RpcErr::BadParams(format!("invalid hex in {field}: {e}")))
 }
 
-/// Parses a `rpc.BlockNumber` parameter (number or block tag; rejects 32-byte block hashes).
-fn parse_block_number_param(raw: &RawValue, bsc_ctx: &BscNodeContext) -> Result<(String, u64), RpcErr> {
-    let trimmed = raw.get().trim();
-    if let Ok(s) = serde_json::from_str::<String>(trimmed) {
-        let num = match s.as_str() {
-            "latest" | "pending" => bsc_ctx.store.get_latest_block_number().unwrap_or(0),
-            "earliest" => 0,
-            "safe" => bsc_ctx
-                .store
-                .get_safe_block_number_sync()
-                .ok()
-                .flatten()
-                .unwrap_or(0),
-            "finalized" => bsc_ctx
-                .store
-                .get_finalized_block_number_sync()
-                .ok()
-                .flatten()
-                .unwrap_or(0),
-            hex_num => {
-                let digits = hex_num
-                    .strip_prefix("0x")
-                    .or_else(|| hex_num.strip_prefix("0X"))
-                    .ok_or_else(|| RpcErr::BadParams(format!("invalid block number: {s}")))?;
-                if digits.is_empty() || digits.len() > 16 {
-                    return Err(RpcErr::BadParams(format!("invalid block number: {s}")));
-                }
-                u64::from_str_radix(digits, 16)
-                    .map_err(|_| RpcErr::BadParams(format!("invalid block number: {s}")))?
-            }
+/// Formats an Ethereum address using EIP-55 mixed-case checksumming (`common.Address.Hex()`).
+pub fn format_eip55_address(addr: Address) -> String {
+    let lower = hex::encode(addr.as_bytes());
+    let hash = ethrex_crypto::keccak::keccak_hash(lower.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (i, ch) in lower.chars().enumerate() {
+        let nibble = if i % 2 == 0 {
+            hash[i / 2] >> 4
+        } else {
+            hash[i / 2] & 0x0f
         };
-        return Ok((s, num));
+        if ch.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
     }
-    if let Ok(n) = serde_json::from_str::<u64>(trimmed) {
-        return Ok((format!("{n:#x}"), n));
-    }
-    Err(RpcErr::BadParams(format!(
-        "invalid block number parameter: {trimmed}"
-    )))
+    out
+}
+
+/// Parses a strict `rpc.BlockNumber` parameter (rejects `null`, bare uints, leading zeros, hashes).
+fn parse_block_number_param(raw: &RawValue, bsc_ctx: &BscNodeContext) -> Result<(String, u64), RpcErr> {
+    parse_strict_block_number(raw, bsc_ctx)
 }
 
 /// Decodes BEP-675 MEV builder attribution from `header.requests_hash` (`core/types/builder/block_mev_info.go`).
@@ -189,8 +184,12 @@ pub fn handle_get_block_mev_info(
             params.len()
         )));
     }
-    let Ok(block_hash) = resolve_block_param_hash(req, 0, bsc_ctx) else {
-        return Err(RpcErr::ServerError("block not found".to_string()));
+    let block_hash = match resolve_block_param_hash(req, 0, bsc_ctx) {
+        Ok(h) => h,
+        Err(RpcErr::ResourceNotFound(_)) => {
+            return Err(RpcErr::ServerError("block not found".to_string()));
+        }
+        Err(err) => return Err(err),
     };
     let Some(header) = bsc_ctx
         .store
@@ -341,7 +340,7 @@ pub async fn handle_get_transaction_data_and_receipt(
     // report `maxFeePerGas` in `txData.gasPrice`.
     let gas_price = tx.max_fee_per_gas().unwrap_or_else(|| tx.gas_price());
     let to_val = match tx.to() {
-        TxKind::Call(addr) => json!(format!("{addr:#x}")),
+        TxKind::Call(addr) => json!(format_eip55_address(addr)),
         TxKind::Create => Value::Null,
     };
     let (v, r, s) = match tx {
@@ -356,7 +355,7 @@ pub async fn handle_get_transaction_data_and_receipt(
     let tx_data = json!({
         "blockHash": format!("{block_hash:#x}"),
         "blockNumber": format!("{block_number:#x}"),
-        "from": format!("{from:#x}"),
+        "from": format_eip55_address(from),
         "gas": format!("{:#x}", tx.gas_limit()),
         "gasPrice": format!("{gas_price:#x}"),
         "hash": format!("{tx_hash:#x}"),
@@ -426,8 +425,6 @@ pub async fn handle_send_raw_transaction_sync(
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut poll = tokio::time::interval(Duration::from_millis(50));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -440,20 +437,24 @@ pub async fn handle_send_raw_transaction_sync(
                     data: Some(hash_str),
                 });
             }
-            ev = receipts_rx.recv() => {
-                if let Ok(ev) = ev
-                    && ev.tx_hashes.contains(&tx_hash)
-                    && let Ok(r) = dispatch_builtin_request_value(&receipt_req, api_ctx).await
-                    && !r.is_null()
-                {
-                    return Ok(r);
+            ev = receipts_rx.recv() => match ev {
+                Ok(ev) => {
+                    if ev.tx_hashes.contains(&tx_hash)
+                        && let Ok(r) = dispatch_builtin_request_value(&receipt_req, api_ctx).await
+                        && !r.is_null()
+                    {
+                        return Ok(r);
+                    }
                 }
-            }
-            _ = poll.tick() => {
-                if let Ok(r) = dispatch_builtin_request_value(&receipt_req, api_ctx).await
-                    && !r.is_null()
-                {
-                    return Ok(r);
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(r) = dispatch_builtin_request_value(&receipt_req, api_ctx).await
+                        && !r.is_null()
+                    {
+                        return Ok(r);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(RpcErr::ServerError("event hub closed while waiting for tx receipt".into()));
                 }
             }
         }
@@ -486,8 +487,13 @@ pub async fn handle_send_raw_transaction_conditional(
     let raw_tx_hex: String = serde_json::from_str(params[0].get())
         .map_err(|e| RpcErr::BadParams(format!("invalid raw transaction hex: {e}")))?;
     let raw_bytes = parse_hex_bytes_str(&raw_tx_hex, "rawTx")?;
-    let _tx = Transaction::decode_canonical(&raw_bytes)
-        .map_err(|e| RpcErr::ServerError(format!("invalid raw transaction: {e}")))?;
+    if raw_bytes.first() == Some(&0x03) {
+        WrappedEIP4844Transaction::decode(&raw_bytes[1..])
+            .map_err(|e| RpcErr::ServerError(format!("invalid raw blob transaction: {e}")))?;
+    } else {
+        Transaction::decode_canonical(&raw_bytes)
+            .map_err(|e| RpcErr::ServerError(format!("invalid raw transaction: {e}")))?;
+    }
 
     let opts_val: Value = serde_json::from_str(params[1].get())
         .map_err(|e| RpcErr::BadParams(format!("invalid transaction options: {e}")))?;
@@ -505,76 +511,105 @@ pub async fn handle_send_raw_transaction_conditional(
             .map_err(|e| RpcErr::BadParams(format!("invalid knownAccounts: {e}")))?,
     };
 
-    let head = bsc_ctx
-        .store
-        .try_get_latest_block_header()
-        .map_err(|e| RpcErr::Internal(e.to_string()))?;
-
-    if let Some(min) = block_min
-        && head.number < min
-    {
-        return Err(RpcErr::ServerError("BlockNumberMin condition not met".into()));
-    }
-    if let Some(max) = block_max
-        && head.number > max
-    {
-        return Err(RpcErr::ServerError("BlockNumberMax condition not met".into()));
-    }
-    if let Some(min) = ts_min
-        && head.timestamp < min
-    {
-        return Err(RpcErr::ServerError("TimestampMin condition not met".into()));
-    }
-    if let Some(max) = ts_max
-        && head.timestamp > max
-    {
-        return Err(RpcErr::ServerError("TimestampMax condition not met".into()));
-    }
-
     let mut total_entries = 0usize;
     for cond in known_accounts.values() {
         total_entries += match cond {
             KnownAccountMatch::StorageRoot(_) => 1,
-            KnownAccountMatch::StorageSlots(slots) => slots.len(),
+            KnownAccountMatch::StorageSlots(slots) => slots.len().max(1),
         };
     }
     if total_entries > MAX_CONDITIONAL_KNOWN_ACCOUNT_ENTRIES {
         return Err(RpcErr::ServerError("knownAccounts too large".into()));
     }
 
-    let _head_hash = head.hash();
-    for (addr, cond) in known_accounts {
-        match cond {
-            KnownAccountMatch::StorageRoot(expected) => {
-                let actual = bsc_ctx
-                    .store
-                    .get_account_state_by_root(head.state_root, addr)
-                    .map_err(|e| RpcErr::Internal(e.to_string()))?
-                    .map(|s| s.storage_root)
-                    .unwrap_or_else(H256::zero);
-                if actual != expected {
-                    return Err(RpcErr::ServerError(
-                        "storage root hash condition not met".into(),
-                    ));
-                }
-            }
-            KnownAccountMatch::StorageSlots(slots) => {
-                for (slot, expected) in slots {
-                    let stored = bsc_ctx
-                        .store
-                        .get_storage_at(head.number, addr, slot)
-                        .map_err(|e| RpcErr::Internal(e.to_string()))?
-                        .unwrap_or_default();
-                    let actual = H256::from(stored.to_big_endian());
+    let store_clone = bsc_ctx.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let head = store_clone
+            .try_get_latest_block_header()
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
+
+        if let Some(min) = block_min
+            && head.number < min
+        {
+            return Err(RpcErr::ServerError("BlockNumberMin condition not met".into()));
+        }
+        if let Some(max) = block_max
+            && head.number > max
+        {
+            return Err(RpcErr::ServerError("BlockNumberMax condition not met".into()));
+        }
+        if let Some(min) = ts_min
+            && head.timestamp < min
+        {
+            return Err(RpcErr::ServerError("TimestampMin condition not met".into()));
+        }
+        if let Some(max) = ts_max
+            && head.timestamp > max
+        {
+            return Err(RpcErr::ServerError("TimestampMax condition not met".into()));
+        }
+
+        if known_accounts.is_empty() {
+            return Ok(());
+        }
+
+        let state_trie = store_clone
+            .state_trie(head.state_root)
+            .map_err(|e| RpcErr::ServerError(format!("missing head state trie: {e}")))?
+            .ok_or_else(|| RpcErr::ServerError("head state trie unavailable".into()))?;
+
+        for (addr, cond) in known_accounts {
+            let acc_state = store_clone
+                .get_account_state_by_root(head.state_root, addr)
+                .map_err(|e| RpcErr::Internal(e.to_string()))?;
+            match cond {
+                KnownAccountMatch::StorageRoot(expected) => {
+                    let actual = acc_state.map(|s| s.storage_root).unwrap_or_else(H256::zero);
                     if actual != expected {
                         return Err(RpcErr::ServerError(
-                            "storage slot value condition not met".into(),
+                            "storage root hash condition not met".into(),
                         ));
+                    }
+                }
+                KnownAccountMatch::StorageSlots(slots) => {
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    let storage_root = acc_state.map(|s| s.storage_root).unwrap_or_else(H256::zero);
+                    let storage_trie = if storage_root.is_zero() {
+                        None
+                    } else {
+                        store_clone
+                            .storage_trie(storage_root, addr)
+                            .map_err(|e| RpcErr::Internal(e.to_string()))?
+                    };
+                    let _ = &state_trie;
+                    for (slot, expected) in slots {
+                        let stored = match &storage_trie {
+                            Some(t) => t
+                                .get(ethrex_crypto::keccak::keccak_hash(slot.as_bytes()).as_ref())
+                                .ok()
+                                .flatten()
+                                .and_then(|v| {
+                                    ethrex_rlp::decode::RLPDecode::decode(&v).ok()
+                                })
+                                .unwrap_or(U256::zero()),
+                            None => U256::zero(),
+                        };
+                        let actual = H256::from(stored.to_big_endian());
+                        if actual != expected {
+                            return Err(RpcErr::ServerError(
+                                "storage slot value condition not met".into(),
+                            ));
+                        }
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("conditional check task failed: {e}")))??;
 
     let send_req = make_builtin_req("eth_sendRawTransaction", vec![json!(raw_tx_hex)]);
     dispatch_builtin_request_value(&send_req, api_ctx).await
@@ -646,15 +681,160 @@ pub async fn handle_fill_transaction(
     let mut max_priority_fee_per_gas =
         parse_opt_u256_val(obj.get("maxPriorityFeePerGas"), "maxPriorityFeePerGas")?;
     let mut blob_fee_cap = parse_opt_u256_val(obj.get("maxFeePerBlobGas"), "maxFeePerBlobGas")?;
-    let blob_hashes: Option<Vec<H256>> = match obj.get("blobVersionedHashes").filter(|v| !v.is_null())
-    {
-        Some(v) => Some(
-            serde_json::from_value(v.clone())
-                .map_err(|e| RpcErr::BadParams(format!("invalid blobVersionedHashes: {e}")))?,
-        ),
+    let mut blob_hashes: Option<Vec<H256>> =
+        match obj.get("blobVersionedHashes").filter(|v| !v.is_null()) {
+            Some(v) => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| RpcErr::BadParams(format!("invalid blobVersionedHashes: {e}")))?,
+            ),
+            None => None,
+        };
+    let blobs_input: Option<Vec<Bytes>> = match obj.get("blobs").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| RpcErr::BadParams("blobs must be an array".into()))?;
+            let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| RpcErr::BadParams("blob entry must be hex string".into()))?;
+                let b = parse_hex_bytes_str(s, "blobs")?;
+                if b.len() != BYTES_PER_BLOB {
+                    return Err(RpcErr::BadParams(format!(
+                        "invalid blob byte length {} (expected {BYTES_PER_BLOB})",
+                        b.len()
+                    )));
+                }
+                out.push(b);
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    let commitments_input: Option<Vec<Bytes>> =
+        match obj.get("commitments").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| RpcErr::BadParams("commitments must be an array".into()))?;
+                let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        RpcErr::BadParams("commitment entry must be hex string".into())
+                    })?;
+                    let c = parse_hex_bytes_str(s, "commitments")?;
+                    if c.len() != BYTES_PER_COMMITMENT {
+                        return Err(RpcErr::BadParams(format!(
+                            "invalid commitment byte length {} (expected {BYTES_PER_COMMITMENT})",
+                            c.len()
+                        )));
+                    }
+                    out.push(c);
+                }
+                Some(out)
+            }
+            None => None,
+        };
+    let proofs_input: Option<Vec<Bytes>> = match obj.get("proofs").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| RpcErr::BadParams("proofs must be an array".into()))?;
+            let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| RpcErr::BadParams("proof entry must be hex string".into()))?;
+                let p = parse_hex_bytes_str(s, "proofs")?;
+                if p.len() != BYTES_PER_PROOF {
+                    return Err(RpcErr::BadParams(format!(
+                        "invalid proof byte length {} (expected {BYTES_PER_PROOF})",
+                        p.len()
+                    )));
+                }
+                out.push(p);
+            }
+            Some(out)
+        }
         None => None,
     };
     let value = parse_opt_u256_val(obj.get("value"), "value")?.unwrap_or_default();
+
+    let mut derived_sidecar: Option<(Vec<Bytes>, Vec<Bytes>, Vec<Bytes>)> = None;
+    if let Some(blobs) = blobs_input {
+        if blobs.is_empty() {
+            return Err(RpcErr::ServerError(
+                "need at least 1 blob for a blob transaction".into(),
+            ));
+        }
+        if blobs.len() > MAX_BLOBS_PER_TX {
+            return Err(RpcErr::ServerError(format!(
+                "too many blobs in transaction (have={}, max={MAX_BLOBS_PER_TX})",
+                blobs.len()
+            )));
+        }
+        if to.is_none() {
+            return Err(RpcErr::ServerError(
+                r#"missing "to" in blob transaction"#.into(),
+            ));
+        }
+        let mut commitments = Vec::with_capacity(blobs.len());
+        let mut proofs = Vec::with_capacity(blobs.len());
+        let mut derived_hashes = Vec::with_capacity(blobs.len());
+        if let Some(ref user_c) = commitments_input
+            && user_c.len() != blobs.len()
+        {
+            return Err(RpcErr::ServerError(
+                "commitments length does not match blobs length".into(),
+            ));
+        }
+        if let Some(ref user_p) = proofs_input
+            && user_p.len() != blobs.len()
+        {
+            return Err(RpcErr::ServerError(
+                "proofs length does not match blobs length".into(),
+            ));
+        }
+        for (i, b) in blobs.iter().enumerate() {
+            let blob_arr: Box<[u8; BYTES_PER_BLOB]> = b
+                .as_ref()
+                .try_into()
+                .map_err(|_| RpcErr::BadParams("invalid blob length".into()))
+                .map(Box::new)?;
+            let (comm_bytes, proof_bytes) = if let (Some(uc), Some(up)) =
+                (commitments_input.as_ref(), proofs_input.as_ref())
+            {
+                let c_arr: [u8; BYTES_PER_COMMITMENT] = uc[i]
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| RpcErr::BadParams("invalid commitment length".into()))?;
+                let p_arr: [u8; BYTES_PER_PROOF] = up[i]
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| RpcErr::BadParams("invalid proof length".into()))?;
+                verify_blob_kzg_proof(*blob_arr, c_arr, p_arr)
+                    .map_err(|e| RpcErr::ServerError(format!("invalid blob {i} KZG proof: {e:?}")))?;
+                (uc[i].clone(), up[i].clone())
+            } else {
+                let (c_arr, p_arr) = blob_to_kzg_commitment_and_proof(&blob_arr)
+                    .map_err(|e| RpcErr::ServerError(format!("failed to compute KZG proof: {e:?}")))?;
+                (Bytes::copy_from_slice(&c_arr), Bytes::copy_from_slice(&p_arr))
+            };
+            derived_hashes.push(kzg_commitment_to_versioned_hash(&comm_bytes));
+            commitments.push(comm_bytes);
+            proofs.push(proof_bytes);
+        }
+        if let Some(ref existing) = blob_hashes
+            && existing != &derived_hashes
+        {
+            return Err(RpcErr::ServerError(
+                "blobVersionedHashes do not match commitments derived from blobs".into(),
+            ));
+        }
+        blob_hashes = Some(derived_hashes);
+        derived_sidecar = Some((blobs, commitments, proofs));
+    }
 
     if gas_price.is_some() && (max_fee_per_gas.is_some() || max_priority_fee_per_gas.is_some()) {
         return Err(RpcErr::ServerError(
@@ -764,6 +944,11 @@ pub async fn handle_fill_transaction(
             ),
             None => None,
         };
+    if auth_list.is_some() && to.is_none() {
+        return Err(RpcErr::ServerError(
+            "contract creation does not allow authorization list".into(),
+        ));
+    }
 
     let gas = match parse_opt_u64_val(obj.get("gas"), "gas")? {
         Some(g) => g,
@@ -822,11 +1007,29 @@ pub async fn handle_fill_transaction(
     };
     let chain_id = bsc_ctx.chain_spec.chain_id;
 
-    // Match `go-bsc` `ToTransaction(DynamicFeeTxType)` (`transaction_args.go:473-555`).
-    let tx = if let Some(gp) = gas_price {
+    // Match `go-bsc` `ToTransaction(DynamicFeeTxType)` (`transaction_args.go:473-555`) and
+    // `types.Transaction.MarshalJSON()` (`core/types/transaction_marshalling.go:53-170`).
+    let is_london = head.base_fee_per_gas.is_some();
+    let use_legacy = gas_price.is_some() || (!is_london && blob_hashes.is_none() && auth_list.is_none());
+    let tx = if use_legacy && !access_list.is_empty() {
+        Transaction::EIP2930Transaction(EIP2930Transaction {
+            chain_id,
+            nonce,
+            gas_price: gas_price.or(max_fee_per_gas).unwrap_or_default(),
+            gas_limit: gas,
+            to: tx_kind,
+            value,
+            data: calldata.clone(),
+            access_list: access_list.clone(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::zero(),
+            signature_s: U256::zero(),
+            ..Default::default()
+        })
+    } else if use_legacy {
         Transaction::LegacyTransaction(LegacyTransaction {
             nonce,
-            gas_price: gp,
+            gas_price: gas_price.or(max_fee_per_gas).unwrap_or_default(),
             gas,
             to: tx_kind,
             value,
@@ -891,16 +1094,28 @@ pub async fn handle_fill_transaction(
         })
     };
 
-    let raw_bytes = tx.encode_canonical_to_vec();
+    let raw_bytes = if let (Transaction::EIP4844Transaction(blob_tx), Some((blobs, commitments, proofs))) =
+        (&tx, &derived_sidecar)
+    {
+        let mut inner = Vec::new();
+        ethrex_rlp::structs::Encoder::new(&mut inner)
+            .encode_field(blob_tx)
+            .encode_field(blobs)
+            .encode_field(commitments)
+            .encode_field(proofs)
+            .finish();
+        let mut framed = Vec::with_capacity(1 + inner.len());
+        framed.push(0x03);
+        framed.extend_from_slice(&inner);
+        framed
+    } else {
+        tx.encode_canonical_to_vec()
+    };
     let tx_hash = tx.hash(&NativeCrypto);
     let tx_type = tx.tx_type() as u8;
-    let effective_gp = gas_price
-        .or(max_fee_per_gas)
-        .unwrap_or_default();
 
     let mut tx_obj = Map::new();
     tx_obj.insert("type".to_string(), json!(format!("{tx_type:#x}")));
-    tx_obj.insert("from".to_string(), json!(format!("{:#x}", Address::zero())));
     tx_obj.insert(
         "to".to_string(),
         match to {
@@ -910,7 +1125,6 @@ pub async fn handle_fill_transaction(
     );
     tx_obj.insert("nonce".to_string(), json!(format!("{nonce:#x}")));
     tx_obj.insert("gas".to_string(), json!(format!("{gas:#x}")));
-    tx_obj.insert("gasPrice".to_string(), json!(format!("{effective_gp:#x}")));
     tx_obj.insert("value".to_string(), json!(format!("{value:#x}")));
     tx_obj.insert(
         "input".to_string(),
@@ -920,10 +1134,18 @@ pub async fn handle_fill_transaction(
     tx_obj.insert("v".to_string(), json!("0x0"));
     tx_obj.insert("r".to_string(), json!("0x0"));
     tx_obj.insert("s".to_string(), json!("0x0"));
+    if tx_type == 0 || tx_type == 1 {
+        tx_obj.insert(
+            "gasPrice".to_string(),
+            json!(format!("{:#x}", gas_price.or(max_fee_per_gas).unwrap_or_default())),
+        );
+    }
     if tx_type != 0 {
         tx_obj.insert("chainId".to_string(), json!(format!("{chain_id:#x}")));
         tx_obj.insert("accessList".to_string(), json!(access_list));
         tx_obj.insert("yParity".to_string(), json!("0x0"));
+    }
+    if tx_type >= 2 {
         tx_obj.insert(
             "maxFeePerGas".to_string(),
             json!(format!("{:#x}", max_fee_per_gas.unwrap_or_default())),
@@ -938,6 +1160,20 @@ pub async fn handle_fill_transaction(
         tx_obj.insert(
             "maxFeePerBlobGas".to_string(),
             json!(format!("{:#x}", blob_fee_cap.unwrap_or_default())),
+        );
+    }
+    if let Some((blobs, commitments, proofs)) = derived_sidecar {
+        tx_obj.insert(
+            "blobs".to_string(),
+            json!(blobs.iter().map(|b| format!("0x{}", hex::encode(b))).collect::<Vec<_>>()),
+        );
+        tx_obj.insert(
+            "commitments".to_string(),
+            json!(commitments.iter().map(|c| format!("0x{}", hex::encode(c))).collect::<Vec<_>>()),
+        );
+        tx_obj.insert(
+            "proofs".to_string(),
+            json!(proofs.iter().map(|p| format!("0x{}", hex::encode(p))).collect::<Vec<_>>()),
         );
     }
     if let Some(al) = auth_list {

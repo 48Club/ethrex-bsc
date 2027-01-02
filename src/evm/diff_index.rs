@@ -5,39 +5,42 @@
 //! tracking, zero allocations, and zero disk writes on the block execution/import critical path.
 //!
 //! When enabled, newly executed blocks are inserted immediately into an in-memory LRU cache
-//! (`1024` blocks, matching `go-bsc`'s `diffLayerCacheLimit`) and queued onto a bounded async
-//! writer that batches `MISC_VALUES` puts and height-based retention pruning outside block import.
+//! (`1024` blocks, matching `go-bsc`'s `diffLayerCacheLimit`) and queued onto an unbounded pending
+//! buffer drained by a dedicated background writer task that persists `MISC_VALUES` batches and
+//! prunes expired heights in O(1) via a compact range-encoded `BTreeSet<u64>` (`dm:heights`).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
 use ethereum_types::{Address, H256, U256};
 use ethrex_storage::Store;
 use lru::LruCache;
-use tokio::sync::{mpsc, oneshot};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Default retention window when bare `--diffblock` is passed (matches `go-bsc` `DiffBlockFlag = 86400`).
 pub const DEFAULT_DIFF_BLOCK_RETENTION: u64 = 86_400;
 /// In-memory LRU capacity matching `go-bsc` `diffLayerCacheLimit = 1024`.
 const DIFF_CACHE_CAPACITY: usize = 1_024;
-/// Bounded queue depth between block execution and the async persistence worker.
-const DIFF_WRITER_QUEUE_CAP: usize = 4_096;
-/// Maximum number of blocks accumulated into one RocksDB write batch before flushing.
+/// Maximum number of blocks accumulated into one DB write batch before flushing.
 const DIFF_FLUSH_BATCH_SIZE: usize = 32;
 /// Maximum interval between background batch flushes.
 const DIFF_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum number of expired block heights pruned per batch flush.
 const DIFF_PRUNE_HEIGHTS_PER_BATCH: usize = 512;
 
-const RECORD_VERSION: u8 = 0x01;
+const RECORD_VERSION_V1: u8 = 0x01;
+const RECORD_VERSION: u8 = 0x02;
 const KEY_PREFIX_DIFF: &[u8; 3] = b"df:";
 const KEY_PREFIX_HEIGHT: &[u8; 3] = b"dh:";
-const KEY_LOWEST_HEIGHT: &[u8] = b"dm:lowest";
+const KEY_HEIGHTS_META: &[u8] = b"dm:heights";
+const KEY_LEGACY_LOWEST_HEIGHT: &[u8] = b"dm:lowest";
 
 /// Exact signed 257-bit native BNB balance delta (`after - before`), guaranteed non-zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,14 +92,31 @@ pub struct BlockDiffRecord {
     pub block_hash: H256,
     /// Sorted, deduplicated list of accounts mutated during block execution (`StateDB.mutations`).
     pub dirty_accounts: Vec<Address>,
+    /// Sorted, deduplicated list of accounts whose net block balance delta differs from top-level
+    /// user transaction `(receive - spend)`, matching `go-bsc` `needToReplay`.
+    pub unexplained_balance_accounts: Vec<Address>,
     /// Non-empty-calldata transactions that produced at least one non-zero native balance delta.
     pub tx_balance_diffs: Vec<TxBalanceDiff>,
 }
 
 impl BlockDiffRecord {
+    /// Returns `true` if `addr` has an unexplained block-level balance delta requiring scoped
+    /// transaction diffs (`go-bsc` `needToReplay`).
+    #[inline]
+    pub fn has_unexplained_balance_diff(&self, addr: &Address) -> bool {
+        self.unexplained_balance_accounts.binary_search(addr).is_ok()
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            1 + 8 + 32 + 4 + self.dirty_accounts.len() * 20 + 4 + self.tx_balance_diffs.len() * 64,
+            1 + 8
+                + 32
+                + 4
+                + self.dirty_accounts.len() * 20
+                + 4
+                + self.unexplained_balance_accounts.len() * 20
+                + 4
+                + self.tx_balance_diffs.len() * 64,
         );
         out.push(RECORD_VERSION);
         out.extend_from_slice(&self.block_number.to_be_bytes());
@@ -104,6 +124,11 @@ impl BlockDiffRecord {
 
         out.extend_from_slice(&(self.dirty_accounts.len() as u32).to_be_bytes());
         for addr in &self.dirty_accounts {
+            out.extend_from_slice(addr.as_bytes());
+        }
+
+        out.extend_from_slice(&(self.unexplained_balance_accounts.len() as u32).to_be_bytes());
+        for addr in &self.unexplained_balance_accounts {
             out.extend_from_slice(addr.as_bytes());
         }
 
@@ -153,7 +178,8 @@ impl BlockDiffRecord {
             Some(u64::from_be_bytes(s.try_into().ok()?))
         };
 
-        if read_byte(&mut pos)? != RECORD_VERSION {
+        let version = read_byte(&mut pos)?;
+        if version != RECORD_VERSION_V1 && version != RECORD_VERSION {
             return None;
         }
         let block_number = read_u64(&mut pos)?;
@@ -164,6 +190,19 @@ impl BlockDiffRecord {
         for _ in 0..dirty_len {
             dirty_accounts.push(Address::from_slice(read_slice(&mut pos, 20)?));
         }
+
+        let unexplained_balance_accounts = if version == RECORD_VERSION {
+            let u_len = read_u32(&mut pos)? as usize;
+            let mut accs = Vec::with_capacity(u_len.min(16_384));
+            for _ in 0..u_len {
+                accs.push(Address::from_slice(read_slice(&mut pos, 20)?));
+            }
+            accs
+        } else {
+            // Backward-compatible v1 decode: conservatively treat all dirty accounts as needing
+            // scoped diff check.
+            dirty_accounts.clone()
+        };
 
         let tx_len = read_u32(&mut pos)? as usize;
         let mut tx_balance_diffs = Vec::with_capacity(tx_len.min(4_096));
@@ -208,6 +247,7 @@ impl BlockDiffRecord {
             block_number,
             block_hash,
             dirty_accounts,
+            unexplained_balance_accounts,
             tx_balance_diffs,
         })
     }
@@ -227,15 +267,74 @@ fn height_key(block_number: u64) -> Vec<u8> {
     k
 }
 
-enum DiffWriterCmd {
-    Record(Arc<BlockDiffRecord>),
-    Flush(oneshot::Sender<()>),
+/// Encodes a `BTreeSet<u64>` into compact sorted `[start: u64, len: u64]` runs.
+pub(crate) fn encode_height_set(set: &BTreeSet<u64>) -> Vec<u8> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &h in set {
+        if let Some(last) = runs.last_mut()
+            && last.0.saturating_add(last.1) == h
+        {
+            last.1 = last.1.saturating_add(1);
+            continue;
+        }
+        runs.push((h, 1));
+    }
+    let mut out = Vec::with_capacity(4 + runs.len() * 16);
+    out.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (start, len) in runs {
+        out.extend_from_slice(&start.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    out
+}
+
+/// Decodes sorted `[start: u64, len: u64]` runs back into a `BTreeSet<u64>`.
+pub(crate) fn decode_height_set(bytes: &[u8]) -> BTreeSet<u64> {
+    const MAX_DECODED_HEIGHTS: usize = 2_000_000;
+    let mut set = BTreeSet::new();
+    if bytes.len() < 4 {
+        return set;
+    }
+    let count = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let Some(end) = pos.checked_add(16) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let start = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let len = u64::from_be_bytes(bytes[pos + 8..end].try_into().unwrap());
+        pos = end;
+        for offset in 0..len {
+            if set.len() >= MAX_DECODED_HEIGHTS {
+                return set;
+            }
+            if let Some(h) = start.checked_add(offset) {
+                set.insert(h);
+            } else {
+                break;
+            }
+        }
+    }
+    set
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    queue: VecDeque<Arc<BlockDiffRecord>>,
+    flush_waiters: Vec<oneshot::Sender<()>>,
+    shutdown: bool,
+    highest_seen: u64,
 }
 
 struct DiffManagerInner {
     retention_blocks: u64,
     cache: Arc<Mutex<LruCache<H256, Arc<BlockDiffRecord>>>>,
-    writer_tx: mpsc::Sender<DiffWriterCmd>,
+    pending: Arc<Mutex<PendingQueue>>,
+    notify: Arc<Notify>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Handle managing opt-in persistent per-block account diff indexing (`--diffblock`).
@@ -260,27 +359,47 @@ impl BscDiffManager {
         Self { inner: None }
     }
 
-    /// Creates an enabled [`BscDiffManager`] and spawns its background batch writer + pruner task.
+    /// Creates an enabled [`BscDiffManager`] with a dedicated shutdown-drained writer task.
+    /// The writer ignores external cancellation tokens so `BscNodeHandle::shutdown` can stop
+    /// block import first and then drain 100% of committed diff records via [`Self::shutdown`].
     pub fn spawn_tracked(
         store: Store,
         retention_blocks: u64,
-        cancel: CancellationToken,
-        tracker: &TaskTracker,
+        _cancel: CancellationToken,
+        _tracker: &TaskTracker,
     ) -> Self {
         let cap = NonZeroUsize::new(DIFF_CACHE_CAPACITY).unwrap();
         let cache = Arc::new(Mutex::new(LruCache::new(cap)));
-        let (writer_tx, writer_rx) = mpsc::channel(DIFF_WRITER_QUEUE_CAP);
+        let initial_head = store.get_latest_block_number().unwrap_or(0);
+        let pending = Arc::new(Mutex::new(PendingQueue {
+            queue: VecDeque::new(),
+            flush_waiters: Vec::new(),
+            shutdown: false,
+            highest_seen: initial_head,
+        }));
+        let notify = Arc::new(Notify::new());
 
         let worker_cache = cache.clone();
-        tracker.spawn(async move {
-            run_writer_loop(store, retention_blocks, worker_cache, writer_rx, cancel).await;
+        let worker_pending = pending.clone();
+        let worker_notify = notify.clone();
+        let handle = tokio::spawn(async move {
+            run_writer_loop(
+                store,
+                retention_blocks,
+                worker_cache,
+                worker_pending,
+                worker_notify,
+            )
+            .await;
         });
 
         Self {
             inner: Some(Arc::new(DiffManagerInner {
                 retention_blocks,
                 cache,
-                writer_tx,
+                pending,
+                notify,
+                worker_handle: Mutex::new(Some(handle)),
             })),
         }
     }
@@ -295,40 +414,46 @@ impl BscDiffManager {
         self.inner.as_ref().map(|i| i.retention_blocks)
     }
 
-    /// Caches `record` immediately in the LRU and enqueues it for async batched persistence.
-    /// Never blocks block execution on synchronous disk writes.
+    /// Caches `record` immediately in the LRU (if inside the retention window) and queues it for
+    /// async batched persistence without silently dropping burst records or blocking execution.
     pub fn record_block(&self, record: BlockDiffRecord) {
         let Some(inner) = &self.inner else {
             return;
         };
         let hash = record.block_hash;
+        let num = record.block_number;
         let arc = Arc::new(record);
         {
-            let mut guard = inner.cache.lock().unwrap();
-            guard.put(hash, arc.clone());
-        }
-        if let Err(err) = inner.writer_tx.try_send(DiffWriterCmd::Record(arc)) {
-            match err {
-                mpsc::error::TrySendError::Full(cmd) => {
-                    tracing::warn!(
-                        "[diff_index] async writer queue full; dropping persisted diff write for {hash:?}"
-                    );
-                    drop(cmd);
-                }
-                mpsc::error::TrySendError::Closed(_) => {}
+            let mut pq = inner.pending.lock();
+            if pq.shutdown {
+                return;
+            }
+            if num > pq.highest_seen {
+                pq.highest_seen = num;
+            }
+            let cutoff = pq.highest_seen.saturating_sub(inner.retention_blocks);
+            if num < cutoff {
+                return;
+            }
+            inner.cache.lock().put(hash, arc.clone());
+            pq.queue.push_back(arc);
+            // Evict any queued stale records that fell behind the retention cutoff during a jump.
+            if pq.queue.len() > DIFF_CACHE_CAPACITY {
+                pq.queue.retain(|r| r.block_number >= cutoff);
             }
         }
+        inner.notify.notify_one();
     }
 
     /// Retrieves a [`BlockDiffRecord`] from the in-memory LRU or `Store` `MISC_VALUES`.
     pub fn get(&self, store: &Store, block_hash: H256) -> Option<Arc<BlockDiffRecord>> {
         let inner = self.inner.as_ref()?;
-        if let Some(hit) = inner.cache.lock().unwrap().get(&block_hash).cloned() {
+        if let Some(hit) = inner.cache.lock().get(&block_hash).cloned() {
             return Some(hit);
         }
         let raw = store.get_misc_bytes(&diff_key(block_hash)).ok().flatten()?;
         let decoded = Arc::new(BlockDiffRecord::decode(&raw)?);
-        inner.cache.lock().unwrap().put(block_hash, decoded.clone());
+        inner.cache.lock().put(block_hash, decoded.clone());
         Some(decoded)
     }
 
@@ -338,8 +463,31 @@ impl BscDiffManager {
             return;
         };
         let (tx, rx) = oneshot::channel();
-        if inner.writer_tx.send(DiffWriterCmd::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
+        {
+            let mut pq = inner.pending.lock();
+            if pq.shutdown {
+                return;
+            }
+            pq.flush_waiters.push(tx);
+        }
+        inner.notify.notify_one();
+        let _ = rx.await;
+    }
+
+    /// Signals the background writer to drain every queued record to `Store` and awaits exit.
+    /// Safe to call multiple times.
+    pub async fn shutdown(&self) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        {
+            let mut pq = inner.pending.lock();
+            pq.shutdown = true;
+        }
+        inner.notify.notify_one();
+        let handle = inner.worker_handle.lock().take();
+        if let Some(h) = handle {
+            let _ = h.await;
         }
     }
 }
@@ -348,52 +496,86 @@ async fn run_writer_loop(
     store: Store,
     retention_blocks: u64,
     cache: Arc<Mutex<LruCache<H256, Arc<BlockDiffRecord>>>>,
-    mut rx: mpsc::Receiver<DiffWriterCmd>,
-    cancel: CancellationToken,
+    pending: Arc<Mutex<PendingQueue>>,
+    notify: Arc<Notify>,
 ) {
-    let mut pending: Vec<Arc<BlockDiffRecord>> = Vec::with_capacity(DIFF_FLUSH_BATCH_SIZE);
-    let mut lowest_cursor: Option<u64> = store
-        .get_misc_bytes(KEY_LOWEST_HEIGHT)
+    let mut persisted_heights: BTreeSet<u64> = store
+        .get_misc_bytes(KEY_HEIGHTS_META)
         .ok()
         .flatten()
-        .and_then(|b| (b.len() == 8).then(|| u64::from_be_bytes(b.try_into().unwrap())));
-    let mut highest_seen: u64 = 0;
+        .map(|b| decode_height_set(&b))
+        .unwrap_or_default();
+    let mut highest_seen: u64 = pending.lock().highest_seen;
+    let mut batch: Vec<Arc<BlockDiffRecord>> = Vec::with_capacity(DIFF_FLUSH_BATCH_SIZE);
 
     let mut ticker = tokio::time::interval(DIFF_FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        DiffWriterCmd::Record(rec) => pending.push(rec),
-                        DiffWriterCmd::Flush(done) => {
-                            flush_batch(&store, retention_blocks, &cache, &mut pending, &mut lowest_cursor, &mut highest_seen).await;
-                            let _ = done.send(());
-                        }
-                    }
+        let (drained, waiters, is_shutdown) = {
+            let mut pq = pending.lock();
+            if pq.highest_seen > highest_seen {
+                highest_seen = pq.highest_seen;
+            }
+            let take_all = pq.shutdown || !pq.flush_waiters.is_empty();
+            let mut drained = Vec::new();
+            while let Some(rec) = pq.queue.pop_front() {
+                drained.push(rec);
+                if !take_all && batch.len() + drained.len() >= DIFF_FLUSH_BATCH_SIZE {
+                    break;
                 }
-                flush_batch(&store, retention_blocks, &cache, &mut pending, &mut lowest_cursor, &mut highest_seen).await;
+            }
+            let waiters = if pq.queue.is_empty() {
+                std::mem::take(&mut pq.flush_waiters)
+            } else {
+                Vec::new()
+            };
+            (drained, waiters, pq.shutdown && pq.queue.is_empty())
+        };
+
+        batch.extend(drained);
+
+        if !batch.is_empty() && (is_shutdown || !waiters.is_empty() || batch.len() >= DIFF_FLUSH_BATCH_SIZE) {
+            flush_batch(
+                &store,
+                retention_blocks,
+                &cache,
+                &mut batch,
+                &mut persisted_heights,
+                &mut highest_seen,
+            )
+            .await;
+            for w in waiters {
+                let _ = w.send(());
+            }
+            if is_shutdown {
                 break;
             }
-            Some(cmd) = rx.recv() => {
-                match cmd {
-                    DiffWriterCmd::Record(rec) => {
-                        pending.push(rec);
-                        if pending.len() >= DIFF_FLUSH_BATCH_SIZE {
-                            flush_batch(&store, retention_blocks, &cache, &mut pending, &mut lowest_cursor, &mut highest_seen).await;
-                        }
-                    }
-                    DiffWriterCmd::Flush(done) => {
-                        flush_batch(&store, retention_blocks, &cache, &mut pending, &mut lowest_cursor, &mut highest_seen).await;
-                        let _ = done.send(());
-                    }
-                }
+            continue;
+        }
+
+        if !waiters.is_empty() {
+            for w in waiters {
+                let _ = w.send(());
             }
+        }
+        if is_shutdown {
+            break;
+        }
+
+        tokio::select! {
+            _ = notify.notified() => {}
             _ = ticker.tick() => {
-                if !pending.is_empty() {
-                    flush_batch(&store, retention_blocks, &cache, &mut pending, &mut lowest_cursor, &mut highest_seen).await;
+                if !batch.is_empty() {
+                    flush_batch(
+                        &store,
+                        retention_blocks,
+                        &cache,
+                        &mut batch,
+                        &mut persisted_heights,
+                        &mut highest_seen,
+                    )
+                    .await;
                 }
             }
         }
@@ -405,7 +587,7 @@ async fn flush_batch(
     retention_blocks: u64,
     cache: &Arc<Mutex<LruCache<H256, Arc<BlockDiffRecord>>>>,
     pending: &mut Vec<Arc<BlockDiffRecord>>,
-    lowest_cursor: &mut Option<u64>,
+    persisted_heights: &mut BTreeSet<u64>,
     highest_seen: &mut u64,
 ) {
     if pending.is_empty() {
@@ -414,7 +596,7 @@ async fn flush_batch(
     let batch = std::mem::take(pending);
     let store_clone = store.clone();
     let cache_clone = cache.clone();
-    let cur_lowest = *lowest_cursor;
+    let mut heights_clone = std::mem::take(persisted_heights);
     let cur_highest = *highest_seen;
 
     let res = tokio::task::spawn_blocking(move || {
@@ -423,15 +605,16 @@ async fn flush_batch(
             retention_blocks,
             &cache_clone,
             batch,
-            cur_lowest,
+            &mut heights_clone,
             cur_highest,
         )
+        .map(|new_highest| (heights_clone, new_highest))
     })
     .await;
 
     match res {
-        Ok(Ok((new_lowest, new_highest))) => {
-            *lowest_cursor = new_lowest;
+        Ok(Ok((updated_heights, new_highest))) => {
+            *persisted_heights = updated_heights;
             *highest_seen = new_highest;
         }
         Ok(Err(err)) => {
@@ -448,77 +631,87 @@ fn persist_and_prune_batch(
     retention_blocks: u64,
     cache: &Mutex<LruCache<H256, Arc<BlockDiffRecord>>>,
     batch: Vec<Arc<BlockDiffRecord>>,
-    mut lowest_cursor: Option<u64>,
+    persisted_heights: &mut BTreeSet<u64>,
     mut highest_seen: u64,
-) -> Result<(Option<u64>, u64), String> {
-    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(batch.len() * 2 + 1);
-    let mut deletes: Vec<Vec<u8>> = Vec::new();
-    let mut hashes_by_height: BTreeMap<u64, Vec<H256>> = BTreeMap::new();
-
+) -> Result<u64, String> {
     for rec in &batch {
         if rec.block_number > highest_seen {
             highest_seen = rec.block_number;
         }
-        lowest_cursor = Some(lowest_cursor.map_or(rec.block_number, |l| l.min(rec.block_number)));
+    }
+    let cutoff = highest_seen.saturating_sub(retention_blocks);
+
+    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(batch.len() * 2 + 1);
+    let mut deletes: Vec<Vec<u8>> = Vec::new();
+    let mut hashes_by_height: BTreeMap<u64, Vec<H256>> = BTreeMap::new();
+    let mut evicted_hashes: Vec<H256> = Vec::new();
+
+    for rec in &batch {
+        if rec.block_number < cutoff {
+            evicted_hashes.push(rec.block_hash);
+            continue;
+        }
         puts.push((diff_key(rec.block_hash), rec.encode()));
         hashes_by_height
             .entry(rec.block_number)
             .or_default()
             .push(rec.block_hash);
+        persisted_heights.insert(rec.block_number);
     }
 
-    // Track in-batch merged height lists so pruning sees same-batch entries cleanly.
-    let mut merged_heights: HashMap<u64, Vec<u8>> = HashMap::with_capacity(hashes_by_height.len());
     for (height, new_hashes) in hashes_by_height {
         let hk = height_key(height);
         let mut val = store.get_misc_bytes(&hk).ok().flatten().unwrap_or_default();
         for h in new_hashes {
-            if !val.as_chunks::<32>().0.iter().any(|c| c == h.as_fixed_bytes()) {
+            if !val
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .any(|c| c == h.as_fixed_bytes())
+            {
                 val.extend_from_slice(h.as_bytes());
             }
         }
-        merged_heights.insert(height, val.clone());
         puts.push((hk, val));
     }
 
-    // Prune blocks strictly older than `highest_seen.saturating_sub(retention_blocks)`.
-    let cutoff = highest_seen.saturating_sub(retention_blocks);
-    let mut evicted_hashes: Vec<H256> = Vec::new();
-    if let Some(mut cursor) = lowest_cursor {
-        let mut pruned = 0usize;
-        while cursor < cutoff && pruned < DIFF_PRUNE_HEIGHTS_PER_BATCH {
-            let hk = height_key(cursor);
-            let raw = merged_heights
-                .remove(&cursor)
-                .or_else(|| store.get_misc_bytes(&hk).ok().flatten());
-            if let Some(val) = raw {
-                for chunk in val.as_chunks::<32>().0 {
-                    let h = H256::from_slice(chunk);
-                    deletes.push(diff_key(h));
-                    evicted_hashes.push(h);
-                }
-                deletes.push(hk.clone());
-                puts.retain(|(k, _)| k != &hk && !deletes.contains(k));
-            }
-            cursor = cursor.saturating_add(1);
-            pruned += 1;
+    // O(number of actually persisted heights < cutoff): zero empty-key scans across SnapSync gaps.
+    let mut pruned = 0usize;
+    while pruned < DIFF_PRUNE_HEIGHTS_PER_BATCH {
+        let Some(&oldest) = persisted_heights.first() else {
+            break;
+        };
+        if oldest >= cutoff {
+            break;
         }
-        lowest_cursor = Some(cursor);
-        puts.push((KEY_LOWEST_HEIGHT.to_vec(), cursor.to_be_bytes().to_vec()));
+        persisted_heights.pop_first();
+        let hk = height_key(oldest);
+        if let Some(val) = store.get_misc_bytes(&hk).ok().flatten() {
+            for chunk in val.as_chunks::<32>().0 {
+                let h = H256::from_slice(chunk);
+                deletes.push(diff_key(h));
+                evicted_hashes.push(h);
+            }
+        }
+        deletes.push(hk);
+        pruned += 1;
     }
+
+    deletes.push(KEY_LEGACY_LOWEST_HEIGHT.to_vec());
+    puts.push((KEY_HEIGHTS_META.to_vec(), encode_height_set(persisted_heights)));
 
     store
         .write_misc_batch(&puts, &deletes)
         .map_err(|e| e.to_string())?;
 
     if !evicted_hashes.is_empty() {
-        let mut guard = cache.lock().unwrap();
+        let mut guard = cache.lock();
         for h in evicted_hashes {
             let _ = guard.pop(&h);
         }
     }
 
-    Ok((lowest_cursor, highest_seen))
+    Ok(highest_seen)
 }
 
 #[cfg(test)]
@@ -553,6 +746,7 @@ mod tests {
             block_number: 12345,
             block_hash: H256::from_low_u64_be(0xabcd),
             dirty_accounts: vec![a1, a2],
+            unexplained_balance_accounts: vec![a2],
             tx_balance_diffs: vec![
                 TxBalanceDiff {
                     tx_hash: H256::from_low_u64_be(0x11),
@@ -576,10 +770,12 @@ mod tests {
         let encoded = rec.encode();
         let decoded = BlockDiffRecord::decode(&encoded).expect("decode roundtrip");
         assert_eq!(decoded, rec);
+        assert!(!decoded.has_unexplained_balance_diff(&a1));
+        assert!(decoded.has_unexplained_balance_diff(&a2));
     }
 
     #[tokio::test]
-    async fn async_writer_persists_and_prunes_beyond_retention() {
+    async fn async_writer_persists_prunes_and_handles_huge_height_jumps() {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let cancel = CancellationToken::new();
         let tracker = TaskTracker::new();
@@ -590,6 +786,7 @@ mod tests {
                 block_number: n,
                 block_hash: H256::from_low_u64_be(n),
                 dirty_accounts: vec![Address::from_low_u64_be(n)],
+                unexplained_balance_accounts: Vec::new(),
                 tx_balance_diffs: Vec::new(),
             };
             mgr.record_block(rec);
@@ -613,13 +810,21 @@ mod tests {
             );
             assert_eq!(mgr.get(&store, h).unwrap().block_number, n);
         }
-        assert_eq!(
-            store.get_misc_bytes(KEY_LOWEST_HEIGHT).unwrap(),
-            Some(4u64.to_be_bytes().to_vec())
-        );
 
+        // Simulate a 150M-block SnapSync jump: pruning must finish instantaneously in O(1).
+        let jump_num = 150_000_000u64;
+        mgr.record_block(BlockDiffRecord {
+            block_number: jump_num,
+            block_hash: H256::from_low_u64_be(jump_num),
+            dirty_accounts: vec![Address::from_low_u64_be(9)],
+            unexplained_balance_accounts: Vec::new(),
+            tx_balance_diffs: Vec::new(),
+        });
         cancel.cancel();
-        tracker.close();
-        tracker.wait().await;
+        // Shutdown must still flush queued record even after external cancel token was fired.
+        mgr.shutdown().await;
+
+        assert!(store.get_misc_bytes(&diff_key(H256::from_low_u64_be(4))).unwrap().is_none());
+        assert!(store.get_misc_bytes(&diff_key(H256::from_low_u64_be(jump_num))).unwrap().is_some());
     }
 }

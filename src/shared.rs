@@ -40,6 +40,7 @@ pub struct BscEventHub {
     finalized_header_tx: tokio::sync::broadcast::Sender<BlockHeader>,
     block_receipts_tx: tokio::sync::broadcast::Sender<Arc<CanonicalBlockReceiptsEvent>>,
     last_finalized_number: AtomicU64,
+    last_receipt_head: parking_lot::Mutex<Option<H256>>,
 }
 
 impl Default for BscEventHub {
@@ -58,7 +59,15 @@ impl BscEventHub {
             finalized_header_tx,
             block_receipts_tx,
             last_finalized_number: AtomicU64::new(0),
+            last_receipt_head: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Seeds initial canonical head and finalized height at startup so restarting a node does not
+    /// re-emit historical finalized headers or receipts.
+    pub fn seed_initial_head(&self, head_hash: H256, finalized_number: u64) {
+        self.seed_finalized_number(finalized_number);
+        *self.last_receipt_head.lock() = Some(head_hash);
     }
 
     pub fn vote_sender(&self) -> tokio::sync::broadcast::Sender<VoteEnvelope> {
@@ -100,6 +109,74 @@ impl BscEventHub {
     pub fn notify_block_receipts(&self, ev: CanonicalBlockReceiptsEvent) {
         if self.block_receipts_tx.receiver_count() > 0 {
             let _ = self.block_receipts_tx.send(Arc::new(ev));
+        }
+    }
+
+    /// Idempotent canonical-head hook invoked by `BscBlockImporter`, `SyncManager`, and `BscMiner`.
+    /// Updates `vote_pool`, emits finalized header notifications when finalized height advances,
+    /// and emits `CanonicalBlockReceiptsEvent` in ascending order across multi-block advances /
+    /// reorgs (walking up to 64 ancestors back to `last_receipt_head`).
+    pub fn on_canonical_head_committed(
+        &self,
+        store: &Store,
+        snapshot_provider: &dyn crate::consensus::parlia::SnapshotProvider,
+        vote_pool: &VotePool,
+        new_head: &BlockHeader,
+    ) {
+        let head_hash = new_head.hash();
+        vote_pool.on_new_head(new_head.number, 256);
+
+        if let Some(snap) = snapshot_provider.snapshot(head_hash).ok().flatten() {
+            let fin_hash = snap.vote_data.source_hash;
+            if !fin_hash.is_zero()
+                && let Ok(Some(fin_hdr)) = store.get_block_header_by_hash(fin_hash)
+            {
+                self.notify_finalized_header_if_advanced(fin_hdr);
+            }
+        }
+
+        let prev_head = {
+            let mut guard = self.last_receipt_head.lock();
+            if *guard == Some(head_hash) {
+                return;
+            }
+            let prev = *guard;
+            *guard = Some(head_hash);
+            prev
+        };
+
+        if !self.has_receipt_subscribers() {
+            return;
+        }
+
+        let mut chain_desc: Vec<(u64, H256)> = Vec::new();
+        let mut cursor = head_hash;
+        for _ in 0..64 {
+            if Some(cursor) == prev_head {
+                break;
+            }
+            let Ok(Some(hdr)) = store.get_block_header_by_hash(cursor) else {
+                break;
+            };
+            chain_desc.push((hdr.number, cursor));
+            if hdr.number == 0 {
+                break;
+            }
+            cursor = hdr.parent_hash;
+        }
+        for (blk_num, blk_hash) in chain_desc.into_iter().rev() {
+            if let Ok(Some(body)) = store.get_block_body_by_hash_sync(blk_hash) {
+                let tx_hashes = body
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.hash(&ethrex_crypto::NativeCrypto))
+                    .collect();
+                self.notify_block_receipts(CanonicalBlockReceiptsEvent {
+                    block_number: blk_num,
+                    block_hash: blk_hash,
+                    tx_hashes,
+                });
+            }
         }
     }
 }

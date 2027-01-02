@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use ethereum_types::{H256, U256};
 use ethrex_common::types::{Block, BlockHeader};
 use ethrex_p2p::{
@@ -21,7 +22,9 @@ use ethrex_p2p::{
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::oneshot;
 
-use crate::{consensus::parlia::VoteEnvelope, shared::EvnConfig};
+use crate::{
+    consensus::parlia::VoteEnvelope, rpc::blob_sidecars::BscBlobSidecar, shared::EvnConfig,
+};
 
 use super::bsc_protocol::{
     BSC_PROTO_V2, GetBlocksByRangePacket, MAX_REQUEST_RANGE_BLOCKS_COUNT, VotesPacket,
@@ -33,6 +36,11 @@ pub const VOTE_RATE_WINDOW: Duration = Duration::from_secs(30);
 pub const MAX_VOTES_PER_WINDOW: usize = 68 * 30;
 /// Maximum per-peer known vote hash cache size (`go-bsc` `maxKnownVotes = 5376`).
 pub const MAX_KNOWN_VOTES_PER_PEER: usize = 5_376;
+/// Sliding 10-second per-peer `GetBlocksByRange` serving rate limit.
+pub const RANGE_SERVE_RATE_WINDOW: Duration = Duration::from_secs(10);
+pub const MAX_RANGE_SERVES_PER_WINDOW: usize = 32;
+
+pub type RangeBlockItem = (Block, Vec<BscBlobSidecar>);
 
 /// Returns `true` for loopback, RFC1918 private LAN, link-local, or IPv6 ULA addresses.
 #[inline]
@@ -57,13 +65,14 @@ struct VoteRateWindow {
     count: usize,
 }
 
-type PendingRangeMap = HashMap<(H256, u64), oneshot::Sender<Vec<Block>>>;
+type PendingRangeMap = HashMap<(H256, u64), oneshot::Sender<Vec<RangeBlockItem>>>;
 
 /// Thread-safe registry of connected BSC peers, EVN tx-gossip permissions, and in-flight `bsc/2`
 /// `GetBlocksByRange` requests.
 pub struct BscPeerRegistry {
     peers: RwLock<HashMap<H256, ConnectedBscPeer>>,
     vote_rates: Mutex<HashMap<H256, VoteRateWindow>>,
+    range_serve_rates: Mutex<HashMap<H256, VoteRateWindow>>,
     known_votes: Mutex<HashMap<H256, HashSet<H256>>>,
     pending_range_reqs: Mutex<PendingRangeMap>,
     next_request_id: AtomicU64,
@@ -88,6 +97,7 @@ impl BscPeerRegistry {
         Self {
             peers: RwLock::new(HashMap::new()),
             vote_rates: Mutex::new(HashMap::new()),
+            range_serve_rates: Mutex::new(HashMap::new()),
             known_votes: Mutex::new(HashMap::new()),
             pending_range_reqs: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
@@ -124,6 +134,7 @@ impl BscPeerRegistry {
     pub fn unregister_peer(&self, peer_id: &H256) {
         self.peers.write().remove(peer_id);
         self.vote_rates.lock().remove(peer_id);
+        self.range_serve_rates.lock().remove(peer_id);
         self.known_votes.lock().remove(peer_id);
         self.pending_range_reqs
             .lock()
@@ -181,6 +192,29 @@ impl BscPeerRegistry {
             return false;
         }
         entry.count += incoming_count;
+        true
+    }
+
+    /// Checks and updates the per-peer 10-second sliding `GetBlocksByRange` serving rate limit.
+    pub fn check_range_serve_rate_limit(&self, peer_id: H256) -> bool {
+        let peers = self.peers.read();
+        if !peers.contains_key(&peer_id) {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.range_serve_rates.lock();
+        let entry = guard.entry(peer_id).or_insert(VoteRateWindow {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(entry.window_start) >= RANGE_SERVE_RATE_WINDOW {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+        if entry.count >= MAX_RANGE_SERVES_PER_WINDOW {
+            return false;
+        }
+        entry.count += 1;
         true
     }
 
@@ -255,6 +289,7 @@ impl BscPeerRegistry {
         &self,
         block: Block,
         total_difficulty: U256,
+        raw_sidecars: Option<Bytes>,
         exclude_peer: Option<H256>,
     ) {
         let targets: Vec<PeerConnection> = self
@@ -274,6 +309,7 @@ impl BscPeerRegistry {
         let full_msg = Message::NewBlock(Box::new(NewBlockMessage {
             block,
             total_difficulty,
+            raw_sidecars,
         }));
         let hash_msg = Message::NewBlockHashes(NewBlockHashes {
             hashes: vec![(block_hash, block_num)],
@@ -290,18 +326,18 @@ impl BscPeerRegistry {
     }
 
     /// Completes a pending `bsc/2` `GetBlocksByRange` request if `(peer_id, request_id)` matches,
-    /// returning `Err(blocks)` by value when unmatched (avoiding a 64-block deep clone).
+    /// returning `Err(items)` by value when unmatched (avoiding a 64-block deep clone).
     pub fn fulfill_range_response(
         &self,
         peer_id: H256,
         request_id: u64,
-        blocks: Vec<Block>,
-    ) -> Result<(), Vec<Block>> {
+        items: Vec<RangeBlockItem>,
+    ) -> Result<(), Vec<RangeBlockItem>> {
         if let Some(tx) = self.pending_range_reqs.lock().remove(&(peer_id, request_id)) {
-            let _ = tx.send(blocks);
+            let _ = tx.send(items);
             Ok(())
         } else {
-            Err(blocks)
+            Err(items)
         }
     }
 
@@ -314,7 +350,7 @@ impl BscPeerRegistry {
         start_hash: H256,
         count: u64,
         timeout: Duration,
-    ) -> Option<Vec<Block>> {
+    ) -> Option<Vec<RangeBlockItem>> {
         let count = count.clamp(1, MAX_REQUEST_RANGE_BLOCKS_COUNT);
         let candidates: Vec<ConnectedBscPeer> = {
             let guard = self.peers.read();
@@ -385,7 +421,9 @@ impl BscPeerRegistry {
             }
 
             match tokio::time::timeout(per_peer_timeout, rx).await {
-                Ok(Ok(blocks)) if !blocks.is_empty() => return Some(blocks),
+                Ok(Ok(items)) if validate_range_response(&items, start_height, start_hash, count) => {
+                    return Some(items);
+                }
                 _ => {
                     self.pending_range_reqs
                         .lock()
@@ -458,4 +496,29 @@ impl BscPeerRegistry {
         }
         None
     }
+}
+
+/// Verifies that a `bsc/2` `BlocksByRange` reply is bounded, anchored to the requested
+/// `(start_height, start_hash)`, and forms a contiguous descending parent-hash chain.
+fn validate_range_response(
+    items: &[RangeBlockItem],
+    start_height: u64,
+    start_hash: H256,
+    count: u64,
+) -> bool {
+    if items.is_empty() || (items.len() as u64) > count {
+        return false;
+    }
+    let first = &items[0].0.header;
+    if first.number != start_height {
+        return false;
+    }
+    if !start_hash.is_zero() && first.hash() != start_hash {
+        return false;
+    }
+    items.windows(2).all(|pair| {
+        let newer = &pair[0].0.header;
+        let older = &pair[1].0.header;
+        newer.parent_hash == older.hash() && newer.number == older.number.saturating_add(1)
+    })
 }

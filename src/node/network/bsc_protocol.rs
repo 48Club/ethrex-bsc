@@ -201,7 +201,13 @@ impl BlocksByRangePacket {
     pub fn into_subprotocol_message(&self) -> BscSubprotocolMessage {
         let mut blocks_list_payload = Vec::new();
         for block in &self.blocks {
-            encode_bsc_range_block_item(block, &mut blocks_list_payload);
+            let blk_hash = block.header.hash();
+            let blk_sidecars = self
+                .sidecars
+                .iter()
+                .find(|(_, h, _)| *h == blk_hash)
+                .map(|(_, _, sc)| sc.as_slice());
+            encode_bsc_range_block_item(block, blk_sidecars, &mut blocks_list_payload);
         }
 
         // Wrap `blocks_list_payload` as an RLP list
@@ -235,6 +241,11 @@ impl BlocksByRangePacket {
         let mut blocks = Vec::new();
         let mut sidecars = Vec::new();
         while !list_dec.is_done() {
+            if blocks.len() >= MAX_REQUEST_RANGE_BLOCKS_COUNT as usize {
+                return Err(RLPDecodeError::Custom(format!(
+                    "BlocksByRange exceeded max block count ({MAX_REQUEST_RANGE_BLOCKS_COUNT})"
+                )));
+            }
             let (item_rlp, next_dec) = list_dec.get_encoded_item_ref()?;
             list_dec = next_dec;
             let (blk, opt_sidecars) = decode_bsc_range_block_item_with_sidecars(item_rlp)?;
@@ -264,16 +275,34 @@ fn write_rlp_list_header(payload_len: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_bsc_range_block_item(block: &Block, out: &mut Vec<u8>) {
+fn encode_bsc_range_block_item(
+    block: &Block,
+    sidecars: Option<&[crate::rpc::blob_sidecars::BscBlobSidecar]>,
+    out: &mut Vec<u8>,
+) {
     let mut enc = Encoder::new(out)
         .encode_field(&block.header)
         .encode_field(&block.body.transactions)
         .encode_field(&block.body.ommers);
     if let Some(withdrawals) = &block.body.withdrawals {
         enc = enc.encode_field(withdrawals);
+        if let Some(sc) = sidecars
+            && !sc.is_empty()
+        {
+            let mut sc_buf = Vec::new();
+            sc.to_vec().encode(&mut sc_buf);
+            enc = enc.encode_raw(&sc_buf);
+        }
     } else if block.header.withdrawals_root.is_some() {
         let empty: Vec<Withdrawal> = Vec::new();
         enc = enc.encode_field(&empty);
+        if let Some(sc) = sidecars
+            && !sc.is_empty()
+        {
+            let mut sc_buf = Vec::new();
+            sc.to_vec().encode(&mut sc_buf);
+            enc = enc.encode_raw(&sc_buf);
+        }
     }
     enc.finish();
 }
@@ -292,7 +321,20 @@ pub fn decode_bsc_range_block_item_with_sidecars(
     let opt_sidecars = if !dec.is_done() {
         let (sidecars_rlp, next_dec) = dec.get_encoded_item_ref()?;
         dec = next_dec;
-        Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(sidecars_rlp).ok()
+        let mut sc_dec = Decoder::new(sidecars_rlp)?;
+        let mut sc_list = Vec::new();
+        while !sc_dec.is_done() {
+            if sc_list.len() >= crate::rpc::blob_sidecars::MAX_BLOBS_PER_BLOCK {
+                return Err(RLPDecodeError::Custom(format!(
+                    "block sidecar list exceeded max {}",
+                    crate::rpc::blob_sidecars::MAX_BLOBS_PER_BLOCK
+                )));
+            }
+            let (sc_item, next_sc) = sc_dec.get_encoded_item_ref()?;
+            sc_dec = next_sc;
+            sc_list.push(crate::rpc::blob_sidecars::BscBlobSidecar::decode(sc_item)?);
+        }
+        (!sc_list.is_empty()).then_some(sc_list)
     } else {
         None
     };
@@ -462,20 +504,45 @@ mod tests {
         assert_eq!(decoded_resp.blocks[0].header.hash(), blk.header.hash());
         assert_eq!(decoded_resp.blocks[0].body.withdrawals, Some(vec![]));
 
-        // Craft a 5-field BlockData `[header, [], [], [], [dummy_sidecar]]` and verify tolerant decode
+        // Craft a 5-field BlockData `[header, [], [], [], [valid_sidecar]]` and verify decode.
         let mut five_field = Vec::new();
         let empty_txs: Vec<Transaction> = Vec::new();
         let empty_ommers: Vec<BlockHeader> = Vec::new();
         let empty_w: Vec<Withdrawal> = Vec::new();
-        let dummy_sidecars: Vec<Bytes> = vec![Bytes::from_static(b"sidecar")];
+        let valid_sidecars = vec![crate::rpc::blob_sidecars::BscBlobSidecar {
+            blobs: vec![Bytes::from(vec![0u8; crate::rpc::blob_sidecars::BYTES_PER_BLOB])],
+            commitments: vec![Bytes::from(
+                vec![0xc0u8; crate::rpc::blob_sidecars::BYTES_PER_COMMITMENT],
+            )],
+            proofs: vec![Bytes::from(
+                vec![0xd0u8; crate::rpc::blob_sidecars::BYTES_PER_PROOF],
+            )],
+            block_number: blk.header.number,
+            block_hash: blk.header.hash(),
+            tx_index: 0,
+            tx_hash: H256::zero(),
+        }];
         Encoder::new(&mut five_field)
+            .encode_field(&blk.header)
+            .encode_field(&empty_txs)
+            .encode_field(&empty_ommers)
+            .encode_field(&empty_w)
+            .encode_field(&valid_sidecars)
+            .finish();
+        let (decoded_5, sc_5) = decode_bsc_range_block_item_with_sidecars(&five_field).unwrap();
+        assert_eq!(decoded_5.header.hash(), blk.header.hash());
+        assert_eq!(sc_5.unwrap().len(), 1);
+
+        // Malformed sidecars must be rejected instead of silently ignored.
+        let mut bad_five = Vec::new();
+        let dummy_sidecars: Vec<Bytes> = vec![Bytes::from_static(b"sidecar")];
+        Encoder::new(&mut bad_five)
             .encode_field(&blk.header)
             .encode_field(&empty_txs)
             .encode_field(&empty_ommers)
             .encode_field(&empty_w)
             .encode_field(&dummy_sidecars)
             .finish();
-        let decoded_5 = decode_bsc_range_block_item(&five_field).unwrap();
-        assert_eq!(decoded_5.header.hash(), blk.header.hash());
+        assert!(decode_bsc_range_block_item_with_sidecars(&bad_five).is_err());
     }
 }

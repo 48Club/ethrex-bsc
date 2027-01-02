@@ -1,14 +1,18 @@
 //! Parlia [`SnapshotProvider`] trait and `Store`-backed LRU implementation with automatic
 //! ancestor replay from genesis or nearest cached snapshot.
 
-use std::{num::NonZeroUsize, sync::{Arc, Mutex}};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use ethereum_types::H256;
 use ethrex_common::types::BlockHeader;
 use ethrex_storage::Store;
 use lru::LruCache;
+use parking_lot::Mutex;
 
-use crate::{chainspec::BscChainSpec, hardforks::BscHardforks};
+use crate::{
+    chainspec::BscChainSpec,
+    hardforks::{BscHardfork, BscHardforks, ForkCondition},
+};
 
 use super::{
     consensus::Parlia,
@@ -150,15 +154,42 @@ impl DbSnapshotProvider {
         }))
     }
 
-    /// Returns the active Parlia epoch length (`200`, `500`, or `1000`) at `(number, timestamp)`.
+    /// Returns the active Parlia epoch length (`200`, `500`, or `1000`) at `(number, timestamp)`,
+    /// matching `go-bsc` `snapshot.go:351-360` where `EpochLength` only switches at a boundary
+    /// block `B` (`B % new_epoch == 0`) when block `B - 1` already had the fork active.
     pub fn epoch_length_at(&self, number: u64, timestamp: u64) -> u64 {
         let spec = self.parlia.chain_spec();
         if spec.parlia.epoch != DEFAULT_EPOCH_LENGTH {
             return spec.parlia.epoch;
         }
-        if spec.is_maxwell_active_at_timestamp(number, timestamp) {
+        let fork_epoch_active = |fork: BscHardfork, new_epoch: u64, is_active: fn(&BscChainSpec, u64, u64) -> bool| -> bool {
+            if !is_active(spec, number, timestamp) {
+                return false;
+            }
+            let anchor = (number / new_epoch) * new_epoch;
+            if anchor == 0 {
+                return false;
+            }
+            match self.store.get_block_header(anchor - 1).ok().flatten() {
+                Some(prev) => is_active(spec, prev.number, prev.timestamp),
+                None => match spec.hardforks.fork(fork) {
+                    ForkCondition::Timestamp(fork_ts) => timestamp >= fork_ts.saturating_add(3_600),
+                    ForkCondition::Block(fork_blk) => anchor > fork_blk,
+                    ForkCondition::Never => false,
+                },
+            }
+        };
+        if fork_epoch_active(
+            BscHardfork::Maxwell,
+            MAXWELL_EPOCH_LENGTH,
+            |s, n, t| s.is_maxwell_active_at_timestamp(n, t),
+        ) {
             MAXWELL_EPOCH_LENGTH
-        } else if spec.is_lorentz_active_at_timestamp(number, timestamp) {
+        } else if fork_epoch_active(
+            BscHardfork::Lorentz,
+            LORENTZ_EPOCH_LENGTH,
+            |s, n, t| s.is_lorentz_active_at_timestamp(n, t),
+        ) {
             LORENTZ_EPOCH_LENGTH
         } else {
             DEFAULT_EPOCH_LENGTH
@@ -272,7 +303,7 @@ impl DbSnapshotProvider {
 
 impl SnapshotProvider for DbSnapshotProvider {
     fn snapshot(&self, block_hash: H256) -> Result<Option<Snapshot>, ParliaConsensusError> {
-        if let Some(snap) = self.cache.lock().unwrap().get(&block_hash).cloned() {
+        if let Some(snap) = self.cache.lock().get(&block_hash).cloned() {
             return Ok(Some(snap));
         }
 
@@ -288,7 +319,7 @@ impl SnapshotProvider for DbSnapshotProvider {
         let mut headers_to_apply: Vec<BlockHeader> = Vec::new();
         let mut cursor = block_hash;
         let mut base_snap = loop {
-            if let Some(snap) = self.cache.lock().unwrap().get(&cursor).cloned() {
+            if let Some(snap) = self.cache.lock().get(&cursor).cloned() {
                 break snap;
             }
             if cursor == spec.genesis_hash() {
@@ -353,10 +384,7 @@ impl SnapshotProvider for DbSnapshotProvider {
     }
 
     fn insert(&self, snapshot: Snapshot) {
-        self.cache
-            .lock()
-            .unwrap()
-            .put(snapshot.block_hash, snapshot);
+        self.cache.lock().put(snapshot.block_hash, snapshot);
     }
 
     fn header_by_hash(&self, block_hash: H256) -> Option<BlockHeader> {

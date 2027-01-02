@@ -326,14 +326,12 @@ impl VoteAttestation {
                 "invalid validator count {val_count} for 64-bit vote_address_set"
             )));
         }
-        if val_count < 64 && (self.vote_address_set >> val_count) != 0 {
+        let voted_count = self.vote_address_set.count_ones() as usize;
+        if voted_count > val_count {
             return Err(ParliaConsensusError::InvalidAttestation(format!(
-                "vote_address_set {:#x} sets bits beyond validator count {val_count}",
-                self.vote_address_set
+                "vote_address_set popcount {voted_count} exceeds validator count {val_count}"
             )));
         }
-
-        let voted_count = self.vote_address_set.count_ones() as usize;
         let quorum = (val_count * 2).div_ceil(3);
         if voted_count < quorum {
             return Err(ParliaConsensusError::InvalidAttestation(format!(
@@ -464,5 +462,26 @@ mod tests {
             extra: Bytes::new(),
         };
         assert!(under_quorum.verify_against_validators(&[va0, va1, va2]).is_err());
+
+        // [C-02] High bit >= validator count is ignored as long as popcount <= validator count.
+        let with_high_bit = VoteAttestation {
+            vote_address_set: (1 << 0) | (1 << 2) | (1 << 10),
+            agg_signature: VoteSignature(agg.to_bytes()),
+            data,
+            extra: Bytes::new(),
+        };
+        assert_eq!(with_high_bit.vote_address_set.count_ones(), 3);
+        with_high_bit
+            .verify_against_validators(&[va0, va1, va2])
+            .expect("high bit ignored when popcount <= val_count");
+
+        // Popcount > validator count must still be rejected.
+        let over_popcount = VoteAttestation {
+            vote_address_set: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 10),
+            agg_signature: VoteSignature(agg.to_bytes()),
+            data,
+            extra: Bytes::new(),
+        };
+        assert!(over_popcount.verify_against_validators(&[va0, va1, va2]).is_err());
     }
 }

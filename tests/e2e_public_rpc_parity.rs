@@ -557,13 +557,15 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
         mined_blocks.push((ts_ms, blk));
     }
 
-    // 4a. Verify WebSocket `newHeads` notification carries `milliTimestamp` without blocking DB `totalDifficulty`!
+    // 4a. Verify WebSocket `newHeads` notification matches `go-bsc` `types.Header.MarshalJSON()`
+    //     (omitting both `milliTimestamp` and `totalDifficulty`).
     let ws_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
     assert_eq!(ws_notif["method"], json!("eth_subscription"));
     assert_eq!(ws_notif["params"]["subscription"], json!(sub_id));
-    assert_eq!(
-        ws_notif["params"]["result"]["milliTimestamp"],
-        json!(format!("0x{:x}", mined_blocks[0].0))
+    assert!(
+        ws_notif["params"]["result"]
+            .get("milliTimestamp")
+            .is_none()
     );
     assert!(
         ws_notif["params"]["result"]
@@ -870,7 +872,7 @@ async fn test_public_rpc_namespace_gating_gpo_schema_mempool_and_ws() {
     )
     .await;
     let sim_blk = &sim_res["result"][0];
-    assert!(sim_blk["milliTimestamp"].as_str().is_some());
+    assert!(sim_blk.get("milliTimestamp").is_none());
     assert_eq!(sim_blk["totalDifficulty"], json!("0x5")); // block #1 TD (3) + sim difficulty (2) = 5
     assert_eq!(sim_blk["baseFeePerGas"], json!("0x0"));
     assert_eq!(
@@ -1917,7 +1919,10 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
     )
     .await;
     assert_eq!(dnr["result"]["txData"]["hash"], format!("{tx1_hash:#x}"));
-    assert_eq!(dnr["result"]["txData"]["to"], format!("{receiver:#x}"));
+    assert_eq!(
+        dnr["result"]["txData"]["to"],
+        ethrex_bsc::rpc::bsc_methods::format_eip55_address(receiver)
+    );
     assert_eq!(
         dnr["result"]["receipt"]["transactionHash"],
         format!("{tx1_hash:#x}")
@@ -1931,7 +1936,7 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
     assert!(dnr_missing["result"].is_null());
 
     // 5. eth_getBlobSidecars & eth_getBlobSidecarByTxHash (full vs 32B truncated vs null).
-    let mut blob = vec![0xaa; 64];
+    let mut blob = vec![0xaa; 131_072];
     blob[0] = 0x12;
     blob[31] = 0x34;
     node.ctx.blob_sidecars.put(
@@ -1954,7 +1959,7 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
             .as_str()
             .unwrap()
             .len(),
-        2 + 64 * 2
+        2 + 131_072 * 2
     );
     let sc_short = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0x1", false])).await;
     let short_hex = sc_short["result"][0]["blobSidecar"]["blobs"][0]
@@ -1973,7 +1978,36 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
     let sc_missing = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0xdead"])).await;
     assert!(sc_missing["result"].is_null());
 
-    // 6. eth_fillTransaction fills nonce, gas, chainId, and EIP-1559 fee defaults.
+    // Strict BlockNumber parsing rejects null and leading-zero hex with -32602.
+    let sc_null = rpc_post(http_addr, "eth_getBlobSidecars", json!([null])).await;
+    assert_eq!(sc_null["error"]["code"], -32602);
+    let sc_lz = rpc_post(http_addr, "eth_getBlobSidecars", json!(["0x01"])).await;
+    assert_eq!(sc_lz["error"]["code"], -32602);
+
+    // Wide 128-bit filter IDs return filter-not-found / false cleanly.
+    let wide_id = "0xb5c0000000000000ffffffffffffffff";
+    let gl_err = rpc_post(http_addr, "eth_getFilterLogs", json!([wide_id])).await;
+    assert_eq!(gl_err["error"]["code"], -32000);
+    let uninst = rpc_post(http_addr, "eth_uninstallFilter", json!([wide_id])).await;
+    assert_eq!(uninst["result"], json!(false));
+
+    // P2P disabled reports net_listening = false and net_peerCount = "0x0".
+    let listening = rpc_post(http_addr, "net_listening", json!([])).await;
+    assert_eq!(listening["result"], json!(false));
+    let peers = rpc_post(http_addr, "net_peerCount", json!([])).await;
+    assert_eq!(peers["result"], json!("0x0"));
+
+    // 6. eth_fillTransaction fills nonce, gas, chainId, and EIP-1559 fee defaults, and rejects EIP-7702 creation.
+    let bad_7702 = rpc_post(
+        http_addr,
+        "eth_fillTransaction",
+        json!([{
+            "from": format!("{validator:#x}"),
+            "authorizationList": []
+        }]),
+    )
+    .await;
+    assert!(bad_7702.get("error").is_some());
     let expected_nonce = rpc_post(
         http_addr,
         "eth_getTransactionCount",
@@ -1997,6 +2031,9 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
     assert!(fill["result"]["raw"].as_str().unwrap().starts_with("0x02"));
     assert_eq!(fill["result"]["tx"]["chainId"], "0x2ca"); // 714
     assert_eq!(fill["result"]["tx"]["nonce"], expected_nonce);
+    assert!(fill["result"]["tx"].get("from").is_none());
+    assert!(fill["result"]["tx"].get("gasPrice").is_none());
+    assert_eq!(fill["result"]["tx"]["yParity"], "0x0");
 
     // 7. eth_sendRawTransactionConditional (fail vs pass).
     let base_nonce = u64::from_str_radix(expected_nonce.trim_start_matches("0x"), 16).unwrap();
@@ -2236,8 +2273,8 @@ async fn test_bsc_filters_and_ws_subscriptions_extension() {
         .notify_finalized_header_if_advanced(blk1.header.clone());
     let fin_notif: Value = serde_json::from_str(&ws_read_text_frame(&mut ws_stream).await).unwrap();
     assert_eq!(fin_notif["params"]["subscription"], fin_sub_id);
-    assert!(fin_notif["params"]["result"].get("milliTimestamp").is_some());
-    assert!(fin_notif["params"]["result"].get("totalDifficulty").is_some());
+    assert!(fin_notif["params"]["result"].get("milliTimestamp").is_none());
+    assert!(fin_notif["params"]["result"].get("totalDifficulty").is_none());
 
     let ff_changes = rpc_post(http_addr, "eth_getFilterChanges", json!([ff_id])).await;
     assert_eq!(ff_changes["result"], json!([format!("{blk1_hash:#x}")]));

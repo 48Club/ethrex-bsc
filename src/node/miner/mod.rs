@@ -149,6 +149,19 @@ impl BscMiner {
     /// Deterministically mines, seals, and imports a single child block on top of the current
     /// canonical head (`timestamp_override_ms = None` uses `max(wall_clock_ms, min_block_timestamp_ms)`).
     pub async fn mine_one_block(&self, timestamp_override_ms: Option<u64>) -> eyre::Result<Block> {
+        let miner = self.clone();
+        let sealed_block = tokio::task::spawn_blocking(move || {
+            miner.assemble_and_seal_block(timestamp_override_ms)
+        })
+        .await
+        .map_err(|e| eyre::eyre!("miner block assembly task failed: {e}"))??;
+
+        // Import sealed block through the standard validation + fork-choice pipeline!
+        self.importer.import_block(sealed_block.clone(), None).await?;
+        Ok(sealed_block)
+    }
+
+    fn assemble_and_seal_block(&self, timestamp_override_ms: Option<u64>) -> eyre::Result<Block> {
         let head_num = self.ctx.store.get_latest_block_number().unwrap_or(0);
         let parent_header = self
             .ctx
@@ -398,8 +411,6 @@ impl BscMiner {
                 .put(&self.ctx.store, sealed_block.header.number, block_hash, sidecars);
         }
 
-        // Import sealed block through the standard validation + fork-choice pipeline!
-        self.importer.import_block(sealed_block.clone(), None).await?;
         Ok(sealed_block)
     }
 
