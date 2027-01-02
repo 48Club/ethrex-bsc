@@ -139,7 +139,7 @@ impl BscBlockImporter {
             .is_some_and(|h| h.syncer.is_active())
     }
 
-    /// Returns `true` right after a RocksDB restart when `canonical_head` on disk lies ahead of the
+    /// Returns `true` right after a restart when `canonical_head` on disk lies ahead of the
     /// persisted `state_head` (`128`-block in-memory diff window), requiring one `SyncManager`
     /// `FullSync` pass to rebuild the extendable head state before interactive single-block imports.
     fn needs_head_state_recovery(&self) -> bool {

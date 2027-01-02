@@ -6,7 +6,7 @@
 
 Following the proven two-repository architecture of [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc), **48Club** maintains the BSC adaptation of `ethrex` across two clean repositories:
 
-1. **[`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch)** — Minimal upstream fork of [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) (~2.5k LOC of zero-overhead-when-disabled extension hooks: `ChainExtension`, `CustomPrecompiles` + `StatefulPrecompileHost`, `CustomRpcHandler` with zero-DOM `handle_raw_sync`, `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` `0x0b`, sub-second `SnapSync` pivot timing, and 32 KiB Zstd RocksDB state-trie compression) so upstream `ethrex` improvements can be merged cleanly.
+1. **[`48Club/ethrex`](https://github.com/48Club/ethrex) (`bsc` branch)** — Minimal upstream fork of [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) (~2.4k LOC of zero-overhead-when-disabled extension hooks: `ChainExtension`, `CustomPrecompiles` + `StatefulPrecompileHost`, `CustomRpcHandler` with zero-DOM `handle_raw_sync`, `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` `0x0b`, and sub-second `SnapSync` pivot timing on top of upstream's pure-Rust `EthrexDB` storage engine) so upstream `ethrex` improvements can be merged cleanly.
 2. **[`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc) (this repository)** — Standalone BNB Smart Chain client implementing all BSC consensus, hardfork, system-contract, precompile, P2P, `SnapSync` / `FullSync`, and JSON-RPC rules.
 
 ---
@@ -101,7 +101,7 @@ Measured over **13+ hours of continuous live `450ms` BSC Mainnet tracking (`138,
   - **Disk**: Fast local **NVMe SSD with `>= 1.5–2 TB` space** (initial Zstd-compressed `SnapSync` state is `~867 GiB`, fitting comfortably on a single `2 TB` NVMe drive).
 - **Build Dependencies**:
   - Rust **`nightly`** toolchain (`rust-toolchain.toml` selects `nightly` automatically).
-  - `clang`, `cmake`, `pkg-config`, `libssl-dev` (Ubuntu/Debian: `apt-get install -y build-essential clang libclang-dev cmake pkg-config libssl-dev`).
+  - `clang`, `pkg-config`, `libssl-dev` (Ubuntu/Debian: `apt-get install -y build-essential clang libclang-dev pkg-config libssl-dev`; zero C++ RocksDB build required).
 
 ### 2. Clone & Build from Source
 
@@ -222,7 +222,7 @@ WantedBy=multi-user.target
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--chain` (`--network`) | `bsc` | `bsc` (`mainnet`), `chapel` (`testnet`), `rialto` (`qanet`), `dev` (`local`), or path to `genesis.json` |
-| `--datadir` | OS data dir | Directory for RocksDB database and `node.key` |
+| `--datadir` | OS data dir | Directory for pure-Rust `EthrexDB` database and `node.key` |
 | `--memory` | `false` | Use ephemeral in-memory storage (for tests / devnet) |
 | `--syncmode` | `full` | `snap` (recommended for initial Mainnet/Chapel sync; auto-switches to `full` once synced) or `full` |
 | `--http.addr` / `--http.port` | `127.0.0.1:8545` | HTTP JSON-RPC listen address and port |
@@ -260,9 +260,9 @@ WantedBy=multi-user.target
 
 ## Storage & Operational Notes
 
-- **32 KiB Zstd RocksDB State Compression**: Enabled by default on `STATE_TRIE_NODES_CF`, `STORAGE_TRIE_NODES_CF`, and `CODES_CF`, compressing full BSC Mainnet state (870M accounts + 8.92B slots) to **`~867 GiB`** after `SnapSync` without sacrificing read throughput.
-- **`FlatKeyValue` Secondary Duplication Disabled by Default**: Upstream `ethrex` optionally builds a secondary flat key-value copy of all storage slots in the background; on BSC Mainnet's 8.92B slots that would consume an extra `~700+ GiB`. `ethrex-bsc` disables `FlatKeyValue` by default (set `ETHREX_FLATKEYVALUE=1` only if you explicitly want it on multi-TB storage).
-- **Historical State-Trie Growth**: Under `EngineType::RocksDB`, new MPT path nodes committed after the `SnapSync` pivot are appended per commit batch without historical MPT garbage collection. Once RocksDB background L0→L6 Zstd compaction reaches steady state, measured net disk growth under live `450ms` Mainnet traffic is **`~1.3 GiB/hour` (`~32 GiB/day`)**, while the pinned in-memory RPC state window serves the latest `128` blocks. Provision sufficient NVMe headroom (`>= 1.5–2 TB`) and monitor disk usage on long-running Mainnet deployments.
+- **Pure-Rust `EthrexDB` + `chain_history/` Storage Engine (`lambdaclass/ethrex#8114`)**: `ethrex-bsc` tracks upstream `ethrex`'s zero-C++ pure-Rust storage architecture (`EngineType::EthrexDbPureRust`: inline-Merkle `ethrexdb.dat` + `ethrexdb.code` live state paired with CRC32C-verified `chain_history/seg-*.dat` + `idx-*.sst` chain history), eliminating C++ `librocksdb-sys` build dependencies and LSM multi-level write amplification.
+- **Upgrading from Legacy RocksDB Builds**: Existing pre-`EthrexDB` RocksDB `--datadir`s are not compatible with `EthrexDB` (upstream fails closed and refuses to open legacy RocksDB directories). When upgrading from an earlier RocksDB build, start with a fresh `--datadir` (preserving `node.key` if desired) and run `--syncmode snap`.
+- **Chain-History Growth**: `SnapSync` defaults to `--history.chain off` (keeping headers only below the sync pivot), while post-pivot canonical `bodies`, `receipts_v2`, and `transaction_locations` accumulate at roughly **`~13–14 GiB/day`** under live `450ms` Mainnet traffic (`~72 GiB` per 1M blocks). Provision `>= 1.5–2 TB` NVMe headroom and monitor disk usage on long-running Mainnet deployments.
 
 ---
 

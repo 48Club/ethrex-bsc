@@ -6,7 +6,7 @@
 
 参照 [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc) 的双仓工程架构，**48Club 维护整套 BSC 版 `ethrex` 生态**，由以下两个仓库组成：
 
-1. **[`48Club/ethrex`](https://github.com/48Club/ethrex)（`bsc` 分支）**：基于上游 [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) 的**极小侵入底座 Fork**（仅约 2.5k 行通用、未启用时零开销的扩展钩子：`ChainExtension`、`CustomPrecompiles` + `StatefulPrecompileHost`、`CustomRpcHandler` 含零 DOM `handle_raw_sync` 直出字节路径、`P2PChainHooks`、`bsc/1` & `bsc/2` RLPx 子协议帧偏移、`UpgradeStatus` `0x0b`、亚秒级 `SnapSync` pivot 计时、以及 32 KiB Zstd RocksDB 状态树压缩），便于持续跟进合并上游 `ethrex` 演进。
+1. **[`48Club/ethrex`](https://github.com/48Club/ethrex)（`bsc` 分支）**：基于上游 [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) 的**极小侵入底座 Fork**（仅约 2.4k 行通用、未启用时零开销的扩展钩子：`ChainExtension`、`CustomPrecompiles` + `StatefulPrecompileHost`、`CustomRpcHandler` 含零 DOM `handle_raw_sync` 直出字节路径、`P2PChainHooks`、`bsc/1` & `bsc/2` RLPx 子协议帧偏移、`UpgradeStatus` `0x0b`、亚秒级 `SnapSync` pivot 计时，直接构建于上游最新的纯 Rust `EthrexDB` 存储引擎之上），便于持续原样跟进合并上游 `ethrex` 演进。
 2. **[`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc)（本仓库）**：**48Club 自建的独立 BSC 客户端仓库**，完整承载 BSC 共识、全部硬分叉、系统合约、预编译合约、P2P 组网、`SnapSync` / `FullSync` 追块与全套 BSC JSON-RPC 实现。
 
 ---
@@ -101,7 +101,7 @@
   - **磁盘**：本地高速 **NVMe SSD，容量 `>= 1.5–2 TB`**（`SnapSync` 完成后初始 Zstd 状态库约 `867 GiB`，单块 `2 TB` NVMe 即可容纳）。
 - **编译依赖**：
   - Rust **`nightly`** 工具链（仓库内 `rust-toolchain.toml` 会自动选择 `nightly`）；
-  - 系统库：`clang`、`cmake`、`pkg-config`、`libssl-dev`（Ubuntu/Debian：`apt-get install -y build-essential clang libclang-dev cmake pkg-config libssl-dev`）。
+  - 系统库：`clang`、`pkg-config`、`libssl-dev`（Ubuntu/Debian：`apt-get install -y build-essential clang libclang-dev pkg-config libssl-dev`；纯 Rust `EthrexDB` 无需编译 C++ RocksDB）。
 
 ### 2. 获取源码与编译
 
@@ -220,7 +220,7 @@ WantedBy=multi-user.target
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--chain` (`--network`) | `bsc` | `bsc`（主网）、`chapel`（测试网）、`rialto`、`dev`（本地开发链）或自定义 `genesis.json` 路径 |
-| `--datadir` | 系统数据目录 | RocksDB 数据库与 `node.key` 存储目录 |
+| `--datadir` | 系统数据目录 | 纯 Rust `EthrexDB` 数据库与 `node.key` 存储目录 |
 | `--memory` | `false` | 使用纯内存临时数据库（用于单测或本地 Devnet） |
 | `--syncmode` | `full` | 初次同步主网/测试网推荐 `snap`（同步完成后自动切 `full`） |
 | `--http.addr` / `--http.port` | `127.0.0.1:8545` | HTTP JSON-RPC 监听地址与端口 |
@@ -244,9 +244,9 @@ WantedBy=multi-user.target
 
 ## 存储与运维注意事项
 
-- **默认开启 32 KiB Zstd 状态压缩**：对账户状态树、存储状态树与合约字节码列族默认启用 Zstd 压缩，主网 8.70 亿账户 + 89.2 亿存储槽初始状态仅约 **`867 GiB`**，同时借助高密度 OS Page Cache 保持优异读取性能。
-- **默认关闭 `FlatKeyValue` 二级冗余表**：上游 `ethrex` 默认会在后台把全部存储槽再平铺复制一份，在 BSC 主网上会额外消耗 `700+ GiB` 空间；`ethrex-bsc` 默认已关闭该冗余任务（如在多 TB 磁盘上确需开启，可设环境变量 `ETHREX_FLATKEYVALUE=1`）。
-- **历史状态树节点增长提示**：当前 RocksDB MPT 模式在 `SnapSync` 之后提交新区块时按批次追加新状态树路径节点、暂未做历史旧 MPT 节点在线裁剪。在 RocksDB 后台 L0→L6 Zstd 压缩合并进入稳态后，主网 `450ms` 实时流量下实测净磁盘增速约为 **`~1.3 GiB/小时`（约 `32 GiB/天`）**，内存 RPC 状态窗口默认固定保留最近 `128` 块。长期运行主网节点请预留 `>= 1.5–2 TB` NVMe 空间并配置磁盘监控。
+- **纯 Rust `EthrexDB` + `chain_history/` 存储引擎（同步上游 `lambdaclass/ethrex#8114`）**：`ethrex-bsc` 已紧跟上游切换至零 C++ 依赖的纯 Rust 存储架构（`EngineType::EthrexDbPureRust`：内联 Merkle 状态库 `ethrexdb.dat` + 合约代码库 `ethrexdb.code` + CRC32C 校验分段链历史库 `chain_history/seg-*.dat` & `idx-*.sst`），彻底消除了 C++ `RocksDB` 编译依赖与多层 LSM Compaction 写放大。
+- **从旧版 RocksDB 升级提示**：旧版 RocksDB 数据目录与 `EthrexDB` 磁盘格式不兼容（启动时会自动识别并拒绝混用）。从旧版升级时请使用全新的空 `--datadir`（可保留原 `node.key`）并执行 `--syncmode snap` 重新同步。
+- **历史区块数据增长提示**：`SnapSync` 默认不回填锚点前的旧块体，但追平之后实时导入区块的 `bodies`、`receipts_v2` 与 `transaction_locations` 会随主网出块按约 **`~13–14 GiB/天`**（每 100 万块约 `72 GiB`）线性累积。长期运行主网节点请预留 `>= 1.5–2 TB` NVMe 空间并关注磁盘水位。
 
 ---
 

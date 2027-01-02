@@ -671,5 +671,61 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
     }
 }
 
+#[cfg(feature = "ethrexdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ethrexdb_persistent_posa_restart_and_continue() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = MinerSigner::dev_signer();
+    let val_addr = signer.address();
+
+    let mut funded = BTreeMap::new();
+    funded.insert(
+        val_addr,
+        U256::from_dec_str("1000000000000000000000000").unwrap(),
+    );
+    let spec = Arc::new(BscChainSpec::local_devnet(714, &[val_addr], funded, 1, 200));
+    let base_ts_ms = (spec.genesis.timestamp + 2) * 1_000;
+
+    let mut cfg = BscNodeConfig::in_memory_dev(spec.clone(), Some(signer));
+    cfg.in_memory = false;
+    cfg.datadir = dir.path().to_path_buf();
+
+    let b3_hash = {
+        let node = BscNodeHandle::init_core(&cfg).await.expect("init EthrexDB node");
+        let miner = node.miner.as_ref().unwrap();
+        let _b1 = miner.mine_one_block(Some(base_ts_ms)).await.unwrap();
+        let _b2 = miner.mine_one_block(Some(base_ts_ms + 1_000)).await.unwrap();
+        let b3 = miner.mine_one_block(Some(base_ts_ms + 2_000)).await.unwrap();
+        assert_eq!(node.ctx.store.get_latest_block_number().unwrap(), 3);
+        let h = b3.header.hash();
+        node.shutdown().await;
+        h
+    };
+
+    // Reopen the exact same on-disk EthrexDbPureRust datadir and continue mining Block #4!
+    let reopened = BscNodeHandle::init_core(&cfg).await.expect("reopen EthrexDB node");
+    assert_eq!(reopened.ctx.store.get_latest_block_number().unwrap(), 3);
+    let hdr3 = reopened
+        .ctx
+        .store
+        .get_block_header(3)
+        .unwrap()
+        .expect("block #3 header persisted");
+    assert_eq!(hdr3.hash(), b3_hash);
+    assert!(reopened.ctx.store.can_extend_block_state(&hdr3).unwrap());
+
+    let b4 = reopened
+        .miner
+        .as_ref()
+        .unwrap()
+        .mine_one_block(Some(base_ts_ms + 3_000))
+        .await
+        .unwrap();
+    assert_eq!(b4.header.number, 4);
+    assert_eq!(b4.header.parent_hash, b3_hash);
+    assert_eq!(reopened.ctx.store.get_latest_block_number().unwrap(), 4);
+    reopened.shutdown().await;
+}
+
 #[allow(dead_code)]
 fn _keep_tx_import(_: Transaction) {}

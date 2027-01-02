@@ -69,7 +69,7 @@ pub struct NodeOpts {
     #[arg(long = "datadir", global = true)]
     pub datadir: Option<PathBuf>,
 
-    /// Run with an ephemeral in-memory database instead of persistent RocksDB storage.
+    /// Run with an ephemeral in-memory database instead of persistent EthrexDB storage.
     #[arg(long = "memory", default_value_t = false, global = true)]
     pub memory: bool,
 
@@ -389,8 +389,8 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
                 cfg.p2p_enabled,
                 cfg.mining_enabled,
             );
-            tokio::signal::ctrl_c().await?;
-            tracing::info!("[ethrex_bsc] received Ctrl-C, shutting down gracefully...");
+            wait_for_shutdown_signal().await;
+            tracing::info!("[ethrex_bsc] received shutdown signal, flushing EthrexDB and exiting...");
             node.shutdown().await;
             Ok(())
         }
@@ -469,5 +469,27 @@ pub async fn run_cli(cli: Cli) -> eyre::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

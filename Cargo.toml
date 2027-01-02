@@ -94,7 +94,7 @@ tikv-jemallocator = { version = "0.6.0", optional = true, features = [
 ] }
 
 [features]
-default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "rayon", "nightly-tco"]
+default = ["ethrexdb", "c-kzg", "secp256k1", "metrics", "rayon", "nightly-tco"]
 secp256k1 = [
   "ethrex-vm/secp256k1",
   "ethrex-common/secp256k1",
@@ -114,7 +114,7 @@ c-kzg = [
   "ethrex-rpc/c-kzg",
 ]
 metrics = ["ethrex-blockchain/metrics", "ethrex-p2p/metrics"]
-rocksdb = ["ethrex-storage/rocksdb", "ethrex-p2p/rocksdb"]
+ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 nightly-tco = ["ethrex-vm/nightly-tco", "ethrex-blockchain/nightly-tco"]
 
@@ -126,9 +126,6 @@ tempfile = "3.8"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-[patch.crates-io]
-librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2" }
 
 # Uncomment below for local co-development alongside a side-by-side `../ethrex` checkout:
 # [patch."https://github.com/48Club/ethrex.git"]

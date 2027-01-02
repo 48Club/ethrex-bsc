@@ -31,7 +31,7 @@ use ethrex_p2p::{
 use ethrex_rpc::{
     ClientVersion, LogQueryLimits, RpcNamespace, WebSocketConfig, bind_api_with_custom_handler,
 };
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::{DB_COMMIT_THRESHOLD, EngineType, Store, V2StartupReconcileOutcome};
 use rand::rngs::OsRng;
 use secp256k1::SecretKey;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -133,14 +133,16 @@ impl BscNodeHandle {
     /// `BscBlockImporter` without binding TCP ports (ideal for fast unit/E2E block-import tests
     /// as well as full node startup).
     pub async fn init_core(cfg: &BscNodeConfig) -> eyre::Result<Self> {
+        let _ = ethrex_common::fd_limit::raise_fd_limit();
+
         let engine_type = if cfg.in_memory {
             EngineType::InMemory
         } else {
-            #[cfg(feature = "rocksdb")]
+            #[cfg(feature = "ethrexdb")]
             {
-                EngineType::RocksDB
+                EngineType::EthrexDbPureRust
             }
-            #[cfg(not(feature = "rocksdb"))]
+            #[cfg(not(feature = "ethrexdb"))]
             {
                 EngineType::InMemory
             }
@@ -156,14 +158,6 @@ impl BscNodeHandle {
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("non-UTF8 datadir path"))?
         };
-
-        #[cfg(feature = "rocksdb")]
-        if !cfg.in_memory {
-            ethrex_storage::set_rocksdb_state_zstd_compression(true);
-            // Disable secondary 8.9B-slot FlatKeyValue table duplication by default on BSC so a
-            // full Mainnet node stays under ~900 GiB (can be opted into via ETHREX_FLATKEYVALUE=1).
-            ethrex_storage::set_flatkeyvalue_disabled(true);
-        }
 
         let mut store = Store::new(datadir_str, engine_type)?;
         cfg.chain_spec.init_store(&mut store).await?;
@@ -185,7 +179,13 @@ impl BscNodeHandle {
             max_blobs_per_block: Some(6),
             ..BlockchainOptions::default()
         };
-        let blockchain = Arc::new(Blockchain::new(store.clone(), bc_opts));
+        let blockchain = Blockchain::new(store.clone(), bc_opts);
+        blockchain.preinitialize_merkle_pool();
+        let blockchain = Arc::new(blockchain);
+
+        if !cfg.in_memory {
+            regenerate_head_state_on_startup(&store, &blockchain).await?;
+        }
 
         let etherbase = cfg
             .etherbase
@@ -483,11 +483,147 @@ impl BscNodeHandle {
         self.cancel_token.cancel();
         self.tracker.close();
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(5),
             self.tracker.wait(),
         )
         .await;
+        let _ = self.ctx.store.shutdown().await;
     }
+}
+
+/// Reconciles `EthrexDB` durable state with `chain_history/` on startup and locally replays any
+/// canonical blocks within the unsealed rollback window so the node wakes up immediately ready
+/// to extend the canonical head (ported from upstream `ethrex` `regenerate_head_state`).
+async fn regenerate_head_state_on_startup(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+) -> eyre::Result<()> {
+    if store.is_snap_recovery_in_progress()? {
+        tracing::warn!(
+            "[bsc_node] interrupted Snap state recovery detected; deferring state regeneration to SnapSync"
+        );
+        return Ok(());
+    }
+
+    if store.is_inline_merkle_v2() {
+        let t0 = std::time::Instant::now();
+        match store.reconcile_v2_head_on_startup(false)? {
+            V2StartupReconcileOutcome::InSync {
+                block_number,
+                block_hash,
+            } => {
+                tracing::info!(
+                    "[bsc_node] EthrexDB startup head in sync at block={block_number} hash={block_hash:?} ({}ms)",
+                    t0.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            V2StartupReconcileOutcome::Rewound {
+                from_latest,
+                to_number,
+                to_hash,
+            } => {
+                tracing::warn!(
+                    "[bsc_node] EthrexDB startup rewound chain_history from={from_latest} to={to_number} hash={to_hash:?}"
+                );
+                return Ok(());
+            }
+            V2StartupReconcileOutcome::ReplayableLag {
+                durable_number,
+                rocks_latest,
+            } => {
+                tracing::info!(
+                    "[bsc_node] EthrexDB durable_head={durable_number} lags canonical_head={rocks_latest}; replaying {} blocks locally",
+                    rocks_latest.saturating_sub(durable_number)
+                );
+            }
+            V2StartupReconcileOutcome::NotApplicable => {}
+        }
+    }
+
+    let head_block_number = store.get_latest_block_number()?;
+    if head_block_number == 0 {
+        return Ok(());
+    }
+    let Some(mut cur_hdr) = store.get_block_header(head_block_number)? else {
+        return Ok(());
+    };
+    while !store.has_block_state(&cur_hdr)? {
+        if cur_hdr.number == 0 {
+            return Err(eyre::eyre!(
+                "unknown genesis state in DB; run `ethrex-bsc removedb` and resync"
+            ));
+        }
+        let parent_num = cur_hdr.number - 1;
+        cur_hdr = store
+            .get_block_header(parent_num)?
+            .ok_or_else(|| eyre::eyre!("missing parent header #{parent_num} during state replay"))?;
+    }
+
+    let last_state_number = cur_hdr.number;
+    if last_state_number == head_block_number {
+        return Ok(());
+    }
+
+    let v2_max_unsealed = if store.is_inline_merkle_v2() {
+        store
+            .inline_merkle_v2_rollback_window()
+            .saturating_sub(1)
+            .max(1)
+    } else {
+        usize::MAX
+    };
+
+    for i in (last_state_number + 1)..=head_block_number {
+        if store.is_inline_merkle_v2() && store.inline_merkle_v2_unsealed_depth() >= v2_max_unsealed
+        {
+            let prev_num = i.saturating_sub(1);
+            let keep_unsealed = store
+                .inline_merkle_v2_fcu_checkpoint_lag()
+                .min(v2_max_unsealed.saturating_sub(1) as u64);
+            let floor = store.inline_merkle_v2_rollback_floor().unwrap_or(0);
+            let candidate_num = prev_num.saturating_sub(keep_unsealed);
+            let ckpt_num = if candidate_num > floor {
+                candidate_num
+            } else {
+                prev_num
+            };
+            let ckpt_hash = store
+                .get_canonical_block_hash_sync(ckpt_num)?
+                .ok_or_else(|| eyre::eyre!("missing canonical hash for #{ckpt_num}"))?;
+            store.checkpoint_inline_merkle_v2_through(ckpt_hash)?;
+        }
+
+        let mut block = store
+            .get_block_by_number(i)
+            .await?
+            .ok_or_else(|| eyre::eyre!("missing canonical block #{i} during startup replay"))?;
+        ethrex_common::types::normalize_legacy_withdrawals(&block.header, &mut block.body);
+
+        let bc = blockchain.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            bc.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
+        })
+        .await
+        .map_err(|e| eyre::eyre!("startup replay join error at #{i}: {e}"))?;
+
+        if let Err(err) = res {
+            if store.is_inline_merkle_v2() {
+                tracing::warn!(
+                    "[bsc_node] EthrexDB startup replay failed at block={i} ({err}); rewinding to durable checkpoint"
+                );
+                store.reconcile_v2_head_on_startup(true)?;
+                store.check_writes_determinate()?;
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+    }
+
+    tracing::info!(
+        "[bsc_node] regenerated head state from #{last_state_number} to #{head_block_number}"
+    );
+    Ok(())
 }
 
 fn load_or_create_node_key(datadir: &Path, in_memory: bool) -> eyre::Result<SecretKey> {
@@ -510,29 +646,28 @@ fn _assert_h256_import() -> H256 {
     H256::zero()
 }
 
-#[cfg(all(test, feature = "rocksdb"))]
+#[cfg(all(test, feature = "ethrexdb"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_rocksdb_zstd_state_compression_opens_cleanly() {
+    #[tokio::test]
+    async fn test_ethrexdb_pure_rust_opens_and_persists_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        ethrex_storage::set_rocksdb_state_zstd_compression(true);
-        let _store = Store::new(dir.path().to_str().unwrap(), EngineType::RocksDB)
-            .expect("RocksDB must link and open with Zstd state compression");
-        let opts_file = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("OPTIONS-"))
-            })
-            .expect("OPTIONS file");
-        let content = std::fs::read_to_string(opts_file).unwrap();
+        let spec = crate::chainspec::bsc::bsc_mainnet();
+        {
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust)
+                .expect("EthrexDbPureRust must open cleanly");
+            spec.init_store(&mut store)
+                .await
+                .expect("BSC Mainnet genesis must initialize in EthrexDbPureRust");
+            assert_eq!(store.get_latest_block_number().unwrap(), 0);
+        }
         assert!(
-            content.contains("compression=kZSTD"),
-            "expected compression=kZSTD in OPTIONS"
+            dir.path().join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir(),
+            "expected pure-Rust chain_history/ directory"
         );
+        let reopened = Store::new(dir.path(), EngineType::EthrexDbPureRust)
+            .expect("EthrexDbPureRust must reopen cleanly");
+        assert_eq!(reopened.get_latest_block_number().unwrap(), 0);
     }
 }
