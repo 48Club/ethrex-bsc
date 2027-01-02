@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use alloy_dyn_abi::{DynSolValue, FunctionExt, JsonAbiExt};
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address as AlloyAddress, U256 as AlloyU256};
+use alloy_primitives::U256 as AlloyU256;
 use bytes::Bytes;
 use ethereum_types::{Address, H256, U256};
 use ethrex_common::types::{Transaction, TxKind};
@@ -436,11 +436,6 @@ impl LaneState {
     pub fn idle_lane(&self) -> u64 {
         self.0.as_ref().map_or(0, |a| a.budget.idle_lane())
     }
-}
-
-#[allow(dead_code)]
-fn _assert_alloy_addr_size() {
-    let _ = AlloyAddress::ZERO;
 }
 
 #[cfg(test)]

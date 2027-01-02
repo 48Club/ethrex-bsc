@@ -92,6 +92,7 @@ pub struct BscCustomPrecompiles {
     store: Option<Store>,
     feynman_upgraded: Arc<AtomicBool>,
     explicit_prev_randao: Option<H256>,
+    bound_block_hash: Option<H256>,
     spec: BscHardfork,
     is_nano: bool,
     is_moran: bool,
@@ -173,6 +174,7 @@ impl BscCustomPrecompiles {
             store: None,
             feynman_upgraded: Arc::new(AtomicBool::new(false)),
             explicit_prev_randao: None,
+            bound_block_hash: None,
             spec,
             is_nano: spec >= BscHardfork::Nano,
             is_moran: spec >= BscHardfork::Moran,
@@ -478,6 +480,10 @@ impl CustomPrecompiles for BscCustomPrecompiles {
     }
 
     fn for_header(&self, header: &BlockHeader) -> Option<Arc<dyn CustomPrecompiles>> {
+        let target_hash = header.hash();
+        if self.bound_block_hash == Some(target_hash) {
+            return None;
+        }
         let chain_spec = self.chain_spec.as_ref()?;
         let ms = calculate_millisecond_timestamp(header);
         let mut next = Self::for_chain_block(
@@ -488,6 +494,7 @@ impl CustomPrecompiles for BscCustomPrecompiles {
         );
         next.store = self.store.clone();
         next.explicit_prev_randao = self.explicit_prev_randao;
+        next.bound_block_hash = Some(target_hash);
         Some(Arc::new(next))
     }
 

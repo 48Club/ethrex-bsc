@@ -22,7 +22,6 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Default retention window when bare `--diffblock` is passed (matches `go-bsc` `DiffBlockFlag = 86400`).
 pub const DEFAULT_DIFF_BLOCK_RETENTION: u64 = 86_400;
@@ -290,7 +289,7 @@ pub(crate) fn encode_height_set(set: &BTreeSet<u64>) -> Vec<u8> {
 
 /// Decodes sorted `[start: u64, len: u64]` runs back into a `BTreeSet<u64>`.
 pub(crate) fn decode_height_set(bytes: &[u8]) -> BTreeSet<u64> {
-    const MAX_DECODED_HEIGHTS: usize = 2_000_000;
+    const MAX_DECODED_HEIGHTS: usize = 4_000_000;
     let mut set = BTreeSet::new();
     if bytes.len() < 4 {
         return set;
@@ -364,14 +363,7 @@ impl BscDiffManager {
     }
 
     /// Creates an enabled [`BscDiffManager`] with a dedicated shutdown-drained writer task.
-    /// The writer ignores external cancellation tokens so `BscNodeHandle::shutdown` can stop
-    /// block import first and then drain 100% of committed diff records via [`Self::shutdown`].
-    pub fn spawn_tracked(
-        store: Store,
-        retention_blocks: u64,
-        _cancel: CancellationToken,
-        _tracker: &TaskTracker,
-    ) -> Self {
+    pub fn spawn(store: Store, retention_blocks: u64) -> Self {
         let cap = NonZeroUsize::new(DIFF_CACHE_CAPACITY).unwrap();
         let cache = Arc::new(Mutex::new(LruCache::new(cap)));
         let initial_head = store.get_latest_block_number().unwrap_or(0);
@@ -459,6 +451,10 @@ impl BscDiffManager {
                 return;
             }
             inner.cache.lock().put(hash, arc.clone());
+            const MAX_PENDING_DIFF_QUEUE: usize = 4_096;
+            if pq.queue.len() >= MAX_PENDING_DIFF_QUEUE {
+                pq.queue.pop_front();
+            }
             pq.queue.push_back(arc);
             // Evict any queued stale records that fell behind the retention cutoff during a jump.
             if pq.queue.len() > DIFF_CACHE_CAPACITY {
@@ -466,6 +462,12 @@ impl BscDiffManager {
             }
         }
         inner.notify.notify_one();
+    }
+
+    /// Probes ONLY the in-memory LRU cache without touching RocksDB (safe for sync RPC fast paths).
+    pub fn get_cached(&self, block_hash: H256) -> Option<Arc<BlockDiffRecord>> {
+        let inner = self.inner.as_ref()?;
+        inner.cache.lock().get(&block_hash).cloned()
     }
 
     /// Retrieves a [`BlockDiffRecord`] from the in-memory LRU or `Store` `MISC_VALUES`.
@@ -617,6 +619,7 @@ async fn flush_batch(
         return;
     }
     let batch = std::mem::take(pending);
+    let failed_hashes: Vec<H256> = batch.iter().map(|r| r.block_hash).collect();
     let store_clone = store.clone();
     let cache_clone = cache.clone();
     let mut heights_clone = persisted_heights.clone();
@@ -642,9 +645,17 @@ async fn flush_batch(
         }
         Ok(Err(err)) => {
             tracing::warn!("[diff_index] failed to persist diff batch: {err}");
+            let mut c = cache.lock();
+            for h in failed_hashes {
+                let _ = c.pop(&h);
+            }
         }
         Err(err) => {
             tracing::warn!("[diff_index] diff writer task join failed: {err}");
+            let mut c = cache.lock();
+            for h in failed_hashes {
+                let _ = c.pop(&h);
+            }
         }
     }
 }
@@ -800,9 +811,7 @@ mod tests {
     #[tokio::test]
     async fn async_writer_persists_prunes_and_handles_huge_height_jumps() {
         let store = Store::new("", EngineType::InMemory).unwrap();
-        let cancel = CancellationToken::new();
-        let tracker = TaskTracker::new();
-        let mgr = BscDiffManager::spawn_tracked(store.clone(), 2, cancel.clone(), &tracker);
+        let mgr = BscDiffManager::spawn(store.clone(), 2);
 
         for n in 1u64..=6 {
             let rec = BlockDiffRecord {
@@ -843,8 +852,7 @@ mod tests {
             unexplained_balance_accounts: Vec::new(),
             tx_balance_diffs: Vec::new(),
         });
-        cancel.cancel();
-        // Shutdown must still flush queued record even after external cancel token was fired.
+        // Shutdown must still flush queued record cleanly.
         mgr.shutdown().await;
 
         assert!(store.get_misc_bytes(&diff_key(H256::from_low_u64_be(4))).unwrap().is_none());

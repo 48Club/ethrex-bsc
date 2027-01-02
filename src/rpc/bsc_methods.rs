@@ -146,11 +146,6 @@ pub fn format_eip55_address(addr: Address) -> String {
     out
 }
 
-/// Parses a strict `rpc.BlockNumber` parameter (rejects `null`, bare uints, leading zeros, hashes).
-fn parse_block_number_param(raw: &RawValue, bsc_ctx: &BscNodeContext) -> Result<(String, u64), RpcErr> {
-    parse_strict_block_number(raw, bsc_ctx)
-}
-
 /// Decodes BEP-675 MEV builder attribution from `header.requests_hash` (`core/types/builder/block_mev_info.go`).
 pub fn decode_block_mev_info(requests_hash: H256) -> Option<(&'static str, Address)> {
     let b = requests_hash.as_bytes();
@@ -228,7 +223,7 @@ pub async fn handle_get_transactions_by_block_number(
             params.len()
         )));
     }
-    let (_tag, block_number) = parse_block_number_param(&params[0], bsc_ctx)?;
+    let (_tag, block_number) = parse_strict_block_number(&params[0], bsc_ctx)?;
     let block_req = make_builtin_req(
         "eth_getBlockByNumber",
         vec![json!(format!("{block_number:#x}")), json!(true)],
@@ -258,7 +253,7 @@ pub async fn handle_get_transaction_receipts_by_block_number(
             params.len()
         )));
     }
-    let (_tag, block_number) = parse_block_number_param(&params[0], bsc_ctx)?;
+    let (_tag, block_number) = parse_strict_block_number(&params[0], bsc_ctx)?;
     let Some(block_hash) = bsc_ctx
         .store
         .get_canonical_block_hash_sync(block_number)
@@ -305,29 +300,37 @@ pub async fn handle_get_transaction_data_and_receipt(
     let tx_hash: H256 = serde_json::from_str(params[0].get())
         .map_err(|e| RpcErr::BadParams(format!("invalid transaction hash: {e}")))?;
 
-    let Some((block_number, block_hash, tx_index)) = bsc_ctx
-        .store
-        .get_transaction_location_sync(tx_hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-    else {
-        return Ok(Value::Null);
-    };
-    let canonical_hash = bsc_ctx
-        .store
-        .get_canonical_block_hash_sync(block_number)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?;
-    if canonical_hash != Some(block_hash) {
-        return Ok(Value::Null);
-    }
-
-    let Some(body) = bsc_ctx
-        .store
-        .get_block_body_by_hash_sync(block_hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-    else {
-        return Ok(Value::Null);
-    };
-    let Some(tx) = body.transactions.get(tx_index as usize) else {
+    let store_clone = bsc_ctx.store.clone();
+    let tx_info = tokio::task::spawn_blocking(move || -> Result<Option<_>, RpcErr> {
+        let Some((block_number, block_hash, tx_index)) = store_clone
+            .get_transaction_location_sync(tx_hash)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let canonical_hash = store_clone
+            .get_canonical_block_hash_sync(block_number)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
+        if canonical_hash != Some(block_hash) {
+            return Ok(None);
+        }
+        let Some(body) = store_clone
+            .get_block_body_by_hash_sync(block_hash)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let Some(tx) = body.transactions.get(tx_index as usize) else {
+            return Ok(None);
+        };
+        let from = tx
+            .sender(&NativeCrypto)
+            .map_err(|e| RpcErr::Internal(format!("sender recovery failed: {e}")))?;
+        Ok(Some((block_number, block_hash, tx_index, tx.clone(), from)))
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("tx lookup task join error: {e}")))??;
+    let Some((block_number, block_hash, tx_index, tx, from)) = tx_info else {
         return Ok(Value::Null);
     };
 
@@ -337,9 +340,6 @@ pub async fn handle_get_transaction_data_and_receipt(
         return Ok(Value::Null);
     }
 
-    let from = tx
-        .sender(&NativeCrypto)
-        .map_err(|e| RpcErr::Internal(format!("sender recovery failed: {e}")))?;
     // `go-bsc` `api.go:2190` passes `baseFee = nil` to `newRPCTransaction`, so dynamic-fee txs
     // report `maxFeePerGas` in `txData.gasPrice`.
     let gas_price = tx.max_fee_per_gas().unwrap_or_else(|| tx.gas_price());
@@ -347,7 +347,7 @@ pub async fn handle_get_transaction_data_and_receipt(
         TxKind::Call(addr) => json!(format_eip55_address(addr)),
         TxKind::Create => Value::Null,
     };
-    let (v, r, s) = match tx {
+    let (v, r, s) = match &tx {
         Transaction::LegacyTransaction(t) => (t.v, t.r, t.s),
         Transaction::EIP2930Transaction(t) => (t.signature_y_parity, t.signature_r, t.signature_s),
         Transaction::EIP1559Transaction(t) => (t.signature_y_parity, t.signature_r, t.signature_s),
@@ -622,12 +622,54 @@ pub async fn handle_send_raw_transaction_conditional(
     dispatch_builtin_request_value(&send_req, api_ctx).await
 }
 
+/// Parses a bounded array of fixed-length hex byte strings, rejecting oversized arrays BEFORE
+/// hex-decoding any element.
+fn parse_bounded_fixed_hex_array(
+    val: Option<&Value>,
+    field: &str,
+    max_items: usize,
+    expected_len: usize,
+    singular: &str,
+    too_many_server_err: Option<&str>,
+) -> Result<Option<Vec<Bytes>>, RpcErr> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = v
+        .as_array()
+        .ok_or_else(|| RpcErr::BadParams(format!("{field} must be an array")))?;
+    if arr.len() > max_items {
+        if let Some(msg) = too_many_server_err {
+            return Err(RpcErr::ServerError(msg.replace("{n}", &arr.len().to_string())));
+        }
+        return Err(RpcErr::ServerError(format!(
+            "{field} length does not match blobs length"
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| RpcErr::BadParams(format!("{singular} entry must be hex string")))?;
+        let bytes = parse_hex_bytes_str(s, field)?;
+        if bytes.len() != expected_len {
+            return Err(RpcErr::BadParams(format!(
+                "invalid {singular} byte length {} (expected {expected_len})",
+                bytes.len()
+            )));
+        }
+        out.push(bytes);
+    }
+    Ok(Some(out))
+}
+
 /// `eth_fillTransaction(txArgs)`.
 pub async fn handle_fill_transaction(
     req: &RpcRequest,
     api_ctx: &RpcApiContext,
     bsc_ctx: &BscNodeContext,
     gpo: &BscGasPriceOracle,
+    kzg_semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<Value, RpcErr> {
     let params = req
         .params
@@ -696,76 +738,32 @@ pub async fn handle_fill_transaction(
             ),
             None => None,
         };
-    let blobs_input: Option<Vec<Bytes>> = match obj.get("blobs").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| RpcErr::BadParams("blobs must be an array".into()))?;
-            let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| RpcErr::BadParams("blob entry must be hex string".into()))?;
-                let b = parse_hex_bytes_str(s, "blobs")?;
-                if b.len() != BYTES_PER_BLOB {
-                    return Err(RpcErr::BadParams(format!(
-                        "invalid blob byte length {} (expected {BYTES_PER_BLOB})",
-                        b.len()
-                    )));
-                }
-                out.push(b);
-            }
-            Some(out)
-        }
-        None => None,
-    };
-    let commitments_input: Option<Vec<Bytes>> =
-        match obj.get("commitments").filter(|v| !v.is_null()) {
-            Some(v) => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| RpcErr::BadParams("commitments must be an array".into()))?;
-                let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
-                for item in arr {
-                    let s = item.as_str().ok_or_else(|| {
-                        RpcErr::BadParams("commitment entry must be hex string".into())
-                    })?;
-                    let c = parse_hex_bytes_str(s, "commitments")?;
-                    if c.len() != BYTES_PER_COMMITMENT {
-                        return Err(RpcErr::BadParams(format!(
-                            "invalid commitment byte length {} (expected {BYTES_PER_COMMITMENT})",
-                            c.len()
-                        )));
-                    }
-                    out.push(c);
-                }
-                Some(out)
-            }
-            None => None,
-        };
-    let proofs_input: Option<Vec<Bytes>> = match obj.get("proofs").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| RpcErr::BadParams("proofs must be an array".into()))?;
-            let mut out = Vec::with_capacity(arr.len().min(MAX_BLOBS_PER_TX));
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| RpcErr::BadParams("proof entry must be hex string".into()))?;
-                let p = parse_hex_bytes_str(s, "proofs")?;
-                if p.len() != BYTES_PER_PROOF {
-                    return Err(RpcErr::BadParams(format!(
-                        "invalid proof byte length {} (expected {BYTES_PER_PROOF})",
-                        p.len()
-                    )));
-                }
-                out.push(p);
-            }
-            Some(out)
-        }
-        None => None,
-    };
+    let blobs_input = parse_bounded_fixed_hex_array(
+        obj.get("blobs"),
+        "blobs",
+        MAX_BLOBS_PER_TX,
+        BYTES_PER_BLOB,
+        "blob",
+        Some(&format!(
+            "too many blobs in transaction (have={{n}}, max={MAX_BLOBS_PER_TX})"
+        )),
+    )?;
+    let commitments_input = parse_bounded_fixed_hex_array(
+        obj.get("commitments"),
+        "commitments",
+        MAX_BLOBS_PER_TX,
+        BYTES_PER_COMMITMENT,
+        "commitment",
+        None,
+    )?;
+    let proofs_input = parse_bounded_fixed_hex_array(
+        obj.get("proofs"),
+        "proofs",
+        MAX_BLOBS_PER_TX,
+        BYTES_PER_PROOF,
+        "proof",
+        None,
+    )?;
     let value = parse_opt_u256_val(obj.get("value"), "value")?.unwrap_or_default();
 
     let mut derived_sidecar: Option<(Vec<Bytes>, Vec<Bytes>, Vec<Bytes>)> = None;
@@ -774,12 +772,6 @@ pub async fn handle_fill_transaction(
             return Err(RpcErr::ServerError(
                 "need at least 1 blob for a blob transaction".into(),
             ));
-        }
-        if blobs.len() > MAX_BLOBS_PER_TX {
-            return Err(RpcErr::ServerError(format!(
-                "too many blobs in transaction (have={}, max={MAX_BLOBS_PER_TX})",
-                blobs.len()
-            )));
         }
         if to.is_none() {
             return Err(RpcErr::ServerError(
@@ -791,9 +783,6 @@ pub async fn handle_fill_transaction(
                 "must provide both commitments and proofs or neither".into(),
             ));
         }
-        let mut commitments = Vec::with_capacity(blobs.len());
-        let mut proofs = Vec::with_capacity(blobs.len());
-        let mut derived_hashes = Vec::with_capacity(blobs.len());
         if let Some(ref user_c) = commitments_input
             && user_c.len() != blobs.len()
         {
@@ -808,35 +797,64 @@ pub async fn handle_fill_transaction(
                 "proofs length does not match blobs length".into(),
             ));
         }
-        for (i, b) in blobs.iter().enumerate() {
-            let blob_arr: Box<[u8; BYTES_PER_BLOB]> = b
-                .as_ref()
-                .try_into()
-                .map_err(|_| RpcErr::BadParams("invalid blob length".into()))
-                .map(Box::new)?;
-            let (comm_bytes, proof_bytes) = if let (Some(uc), Some(up)) =
-                (commitments_input.as_ref(), proofs_input.as_ref())
-            {
-                let c_arr: [u8; BYTES_PER_COMMITMENT] = uc[i]
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| RpcErr::BadParams("invalid commitment length".into()))?;
-                let p_arr: [u8; BYTES_PER_PROOF] = up[i]
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| RpcErr::BadParams("invalid proof length".into()))?;
-                verify_blob_kzg_proof(*blob_arr, c_arr, p_arr)
-                    .map_err(|e| RpcErr::ServerError(format!("invalid blob {i} KZG proof: {e:?}")))?;
-                (uc[i].clone(), up[i].clone())
-            } else {
-                let (c_arr, p_arr) = blob_to_kzg_commitment_and_proof(&blob_arr)
-                    .map_err(|e| RpcErr::ServerError(format!("failed to compute KZG proof: {e:?}")))?;
-                (Bytes::copy_from_slice(&c_arr), Bytes::copy_from_slice(&p_arr))
-            };
-            derived_hashes.push(kzg_commitment_to_versioned_hash(&comm_bytes));
-            commitments.push(comm_bytes);
-            proofs.push(proof_bytes);
-        }
+        let permit = match tokio::time::timeout(
+            Duration::from_secs(5),
+            kzg_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return Err(RpcErr::Internal("KZG queue closed".into())),
+            Err(_) => {
+                return Err(RpcErr::ServerError(
+                    "too many concurrent KZG requests".into(),
+                ));
+            }
+        };
+        type KzgDerivedSidecar = (Vec<Bytes>, Vec<Bytes>, Vec<Bytes>, Vec<H256>);
+        let (blobs, commitments, proofs, derived_hashes) = tokio::task::spawn_blocking(
+            move || -> Result<KzgDerivedSidecar, RpcErr> {
+                let _permit = permit;
+                let mut commitments = Vec::with_capacity(blobs.len());
+                let mut proofs = Vec::with_capacity(blobs.len());
+                let mut derived_hashes = Vec::with_capacity(blobs.len());
+                for (i, b) in blobs.iter().enumerate() {
+                    let blob_arr: Box<[u8; BYTES_PER_BLOB]> = b
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| RpcErr::BadParams("invalid blob length".into()))
+                        .map(Box::new)?;
+                    let (comm_bytes, proof_bytes) = if let (Some(uc), Some(up)) =
+                        (commitments_input.as_ref(), proofs_input.as_ref())
+                    {
+                        let c_arr: [u8; BYTES_PER_COMMITMENT] = uc[i]
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| RpcErr::BadParams("invalid commitment length".into()))?;
+                        let p_arr: [u8; BYTES_PER_PROOF] = up[i]
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| RpcErr::BadParams("invalid proof length".into()))?;
+                        verify_blob_kzg_proof(*blob_arr, c_arr, p_arr).map_err(|e| {
+                            RpcErr::ServerError(format!("invalid blob {i} KZG proof: {e:?}"))
+                        })?;
+                        (uc[i].clone(), up[i].clone())
+                    } else {
+                        let (c_arr, p_arr) =
+                            blob_to_kzg_commitment_and_proof(&blob_arr).map_err(|e| {
+                                RpcErr::ServerError(format!("failed to compute KZG proof: {e:?}"))
+                            })?;
+                        (Bytes::copy_from_slice(&c_arr), Bytes::copy_from_slice(&p_arr))
+                    };
+                    derived_hashes.push(kzg_commitment_to_versioned_hash(&comm_bytes));
+                    commitments.push(comm_bytes);
+                    proofs.push(proof_bytes);
+                }
+                Ok((blobs, commitments, proofs, derived_hashes))
+            },
+        )
+        .await
+        .map_err(|e| RpcErr::Internal(format!("KZG task join error: {e}")))??;
         if let Some(ref existing) = blob_hashes
             && existing != &derived_hashes
         {

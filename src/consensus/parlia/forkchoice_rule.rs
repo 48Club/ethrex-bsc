@@ -5,18 +5,14 @@
 //! 2. When `justified_num` is tied, strictly higher cumulative `total_difficulty` wins.
 //! 3. When both `justified_num` and `total_difficulty` are tied:
 //!    - Prefer the **lower** block number (denser in-turn chain reached the same TD earlier).
-//!    - If block numbers are also equal:
-//!      - Different proposers (`coinbase`): prefer the **earlier** millisecond timestamp, breaking
-//!        remaining ties deterministically by smaller `block_hash`.
-//!      - Same proposer (`coinbase`): keep current canonical head (`false`) to discourage
-//!        same-validator equivocation churn.
+//!    - If block numbers are also equal: prefer the **earlier** Unix-second `timestamp`, breaking
+//!      remaining ties (including same-validator equivocation) deterministically by smaller
+//!      `block_hash`.
 
 use std::cmp::Ordering;
 
-use ethereum_types::{Address, H256, U256};
+use ethereum_types::{H256, U256};
 use ethrex_common::types::BlockHeader;
-
-use super::util::calculate_millisecond_timestamp;
 
 /// Summary of a candidate or canonical tip evaluated by [`BscForkChoiceRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +20,6 @@ pub struct HeaderForForkchoice {
     pub block_hash: H256,
     pub block_number: u64,
     pub timestamp: u64,
-    pub timestamp_ms: u64,
-    pub coinbase: Address,
     pub justified_num: u64,
     pub total_difficulty: U256,
 }
@@ -36,8 +30,6 @@ impl HeaderForForkchoice {
             block_hash: header.hash(),
             block_number: header.number,
             timestamp: header.timestamp,
-            timestamp_ms: calculate_millisecond_timestamp(header),
-            coinbase: header.coinbase,
             justified_num,
             total_difficulty,
         }
@@ -79,7 +71,6 @@ impl BscForkChoiceRule {
         // 4. Same height, justified_num, and TD: match `go-bsc` `core/forkchoice.go:108-150`:
         // prefer earlier Unix-second timestamp, then break equal-second ties (including
         // same-validator double-sign equivocation) deterministically by smaller `block_hash`.
-        let _ = incoming.coinbase == current.coinbase;
         match incoming.timestamp.cmp(&current.timestamp) {
             Ordering::Less => true,
             Ordering::Greater => false,
@@ -96,7 +87,7 @@ mod tests {
         hash_byte: u8,
         number: u64,
         ts_ms: u64,
-        miner: u8,
+        _miner: u8,
         justified: u64,
         td: u64,
     ) -> HeaderForForkchoice {
@@ -104,8 +95,6 @@ mod tests {
             block_hash: H256::repeat_byte(hash_byte),
             block_number: number,
             timestamp: ts_ms / 1_000,
-            timestamp_ms: ts_ms,
-            coinbase: Address::repeat_byte(miner),
             justified_num: justified,
             total_difficulty: U256::from(td),
         }

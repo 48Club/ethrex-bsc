@@ -185,9 +185,9 @@ impl BscGasPriceOracle {
     }
 }
 
-fn latest_header(store: &Store) -> Result<BlockHeader, String> {
+fn latest_header(store: &Store) -> Result<std::sync::Arc<BlockHeader>, String> {
     if let Ok(hdr) = store.try_get_latest_block_header() {
-        return Ok((*hdr).clone());
+        return Ok(hdr);
     }
     let num = store
         .get_latest_block_number()
@@ -195,6 +195,7 @@ fn latest_header(store: &Store) -> Result<BlockHeader, String> {
     store
         .get_block_header(num)
         .map_err(|e| format!("failed to query latest block header: {e}"))?
+        .map(std::sync::Arc::new)
         .ok_or_else(|| "missing latest block header".to_string())
 }
 

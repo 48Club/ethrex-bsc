@@ -1,10 +1,8 @@
 //! Thread-safe BLS12-381 Fast Finality `VotePool` for collecting, deduplicating, pruning, and
 //! aggregating `VoteEnvelope`s into `VoteAttestation`s.
 
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::RwLock,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use parking_lot::RwLock;
 
 use blst::min_pk::{AggregateSignature, Signature};
 use bytes::Bytes;
@@ -65,14 +63,14 @@ impl VotePool {
 
     /// Attaches a broadcast channel notified whenever a new verified vote enters the pool.
     pub fn set_vote_notifier(&self, tx: tokio::sync::broadcast::Sender<VoteEnvelope>) {
-        *self.vote_tx.write().unwrap() = Some(tx);
+        *self.vote_tx.write() = Some(tx);
     }
 
     fn emit_vote_if_new(&self, vote: &VoteEnvelope, outcome: VoteInsertOutcome) {
         if matches!(
             outcome,
             VoteInsertOutcome::Inserted | VoteInsertOutcome::BufferedFuture
-        ) && let Some(tx) = self.vote_tx.read().unwrap().as_ref()
+        ) && let Some(tx) = self.vote_tx.read().as_ref()
             && tx.receiver_count() > 0
         {
             let _ = tx.send(vote.clone());
@@ -80,7 +78,7 @@ impl VotePool {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().unwrap().total_votes
+        self.inner.read().total_votes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -100,7 +98,7 @@ impl VotePool {
             return Ok(VoteInsertOutcome::OutOfRange);
         }
         let vote_hash = vote.hash();
-        if self.inner.read().unwrap().seen_hashes.contains(&vote_hash) {
+        if self.inner.read().seen_hashes.contains(&vote_hash) {
             return Ok(VoteInsertOutcome::Duplicate);
         }
         vote.verify()?;
@@ -126,7 +124,7 @@ impl VotePool {
             return VoteInsertOutcome::OutOfRange;
         }
 
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write();
         if !guard.seen_hashes.insert(vote_hash) {
             return VoteInsertOutcome::Duplicate;
         }
@@ -206,7 +204,7 @@ impl VotePool {
     /// Promotes buffered future votes up to `new_head_number` and prunes votes older than
     /// `new_head_number.saturating_sub(keep_depth)`.
     pub fn on_new_head(&self, new_head_number: u64, keep_depth: u64) {
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write();
 
         let ready_heights: Vec<u64> = guard
             .future_votes
@@ -248,7 +246,7 @@ impl VotePool {
 
     /// Returns all active votes matching `(target_number, target_hash)`.
     pub fn fetch_votes(&self, target_number: u64, target_hash: H256) -> Vec<VoteEnvelope> {
-        let guard = self.inner.read().unwrap();
+        let guard = self.inner.read();
         guard
             .cur_votes
             .get(&target_number)

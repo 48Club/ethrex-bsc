@@ -8,7 +8,6 @@ use bytes::Bytes;
 use ethereum_types::H256;
 use ethrex_common::types::{BlockBody, BlockHeader, Transaction};
 use ethrex_crypto::{NativeCrypto, kzg::verify_blob_kzg_proof};
-use sha2::{Digest, Sha256};
 use ethrex_rlp::{
     decode::RLPDecode,
     encode::RLPEncode,
@@ -167,9 +166,30 @@ impl RLPDecode for BscBlobSidecar {
 
 /// Computes EIP-4844 versioned hash `0x01 || sha256(commitment)[1..]`.
 pub fn kzg_commitment_to_versioned_hash(commitment: &[u8]) -> H256 {
+    if let Ok(arr) = <&[u8; BYTES_PER_COMMITMENT]>::try_from(commitment) {
+        return ethrex_common::types::kzg_commitment_to_versioned_hash(arr);
+    }
+    use sha2::{Digest, Sha256};
     let mut digest: [u8; 32] = Sha256::digest(commitment).into();
     digest[0] = 0x01;
     H256::from_slice(&digest)
+}
+
+/// Decodes a bounded RLP list of [`BscBlobSidecar`] entries (`<= MAX_BLOBS_PER_BLOCK`).
+pub fn decode_bounded_blob_sidecars(raw: &[u8]) -> Result<Vec<BscBlobSidecar>, RLPDecodeError> {
+    let mut sc_dec = Decoder::new(raw)?;
+    let mut sc_list = Vec::new();
+    while !sc_dec.is_done() {
+        if sc_list.len() >= MAX_BLOBS_PER_BLOCK {
+            return Err(RLPDecodeError::Custom(format!(
+                "block sidecar list exceeded max {MAX_BLOBS_PER_BLOCK}"
+            )));
+        }
+        let (sc_item, next_sc) = sc_dec.get_encoded_item_ref()?;
+        sc_dec = next_sc;
+        sc_list.push(BscBlobSidecar::decode(sc_item)?);
+    }
+    Ok(sc_list)
 }
 
 /// Validates blob sidecars for `(header, body)` matching `go-bsc` `IsDataAvailable`
@@ -369,23 +389,27 @@ impl BscBlobSidecarStore {
         (*arc).encode(&mut encoded);
 
         let hk = height_key(block_number);
-        let mut hval = store.get_misc_bytes(&hk).ok().flatten().unwrap_or_default();
-        if !hval
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .any(|c| c == block_hash.as_fixed_bytes())
-        {
-            hval.extend_from_slice(block_hash.as_bytes());
-        }
-
-        let mut puts = vec![(sidecar_key(block_hash), encoded), (hk, hval)];
-        let mut deletes = vec![KEY_LEGACY_LOWEST_HEIGHT.to_vec()];
         let mut evicted = Vec::new();
         let mut to_prune = Vec::new();
 
+        // Hold `persisted_heights` across read-modify-write + `write_misc_batch` so concurrent
+        // P2P body validations never lose updates to `bh:<height>` or `bm:heights` and we avoid
+        // cloning the entire `BTreeSet<u64>` on every blob block write.
         {
             let mut heights_guard = self.persisted_heights.lock();
+            let mut hval = store.get_misc_bytes(&hk).ok().flatten().unwrap_or_default();
+            if !hval
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .any(|c| c == block_hash.as_fixed_bytes())
+            {
+                hval.extend_from_slice(block_hash.as_bytes());
+            }
+
+            let mut puts = vec![(sidecar_key(block_hash), encoded), (hk, hval)];
+            let mut deletes = vec![KEY_LEGACY_LOWEST_HEIGHT.to_vec()];
+
             let set = heights_guard.get_or_insert_with(|| {
                 store
                     .get_misc_bytes(KEY_HEIGHTS_META)
@@ -394,17 +418,16 @@ impl BscBlobSidecarStore {
                     .map(|b| decode_height_set(&b))
                     .unwrap_or_default()
             });
-            let mut next_set = set.clone();
-            next_set.insert(block_number);
+            let inserted_new_height = set.insert(block_number);
 
-            for &oldest in next_set.iter().take(SIDECAR_PRUNE_HEIGHTS_PER_WRITE) {
+            for &oldest in set.iter().take(SIDECAR_PRUNE_HEIGHTS_PER_WRITE) {
                 if oldest >= cutoff {
                     break;
                 }
                 to_prune.push(oldest);
             }
             for &oldest in &to_prune {
-                next_set.remove(&oldest);
+                set.remove(&oldest);
                 let old_hk = height_key(oldest);
                 if let Some(raw) = store.get_misc_bytes(&old_hk).ok().flatten() {
                     for chunk in raw.as_chunks::<32>().0 {
@@ -415,20 +438,19 @@ impl BscBlobSidecarStore {
                 }
                 deletes.push(old_hk);
             }
-            puts.push((KEY_HEIGHTS_META.to_vec(), encode_height_set(&next_set)));
-        }
+            puts.push((KEY_HEIGHTS_META.to_vec(), encode_height_set(set)));
 
-        if let Err(err) = store.write_misc_batch(&puts, &deletes) {
-            tracing::warn!("[blob_sidecars] failed to persist sidecars for #{block_number}: {err}");
-            return;
-        }
-        {
-            let mut heights_guard = self.persisted_heights.lock();
-            if let Some(set) = heights_guard.as_mut() {
-                set.insert(block_number);
-                for oldest in to_prune {
-                    set.remove(&oldest);
+            if let Err(err) = store.write_misc_batch(&puts, &deletes) {
+                if inserted_new_height {
+                    set.remove(&block_number);
                 }
+                for oldest in to_prune {
+                    set.insert(oldest);
+                }
+                tracing::warn!(
+                    "[blob_sidecars] failed to persist sidecars for #{block_number}: {err}"
+                );
+                return;
             }
         }
         let mut cache = self.cache.lock();

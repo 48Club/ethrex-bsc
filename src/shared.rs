@@ -444,8 +444,38 @@ impl BscNodeContext {
         evn: Arc<EvnConfig>,
         head_notifier: HeadNotifierSlot,
     ) -> Self {
+        Self::new_with_events(
+            chain_spec,
+            store,
+            blockchain,
+            snapshot_provider,
+            header_verifier,
+            executor,
+            vote_pool,
+            bls_signer,
+            mining,
+            evn,
+            head_notifier,
+            Arc::new(BscEventHub::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_events(
+        chain_spec: Arc<BscChainSpec>,
+        store: Store,
+        blockchain: Arc<Blockchain>,
+        snapshot_provider: Arc<DbSnapshotProvider>,
+        header_verifier: Arc<HeaderVerifier>,
+        executor: Arc<BscBlockExecutor>,
+        vote_pool: Arc<VotePool>,
+        bls_signer: Option<Arc<BlsSigner>>,
+        mining: Arc<MiningControl>,
+        evn: Arc<EvnConfig>,
+        head_notifier: HeadNotifierSlot,
+        events: Arc<BscEventHub>,
+    ) -> Self {
         let parlia = Parlia::new(chain_spec.clone());
-        let events = Arc::new(BscEventHub::new());
         vote_pool.set_vote_notifier(events.vote_sender());
         let diff_manager = executor.diff_manager().clone();
         Self {
@@ -514,6 +544,15 @@ impl BscNodeContext {
         let head = self.store.try_get_latest_block_header().ok()?;
         let head_hash = head.hash();
         let snap = self.snapshot_provider.snapshot(head_hash).ok().flatten()?;
+        Some(self.effective_fast_finalized_block_with_head(&head, head_hash, &snap))
+    }
+
+    pub fn effective_fast_finalized_block_with_head(
+        &self,
+        head: &BlockHeader,
+        head_hash: H256,
+        snap: &crate::consensus::parlia::Snapshot,
+    ) -> (u64, H256) {
         let mut fin_num = snap.vote_data.source_number;
         let mut fin_hash = snap.vote_data.source_hash;
         if head.number > 0
@@ -522,9 +561,7 @@ impl BscNodeContext {
             && !snap.validators.is_empty()
         {
             let threshold = (snap.validators.len() * 2).div_ceil(3);
-            let votes = self
-                .vote_pool
-                .fetch_votes(head.number, head_hash);
+            let votes = self.vote_pool.fetch_votes(head.number, head_hash);
             let distinct: std::collections::HashSet<_> = votes
                 .into_iter()
                 .filter_map(|v| {
@@ -539,6 +576,6 @@ impl BscNodeContext {
                 fin_hash = snap.vote_data.target_hash;
             }
         }
-        Some((fin_num, fin_hash))
+        (fin_num, fin_hash)
     }
 }

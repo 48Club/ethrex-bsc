@@ -1997,6 +1997,29 @@ async fn test_bsc_extension_eth_rpc_methods_and_blob_sidecars() {
     let peers = rpc_post(http_addr, "net_peerCount", json!([])).await;
     assert_eq!(peers["result"], json!("0x0"));
 
+    // Regression [DC-01]: ensure `may_intercept_async` / `handle_raw_sync` routes these over live HTTP.
+    let pending_hdr = rpc_post(http_addr, "eth_getHeaderByNumber", json!(["pending"])).await;
+    assert!(pending_hdr["result"]["hash"].is_null(), "got: {pending_hdr}");
+    assert!(pending_hdr["result"]["nonce"].is_null(), "got: {pending_hdr}");
+    assert!(pending_hdr["result"]["miner"].is_null(), "got: {pending_hdr}");
+    let pending_blk =
+        rpc_post(http_addr, "eth_getBlockByNumber", json!(["pending", false])).await;
+    assert!(pending_blk["result"]["hash"].is_null(), "got: {pending_blk}");
+    assert!(pending_blk["result"]["nonce"].is_null(), "got: {pending_blk}");
+    assert!(pending_blk["result"]["miner"].is_null(), "got: {pending_blk}");
+    let bad_raw = rpc_post(http_addr, "eth_sendRawTransaction", json!(["0xdeadbeef"])).await;
+    assert_eq!(bad_raw["error"]["code"], -32000, "got: {bad_raw}");
+    let too_many_slots: Vec<String> = (0..1025)
+        .map(|i| format!("{:#x}", H256::from_low_u64_be(i)))
+        .collect();
+    let sv_limit = rpc_post(
+        http_addr,
+        "eth_getStorageValues",
+        json!([{ format!("{validator:#x}"): too_many_slots }, "latest"]),
+    )
+    .await;
+    assert_eq!(sv_limit["error"]["code"], -38026, "got: {sv_limit}");
+
     // 6. eth_fillTransaction fills nonce, gas, chainId, and EIP-1559 fee defaults, and rejects EIP-7702 creation.
     let bad_7702 = rpc_post(
         http_addr,

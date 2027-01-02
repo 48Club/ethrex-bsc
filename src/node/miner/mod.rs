@@ -12,8 +12,7 @@ use std::{
 use ethereum_types::{Address, Bloom, H256};
 use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::types::{
-    Block, BlockBody, BlockHeader, Receipt, Transaction, compute_receipts_root,
-    compute_transactions_root,
+    Block, BlockBody, BlockHeader, Transaction, compute_transactions_root,
 };
 use ethrex_crypto::NativeCrypto;
 use tokio_util::sync::CancellationToken;
@@ -211,7 +210,6 @@ impl BscMiner {
         };
         let target_secs = target_ms / 1_000;
         let is_lorentz = spec.is_lorentz_active_at_timestamp(child_number, target_secs);
-        let _is_maxwell = spec.is_maxwell_active_at_timestamp(child_number, target_secs);
         let is_fermi = spec.is_fermi_active_at_timestamp(child_number, target_secs);
         let is_bohr = spec.is_bohr_active_at_timestamp(child_number, target_secs);
         let is_cancun = spec.is_cancun_active_at_timestamp(child_number, target_secs);
@@ -347,8 +345,13 @@ impl BscMiner {
         }
         header.transactions_root =
             compute_transactions_root(&outcome.included_txs, &NativeCrypto);
-        header.receipts_root = compute_receipts_root(&outcome.receipts, &NativeCrypto);
-        header.logs_bloom = compute_logs_bloom(&outcome.receipts);
+        let (receipts_root, logs_bloom) =
+            ethrex_common::types::compute_receipts_root_and_logs_bloom(
+                &outcome.receipts,
+                &NativeCrypto,
+            );
+        header.receipts_root = receipts_root;
+        header.logs_bloom = logs_bloom;
 
         // Sign trailing 65-byte ECDSA proposer seal in `header.extra_data`.
         self.ctx
@@ -415,9 +418,16 @@ impl BscMiner {
         let divisor = if is_lorentz { 1_024 } else { 256 };
         let max_delta = (parent_gas_limit / divisor).saturating_sub(1);
         if desired > parent_gas_limit {
-            (parent_gas_limit + max_delta).min(desired)
+            parent_gas_limit
+                .saturating_add(max_delta)
+                .min(desired)
+                .min(i64::MAX as u64)
         } else {
-            parent_gas_limit.saturating_sub(max_delta).max(desired).max(5_000)
+            parent_gas_limit
+                .saturating_sub(max_delta)
+                .max(desired)
+                .max(5_000)
+                .min(i64::MAX as u64)
         }
     }
 
@@ -513,12 +523,14 @@ impl BscMiner {
 
         let mut ordered = Vec::new();
         while !queues.is_empty() {
-            let best_idx = queues
+            let Some(best_idx) = queues
                 .iter()
                 .enumerate()
                 .max_by_key(|(_, q)| q.front().map(effective_bsc_gas_price).unwrap_or_default())
                 .map(|(i, _)| i)
-                .unwrap();
+            else {
+                break;
+            };
             if let Some(tx) = queues[best_idx].pop_front() {
                 ordered.push(tx);
             }
@@ -531,23 +543,6 @@ impl BscMiner {
 }
 
 fn effective_bsc_gas_price(tx: &Transaction) -> ethereum_types::U256 {
-    // On BSC `baseFeePerGas == 0`, so effective gas price is `gas_price` for legacy/2930 or
-    // `min(max_fee_per_gas, max_priority_fee_per_gas)` for EIP-1559/4844/7702.
-    match (tx.max_fee_per_gas(), tx.max_priority_fee()) {
-        (Some(max_fee), Some(tip)) => max_fee.min(tip),
-        _ => tx.gas_price(),
-    }
-}
-
-fn compute_logs_bloom(receipts: &[Receipt]) -> Bloom {
-    let mut bloom = Bloom::zero();
-    for receipt in receipts {
-        for log in &receipt.logs {
-            bloom.accrue(ethereum_types::BloomInput::Raw(log.address.as_bytes()));
-            for topic in &log.topics {
-                bloom.accrue(ethereum_types::BloomInput::Raw(topic.as_bytes()));
-            }
-        }
-    }
-    bloom
+    tx.effective_gas_price(Some(0))
+        .unwrap_or_else(|| tx.gas_price())
 }

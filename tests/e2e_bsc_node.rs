@@ -25,7 +25,7 @@ use ethrex_bsc::{
     node::{BscNodeConfig, BscNodeHandle, miner::MinerSigner},
     system_contracts::{SYSTEM_ADDRESS, VALIDATOR_CONTRACT},
 };
-use ethrex_common::types::{GenesisAccount, LegacyTransaction, Transaction, TxKind};
+use ethrex_common::types::{GenesisAccount, LegacyTransaction, TxKind};
 use ethrex_crypto::NativeCrypto;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -603,7 +603,8 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
     gossip_block_and_votes(&nodes, 1, &b1).await;
 
     // 2. Block #2: in-turn validator (`2 % 3 == 2` -> `vals[2]`) mines `b2`.
-    //    `b2` aggregates 3/3 BLS votes for `b1` (`0 -> 1`) into `b2.header.extra_data`, justifying Block #1!
+    //    Per `go-bsc` `parlia.go:1075`, `assembleVoteAttestation` requires `header.Number >= 3`,
+    //    so Block #2 must NOT embed a `VoteAttestation`.
     let b2 = nodes[2]
         .miner
         .as_ref()
@@ -614,11 +615,11 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
     assert_eq!(b2.header.difficulty, DIFF_INTURN);
     let att_b2 = parlia
         .get_vote_attestation_from_header(&b2.header, 200)
-        .unwrap()
-        .expect("Block #2 must carry aggregated 2/3+ BLS VoteAttestation for Block #1");
-    assert_eq!(att_b2.data.target_number, 1);
-    assert_eq!(att_b2.data.target_hash, b1.header.hash());
-    assert_eq!(att_b2.vote_address_set.count_ones(), 3);
+        .unwrap();
+    assert!(
+        att_b2.is_none(),
+        "Block #2 must not carry VoteAttestation (go-bsc requires height >= 3)"
+    );
     gossip_block_and_votes(&nodes, 2, &b2).await;
 
     // 3. Block #3: in-turn validator is `3 % 3 == 0` (`vals[0]`), who has NOT signed recently!
@@ -627,7 +628,7 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
     //    `b3` must:
     //    - have `difficulty == DIFF_NOTURN (1)`
     //    - execute & include `SlashIndicator.slash(vals[0])` (`to == 0x1001`)
-    //    - embed BLS `VoteAttestation` (`1 -> 2`), advancing `justified` -> #2 AND `finalized` -> #1!
+    //    - embed BLS `VoteAttestation` (`0 -> 2`), advancing `justified` -> #2!
     let b3 = nodes[1]
         .miner
         .as_ref()
@@ -647,11 +648,12 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
         .get_vote_attestation_from_header(&b3.header, 200)
         .unwrap()
         .expect("Block #3 must carry aggregated BLS VoteAttestation for Block #2");
-    assert_eq!(att_b3.data.source_number, 1);
+    assert_eq!(att_b3.data.source_number, 0);
     assert_eq!(att_b3.data.target_number, 2);
+    assert_eq!(att_b3.vote_address_set.count_ones(), 3);
     gossip_block_and_votes(&nodes, 1, &b3).await;
 
-    // 4. Verify Plato Fast Finality justified (#2) & finalized (#1) progression via live HTTP JSON-RPC!
+    // 4. Verify Plato Fast Finality justified (#2) & finalized (#0) progression via live HTTP JSON-RPC!
     let just_res = rpc_post(rpc_addr, "parlia_getJustifiedNumberAndHash", json!([])).await;
     assert_eq!(just_res["result"]["blockNumber"], json!("0x2"));
     assert_eq!(
@@ -660,18 +662,15 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
     );
 
     let fin_res = rpc_post(rpc_addr, "parlia_getFinalizedNumberAndHash", json!([])).await;
-    assert_eq!(fin_res["result"]["blockNumber"], json!("0x1"));
-    assert_eq!(
-        fin_res["result"]["blockHash"],
-        json!(format!("{:#x}", b1.header.hash()))
-    );
+    assert_eq!(fin_res["result"]["blockNumber"], json!("0x0"));
 
-    // `eth_getFinalizedBlock(-3, false)`: 3 validators (`[-3, -1]` / `[1, 3]`), Plato BLS finalized = `#1`!
+    // `eth_getFinalizedBlock(-3, false)`: `b3` carries 3/3 votes for `b2` (`target = #2`), advancing
+    // effective fast-finalized height to `#2` per `go-bsc` `parlia.go:2310-2325`.
     let fin_blk = rpc_post(rpc_addr, "eth_getFinalizedBlock", json!([-3, false])).await;
-    assert_eq!(fin_blk["result"]["number"], json!("0x1"));
+    assert_eq!(fin_blk["result"]["number"], json!("0x2"));
     assert_eq!(
         fin_blk["result"]["hash"],
-        json!(format!("{:#x}", b1.header.hash()))
+        json!(format!("{:#x}", b2.header.hash()))
     );
 
     // Out-of-range `verifiedValidatorNum = 10` (`> len(validators) = 3`) must return an error per `go-bsc`.
@@ -688,6 +687,3 @@ async fn test_e2e_multi_validator_bls_fast_finality_and_out_of_turn_slashing() {
         n.shutdown().await;
     }
 }
-
-#[allow(dead_code)]
-fn _keep_tx_import(_: Transaction) {}

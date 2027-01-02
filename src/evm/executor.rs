@@ -2,7 +2,7 @@
 //! adapter (`BscChainExtension`), supporting both FullNode/SnapSync `Import` verification and local
 //! PoSA validator `Mining` assembly on top of `ethrex-levm`.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
 use ethereum_types::{Address, H160, H256, U256};
@@ -10,8 +10,7 @@ use ethrex_blockchain::{ChainExtension, error::InvalidBlockError};
 use ethrex_common::{
     constants::EMPTY_KECCAK_HASH,
     types::{
-        Block, BlockHeader, Code, EIP1559Transaction, Fork, LegacyTransaction, Receipt,
-        Transaction, TxKind,
+        Block, BlockHeader, Code, Fork, LegacyTransaction, Receipt, Transaction, TxKind,
     },
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
@@ -19,12 +18,11 @@ use ethrex_levm::{
     EVMConfig, Environment,
     errors::{ExecutionReport, TxResult},
 };
-use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::Store;
 use ethrex_vm::{
     BlockExecutionResult, Evm, EvmError, GeneralizedDatabase,
     backends::{VMType, levm::LEVM},
-    system_contracts::{HISTORY_STORAGE_ADDRESS, SYSTEM_ADDRESS as ETH_EIP2935_SYSTEM_ADDRESS},
+    system_contracts::HISTORY_STORAGE_ADDRESS,
 };
 use secp256k1::{Message, SECP256K1, SecretKey};
 use sha3::{Digest, Keccak256};
@@ -35,7 +33,7 @@ use crate::{
         eip4844::calc_blob_fee,
         parlia::{
             DIFF_INTURN, FINALITY_REWARD_INTERVAL, HeaderVerifier, Parlia, SYSTEM_GAS_RESERVE,
-            SYSTEM_TX_GAS_LIMIT, Snapshot, SnapshotProvider, VoteAddress, VoteAttestation,
+            SYSTEM_TX_GAS_LIMIT, SnapshotProvider, VoteAddress, VoteAttestation,
             util::{calculate_millisecond_timestamp, is_breathe_block},
         },
         payment_lane::{
@@ -1243,21 +1241,17 @@ impl BscBlockExecutor {
                 included_txs.push(tx.clone());
             }
             if let Some(col) = &mut diff_collector {
-                if let Ok(sender) = tx.sender(crypto) {
-                    let base_fee = U256::from(header.base_fee_per_gas.unwrap_or(0));
-                    let eff_price = match (tx.max_fee_per_gas(), tx.max_priority_fee()) {
-                        (Some(max_fee), Some(tip)) => max_fee.min(base_fee.saturating_add(tip)),
-                        _ => tx.gas_price(),
-                    };
-                    col.record_user_tx_balance_theory(
-                        sender,
-                        tx.to(),
-                        tx.value(),
-                        report.gas_used,
-                        eff_price,
-                        succeeded,
-                    );
-                }
+                let eff_price = tx
+                    .effective_gas_price(header.base_fee_per_gas)
+                    .unwrap_or_else(|| tx.gas_price());
+                col.record_user_tx_balance_theory(
+                    sender,
+                    tx.to(),
+                    tx.value(),
+                    report.gas_used,
+                    eff_price,
+                    succeeded,
+                );
                 col.record_tx(db, tx.hash(crypto), tx.to(), !tx.data().is_empty());
             }
         }
@@ -2282,21 +2276,11 @@ impl ChainExtension for BscChainExtension {
     }
 }
 
-#[allow(dead_code)]
-fn _keep_imports_used() {
-    let _ = Address::from_str("0x0000000000000000000000000000000000000000");
-    let _ = ETH_EIP2935_SYSTEM_ADDRESS;
-    let _ = Snapshot::default();
-    let _ = EIP1559Transaction::default();
-    let _ = NativeCrypto;
-    let mut b = Vec::new();
-    0u8.encode(&mut b);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chainspec::bsc_mainnet;
+    use std::str::FromStr;
 
     #[test]
     fn test_mainnet_block_141961270_deposit_system_tx_matches_template() {

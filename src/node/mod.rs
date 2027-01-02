@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use ethereum_types::{Address, H256, U256};
+use ethereum_types::{Address, U256};
 use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_p2p::{
     DiscoveryConfig,
@@ -234,12 +234,7 @@ impl BscNodeHandle {
                 tracing::info!(
                     "[bsc_node] --diffblock enabled: retaining per-block account diff index for {retention} blocks"
                 );
-                crate::evm::BscDiffManager::spawn_tracked(
-                    store.clone(),
-                    retention,
-                    cancel_token.clone(),
-                    &tracker,
-                )
+                crate::evm::BscDiffManager::spawn(store.clone(), retention)
             }
             None => crate::evm::BscDiffManager::disabled(),
         };
@@ -265,7 +260,6 @@ impl BscNodeHandle {
             .flatten()
             .unwrap_or(0);
         events.seed_initial_head(init_head_hash, init_finalized);
-        vote_pool.set_vote_notifier(events.vote_sender());
 
         let chain_ext = Arc::new(
             BscChainExtension::with_rpc_policy_and_notifier(
@@ -298,7 +292,7 @@ impl BscNodeHandle {
             cfg.target_gas_limit,
         ));
 
-        let mut ctx = BscNodeContext::new_with_head_notifier(
+        let ctx = BscNodeContext::new_with_events(
             cfg.chain_spec.clone(),
             store,
             blockchain,
@@ -310,9 +304,8 @@ impl BscNodeHandle {
             mining,
             cfg.evn.clone(),
             head_notifier,
+            events,
         );
-        ctx.events = events;
-        ctx.vote_pool.set_vote_notifier(ctx.events.vote_sender());
 
         let peers = Arc::new(BscPeerRegistry::new());
         let importer =
@@ -775,11 +768,6 @@ fn load_or_create_node_key(datadir: &Path, in_memory: bool) -> eyre::Result<Secr
         fs::write(&key_path, sk.secret_bytes())?;
     }
     Ok(sk)
-}
-
-#[allow(dead_code)]
-fn _assert_h256_import() -> H256 {
-    H256::zero()
 }
 
 #[cfg(all(test, feature = "rocksdb"))]

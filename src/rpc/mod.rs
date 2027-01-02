@@ -36,6 +36,7 @@ pub struct BscRpcHandler {
     cas20_semaphore: Arc<tokio::sync::Semaphore>,
     diff_replay_semaphore: Arc<tokio::sync::Semaphore>,
     tx_sync_semaphore: Arc<tokio::sync::Semaphore>,
+    kzg_semaphore: Arc<tokio::sync::Semaphore>,
     gpo: Arc<BscGasPriceOracle>,
     ws_allowed_namespaces: Option<Arc<HashSet<RpcNamespace>>>,
     cors_domains: Option<Vec<String>>,
@@ -71,6 +72,7 @@ impl BscRpcHandler {
             cas20_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             diff_replay_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             tx_sync_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+            kzg_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             gpo: Arc::new(BscGasPriceOracle::new(gpo_cfg)),
             ws_allowed_namespaces: ws_allowed_namespaces.map(Arc::new),
             cors_domains,
@@ -164,6 +166,30 @@ impl CustomRpcHandler for BscRpcHandler {
                 };
                 Some(Ok(out))
             }
+            "eth_sendRawTransaction" => {
+                if let Some(params) = req.params.as_deref()
+                    && params.len() == 1
+                    && let Ok(hex_str) = serde_json::from_str::<String>(params[0].get())
+                    && let Some(hex_body) =
+                        hex_str.strip_prefix("0x").or_else(|| hex_str.strip_prefix("0X"))
+                    && hex_body.len().is_multiple_of(2)
+                    && let Ok(bytes) = hex::decode(hex_body)
+                {
+                    let decode_res = if bytes.first() == Some(&0x03) {
+                        ethrex_rlp::decode::RLPDecode::decode(&bytes[1..]).map(
+                            |_: ethrex_common::types::WrappedEIP4844Transaction| (),
+                        )
+                    } else {
+                        ethrex_common::types::Transaction::decode_canonical(&bytes).map(|_| ())
+                    };
+                    if let Err(err) = decode_res {
+                        return Some(Err(RpcErr::ServerError(format!(
+                            "invalid raw transaction: {err}"
+                        ))));
+                    }
+                }
+                None
+            }
             "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
                 Some(handle_get_uncle_null_raw(req, &self.ctx.store))
             }
@@ -181,14 +207,16 @@ impl CustomRpcHandler for BscRpcHandler {
         }
         matches!(
             method,
-            "eth_mining"
-                | "eth_syncing"
+            "eth_syncing"
                 | "eth_getCAS20TokenInfo"
                 | "eth_getCAS20TokenInfoBatch"
                 | "eth_coinbase"
                 | "eth_etherbase"
                 | "eth_gasPrice"
                 | "eth_maxPriorityFeePerGas"
+                | "eth_getStorageValues"
+                | "eth_getHeaderByNumber"
+                | "eth_getBlockByNumber"
                 | "eth_config"
                 | "eth_getFinalizedHeader"
                 | "eth_getFinalizedBlock"
@@ -269,9 +297,17 @@ impl CustomRpcHandler for BscRpcHandler {
     ) -> Pin<Box<dyn Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>> {
         Box::pin(async move {
             if req.method.starts_with("parlia_") {
-                return Some(parlia::handle_parlia_rpc(req, &self.ctx));
+                let req_owned = req.clone();
+                let ctx = self.ctx.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || parlia::handle_parlia_rpc(&req_owned, &ctx))
+                        .await;
+                return Some(match res {
+                    Ok(r) => r,
+                    Err(e) => Err(RpcErr::Internal(format!("parlia task join error: {e}"))),
+                });
             }
-            if req.method.starts_with("miner_") || req.method == "eth_mining" {
+            if req.method.starts_with("miner_") {
                 return Some(miner::handle_miner_rpc(req, &self.ctx));
             }
             match req.method.as_str() {
@@ -402,31 +438,6 @@ impl CustomRpcHandler for BscRpcHandler {
                             }),
                     );
                 }
-                "eth_sendRawTransaction" => {
-                    if let Some(params) = req.params.as_deref()
-                        && params.len() == 1
-                        && let Ok(hex_str) = serde_json::from_str::<String>(params[0].get())
-                        && let Some(hex_body) =
-                            hex_str.strip_prefix("0x").or_else(|| hex_str.strip_prefix("0X"))
-                        && hex_body.len().is_multiple_of(2)
-                        && let Ok(bytes) = hex::decode(hex_body)
-                    {
-                        let decode_res = if bytes.first() == Some(&0x03) {
-                            ethrex_rlp::decode::RLPDecode::decode(&bytes[1..]).map(
-                                |_: ethrex_common::types::WrappedEIP4844Transaction| (),
-                            )
-                        } else {
-                            ethrex_common::types::Transaction::decode_canonical(&bytes)
-                                .map(|_| ())
-                        };
-                        if let Err(err) = decode_res {
-                            return Some(Err(RpcErr::ServerError(format!(
-                                "invalid raw transaction: {err}"
-                            ))));
-                        }
-                    }
-                    return None;
-                }
                 "eth_getHeaderByNumber" => {
                     let is_pending = req
                         .params
@@ -459,15 +470,11 @@ impl CustomRpcHandler for BscRpcHandler {
                         );
                 }
                 "eth_getBlockByNumber" => {
-                    let is_pending = req
-                        .params
-                        .as_deref()
-                        .and_then(|p| (p.len() == 2).then(|| p[0].get().trim()))
-                        .is_some_and(|raw| raw == "\"pending\"");
-                    if !is_pending {
+                    let params = req.params.as_deref()?;
+                    if params.len() != 2 || params[0].get().trim() != "\"pending\"" {
                         return None;
                     }
-                    let full_tx_raw = req.params.as_deref().unwrap()[1].clone();
+                    let full_tx_raw = params[1].clone();
                         let latest_req = RpcRequest {
                             id: req.id.clone(),
                             jsonrpc: req.jsonrpc.clone(),
@@ -569,8 +576,14 @@ impl CustomRpcHandler for BscRpcHandler {
                 }
                 "eth_fillTransaction" => {
                     return Some(
-                        bsc_methods::handle_fill_transaction(req, api_ctx, &self.ctx, &self.gpo)
-                            .await,
+                        bsc_methods::handle_fill_transaction(
+                            req,
+                            api_ctx,
+                            &self.ctx,
+                            &self.gpo,
+                            &self.kzg_semaphore,
+                        )
+                        .await,
                     );
                 }
                 "eth_newVotesFilter" => {

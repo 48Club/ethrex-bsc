@@ -37,7 +37,7 @@ pub fn handle_miner_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value,
             ctx.mining.set_mining(false);
             Ok(json!(true))
         }
-        "miner_mining" | "eth_mining" => {
+        "miner_mining" => {
             if let Some(params) = req.params.as_deref()
                 && !params.is_empty()
             {
@@ -78,7 +78,21 @@ pub fn handle_miner_rpc(req: &RpcRequest, ctx: &BscNodeContext) -> Result<Value,
             Ok(json!(true))
         }
         "miner_setGasLimit" => {
-            let limit = first_u256_param(req, "gasLimit")?.low_u64();
+            let price = first_u256_param(req, "gasLimit")?;
+            let limit = u64::try_from(price).map_err(|_| {
+                RpcErr::BadParams(format!("gasLimit overflows u64: {price}"))
+            })?;
+            if limit > (i64::MAX as u64) {
+                return Err(RpcErr::BadParams(format!(
+                    "gasLimit exceeds maximum {}: {limit}",
+                    i64::MAX
+                )));
+            }
+            if limit != 0 && limit < 5_000 {
+                return Err(RpcErr::BadParams(format!(
+                    "gasLimit must be 0 or >= 5000, got {limit}"
+                )));
+            }
             ctx.mining.set_target_gas_limit(limit);
             Ok(json!(true))
         }

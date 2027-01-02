@@ -223,6 +223,15 @@ impl P2PChainHooks for BscP2PHooks {
         connection: Option<PeerConnection>,
         msg: BscSubprotocolMessage,
     ) {
+        if msg.code == bsc_protocol::VOTES_PACKET_CODE && self.ctx.store.is_snap_sync_active() {
+            return;
+        }
+        if (msg.code == bsc_protocol::GET_BLOCKS_BY_RANGE_PACKET_CODE
+            || msg.code == bsc_protocol::BLOCKS_BY_RANGE_PACKET_CODE)
+            && self.peers.peer_bsc_version(&peer_id) != Some(BSC_PROTO_V2 as u8)
+        {
+            return;
+        }
         let decoded = match DecodedBscPacket::decode(&msg) {
             Ok(pkt) => pkt,
             Err(err) => {
@@ -377,16 +386,14 @@ impl P2PChainHooks for BscP2PHooks {
                         (blk, sc)
                     })
                     .collect();
-                if let Err(mut items) =
+                if let Err(_unsolicited) =
                     self.peers
                         .fulfill_range_response(peer_id, resp.request_id, items)
                 {
-                    // Unsolicited or timed-out range batch: import blocks in ascending order.
-                    items.sort_by_key(|(b, _)| b.header.number);
-                    for (blk, sc) in items {
-                        self.importer
-                            .enqueue_peer_block_with_sidecars(peer_id, blk, sc);
-                    }
+                    tracing::debug!(
+                        "[bsc_p2p] peer={peer_id:?} dropping unsolicited/timed-out BlocksByRange req_id={}",
+                        resp.request_id
+                    );
                 }
             }
         }
@@ -398,19 +405,16 @@ impl P2PChainHooks for BscP2PHooks {
         _connection: Option<PeerConnection>,
         msg: NewBlockMessage,
     ) {
-        use ethrex_rlp::decode::RLPDecode;
         let sidecars = match msg.raw_sidecars {
-            Some(raw) => {
-                match Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(&raw) {
-                    Ok(sc) => sc,
-                    Err(err) => {
-                        tracing::debug!(
-                            "[bsc_p2p] peer={peer_id:?} malformed NewBlock sidecars: {err}"
-                        );
-                        return;
-                    }
+            Some(raw) => match crate::rpc::blob_sidecars::decode_bounded_blob_sidecars(&raw) {
+                Ok(sc) => sc,
+                Err(err) => {
+                    tracing::debug!(
+                        "[bsc_p2p] peer={peer_id:?} malformed NewBlock sidecars: {err}"
+                    );
+                    return;
                 }
-            }
+            },
             None => Vec::new(),
         };
         self.importer
@@ -423,13 +427,11 @@ impl P2PChainHooks for BscP2PHooks {
         body: &ethrex_common::types::BlockBody,
         raw_sidecars: Option<&[u8]>,
     ) -> Result<(), String> {
-        use ethrex_rlp::decode::RLPDecode;
         let decoded = match raw_sidecars {
-            Some(raw) if !raw.is_empty() && raw != [0xc0] => {
-                Some(Vec::<crate::rpc::blob_sidecars::BscBlobSidecar>::decode(raw).map_err(
-                    |e| format!("malformed BlockBody sidecars RLP: {e}"),
-                )?)
-            }
+            Some(raw) if !raw.is_empty() && raw != [0xc0] => Some(
+                crate::rpc::blob_sidecars::decode_bounded_blob_sidecars(raw)
+                    .map_err(|e| format!("malformed BlockBody sidecars RLP: {e}"))?,
+            ),
             _ => None,
         };
         let now_secs = std::time::SystemTime::now()

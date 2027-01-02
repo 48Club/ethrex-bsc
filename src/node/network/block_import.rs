@@ -3,11 +3,12 @@
 
 use std::{
     sync::{
-        Arc, Mutex as StdMutex, RwLock as StdRwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use parking_lot::{Mutex as StdMutex, RwLock as StdRwLock};
 
 use ethereum_types::{H256, U256};
 use ethrex_blockchain::{error::ChainError, fork_choice::apply_fork_choice_for_blockchain};
@@ -143,7 +144,7 @@ impl BscBlockImporter {
     /// Attaches `ethrex_p2p`'s [`SyncManager`] and [`PeerHandler`] so beacon-less BSC nodes
     /// autonomously drive initial SnapSync / deep FullSync catch-up from connected peers.
     pub fn attach_p2p_sync(&self, syncer: Arc<SyncManager>, peer_handler: PeerHandler) {
-        *self.p2p_sync.write().unwrap() = Some(P2PSyncHandle {
+        *self.p2p_sync.write() = Some(P2PSyncHandle {
             syncer,
             peer_handler,
         });
@@ -155,7 +156,6 @@ impl BscBlockImporter {
         }
         self.p2p_sync
             .read()
-            .unwrap()
             .as_ref()
             .is_some_and(|h| h.syncer.is_snap_enabled())
     }
@@ -163,7 +163,6 @@ impl BscBlockImporter {
     fn is_syncer_active(&self) -> bool {
         self.p2p_sync
             .read()
-            .unwrap()
             .as_ref()
             .is_some_and(|h| h.syncer.is_active())
     }
@@ -349,7 +348,7 @@ impl BscBlockImporter {
         target_hash: H256,
         hint_td: Option<U256>,
     ) -> eyre::Result<()> {
-        let Some(mut handle) = self.p2p_sync.read().unwrap().clone() else {
+        let Some(mut handle) = self.p2p_sync.read().clone() else {
             return Ok(());
         };
         let Ok(_guard) = self.deep_sync_lock.try_lock() else {
@@ -581,7 +580,6 @@ impl BscBlockImporter {
                 let should_throttle = self
                     .last_sync_retarget
                     .lock()
-                    .unwrap()
                     .is_some_and(|t| t.elapsed() < min_interval);
                 if should_throttle {
                     return Ok(());
@@ -594,7 +592,6 @@ impl BscBlockImporter {
             let stale_retarget = self
                 .last_sync_retarget
                 .lock()
-                .unwrap()
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
             let prev_highest = self.highest_fcu_target_height.load(Ordering::Relaxed);
             if snap_pending {
@@ -654,7 +651,7 @@ impl BscBlockImporter {
                 self.highest_fcu_target_height
                     .store(effective_height, Ordering::Relaxed);
             }
-            *self.last_sync_retarget.lock().unwrap() = Some(Instant::now());
+            *self.last_sync_retarget.lock() = Some(Instant::now());
             let _fcu_guard = self.ctx.store.lock_fcu().await;
             handle.syncer.sync_to_fcu_head(effective_target);
             return Ok(());
@@ -667,7 +664,7 @@ impl BscBlockImporter {
             self.highest_fcu_target_height
                 .store(effective_height, Ordering::Relaxed);
         }
-        *self.last_sync_retarget.lock().unwrap() = Some(Instant::now());
+        *self.last_sync_retarget.lock() = Some(Instant::now());
         let _fcu_guard = self.ctx.store.lock_fcu().await;
         handle.syncer.sync_to_fcu_head(effective_target);
         Ok(())
@@ -877,7 +874,7 @@ impl BscBlockImporter {
                 None => {
                     // Direct `eth/68` `GetBlockHeaders` + `GetBlockBodies` fallback without
                     // spinning a 20s `SyncManager` retry loop on unserved/orphan hashes.
-                    let maybe_handle = self.p2p_sync.read().unwrap().clone();
+                    let maybe_handle = self.p2p_sync.read().clone();
                     let Some(mut handle) = maybe_handle else {
                         return Err(eyre::eyre!(
                             "failed to fetch missing ancestor range ending at #{cursor_height} ({cursor_hash:?})"
@@ -1159,7 +1156,7 @@ impl BscBlockImporter {
         .map_err(|e| eyre::eyre!("apply_fork_choice failed at #{block_number}: {e:?}"))?;
 
         self.ctx.blockchain.set_synced();
-        let maybe_sync = self.p2p_sync.read().unwrap().clone();
+        let maybe_sync = self.p2p_sync.read().clone();
         if let Some(handle) = maybe_sync {
             handle
                 .syncer

@@ -246,19 +246,9 @@ pub(crate) fn parse_strict_block_number(
             })
             .unwrap_or(0),
         "finalized" => ctx
-            .store
-            .get_finalized_block_number_sync()
-            .ok()
-            .flatten()
-            .or_else(|| {
-                latest_canonical_hash(ctx).ok().and_then(|head| {
-                    ctx.snapshot_provider
-                        .snapshot(head)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.vote_data.source_number)
-                })
-            })
+            .effective_fast_finalized_block()
+            .map(|(n, _)| n)
+            .or_else(|| ctx.store.get_finalized_block_number_sync().ok().flatten())
             .unwrap_or(0),
         hex_str => {
             let digits = hex_str
@@ -349,6 +339,9 @@ fn resolve_tag_or_block_number(tag: &str, ctx: &BscNodeContext) -> Result<H256, 
 }
 
 pub(crate) fn latest_canonical_hash(ctx: &BscNodeContext) -> Result<H256, RpcErr> {
+    if let Ok(hdr) = ctx.store.try_get_latest_block_header() {
+        return Ok(hdr.hash());
+    }
     let latest = ctx
         .store
         .get_latest_block_number()

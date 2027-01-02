@@ -5,9 +5,9 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+use parking_lot::Mutex;
 
 use ethereum_types::{Address, H256};
 use ethrex_common::types::{Block, BlockHeader};
@@ -328,7 +328,7 @@ impl HeaderVerifier {
         // Check for double-sign proposal at `(header.number, proposer)`.
         let header_hash = header.hash();
         {
-            let mut seen = self.seen_proposals.lock().unwrap();
+            let mut seen = self.seen_proposals.lock();
             if let Some(&prev_hash) = seen.get(&(header.number, proposer))
                 && prev_hash != header_hash
             {
@@ -368,44 +368,23 @@ impl HeaderVerifier {
         child_epoch: u64,
         provider: &dyn SnapshotProvider,
     ) -> Result<Option<super::snapshot::EpochTransitionData>, ParliaConsensusError> {
-        let check_len = parent_snap.miner_history_check_len();
-        if header.number == 0 || header.number % child_epoch != check_len {
-            return Ok(None);
-        }
-        let checkpoint_header = if check_len == 0 {
-            header.clone()
-        } else {
-            let mut cursor = header.parent_hash;
-            let mut rem = check_len - 1;
-            loop {
-                let hdr = provider
-                    .header_by_hash(cursor)
-                    .ok_or(ParliaConsensusError::MissingParentSnapshot(cursor))?;
-                if rem == 0 {
-                    break hdr;
+        self.parlia.resolve_epoch_transition_with(
+            header,
+            parent_snap,
+            child_epoch,
+            |parent_hash, steps| {
+                let mut cursor = parent_hash;
+                let mut rem = steps;
+                loop {
+                    let hdr = provider.header_by_hash(cursor)?;
+                    if rem == 0 {
+                        break Some(hdr);
+                    }
+                    cursor = hdr.parent_hash;
+                    rem -= 1;
                 }
-                cursor = hdr.parent_hash;
-                rem -= 1;
-            }
-        };
-        let spec = self.parlia.chain_spec();
-        let is_luban = spec.is_luban_active_at_block(checkpoint_header.number);
-        let is_bohr = spec
-            .is_bohr_active_at_timestamp(checkpoint_header.number, checkpoint_header.timestamp);
-        let (validators, vote_addrs) = self
-            .parlia
-            .parse_validators_from_header(&checkpoint_header, child_epoch)?;
-        let turn_length = if is_bohr {
-            self.parlia
-                .get_turn_length_from_header(&checkpoint_header, child_epoch)?
-        } else {
-            None
-        };
-        Ok(Some(super::snapshot::EpochTransitionData {
-            validators,
-            vote_addrs: is_luban.then_some(vote_addrs),
-            turn_length,
-        }))
+            },
+        )
     }
 
     fn verify_vote_attestation(
@@ -533,7 +512,6 @@ impl HeaderVerifier {
                 });
             }
         }
-        let _ = Arc::strong_count(spec);
         Ok(())
     }
 }
@@ -542,6 +520,7 @@ impl HeaderVerifier {
 mod tests {
     use super::*;
     use crate::chainspec::bsc::bsc_mainnet;
+    use std::sync::Arc;
 
     #[test]
     fn test_gas_limit_divisor_changes_at_lorentz_not_bohr() {

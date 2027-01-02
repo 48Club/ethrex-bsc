@@ -438,6 +438,46 @@ impl Parlia {
 
     /// Computes out-of-turn validator backoff delay in **milliseconds** matching `go-bsc` and
     /// `reth-bsc` `Parlia::back_off_time` across Planck, Bohr, and Lorentz.
+    /// Shared delayed epoch-transition resolver used by both `DbSnapshotProvider` and `HeaderVerifier`.
+    pub(crate) fn resolve_epoch_transition_with(
+        &self,
+        header: &BlockHeader,
+        parent_snap: &Snapshot,
+        epoch_len: u64,
+        get_ancestor: impl FnOnce(ethereum_types::H256, u64) -> Option<BlockHeader>,
+    ) -> Result<Option<super::snapshot::EpochTransitionData>, ParliaConsensusError> {
+        let check_len = parent_snap.miner_history_check_len();
+        if header.number == 0 || header.number % epoch_len != check_len {
+            return Ok(None);
+        }
+        let checkpoint_header = if check_len == 0 {
+            header.clone()
+        } else {
+            get_ancestor(header.parent_hash, check_len - 1)
+                .ok_or(ParliaConsensusError::MissingParentSnapshot(
+                    header.parent_hash,
+                ))?
+        };
+        let is_luban = self
+            .chain_spec
+            .is_luban_active_at_block(checkpoint_header.number);
+        let is_bohr = self
+            .chain_spec
+            .is_bohr_active_at_timestamp(checkpoint_header.number, checkpoint_header.timestamp);
+        let (validators, vote_addrs) =
+            self.parse_validators_from_header(&checkpoint_header, epoch_len)?;
+        let turn_length = if is_bohr {
+            self.get_turn_length_from_header(&checkpoint_header, epoch_len)?
+        } else {
+            None
+        };
+        Ok(Some(super::snapshot::EpochTransitionData {
+            validators,
+            vote_addrs: is_luban.then_some(vote_addrs),
+            turn_length,
+        }))
+    }
+
     pub fn back_off_time(
         &self,
         snap: &Snapshot,
@@ -463,7 +503,7 @@ impl Parlia {
             BACKOFF_TIME_OF_INITIAL_MS
         };
 
-        let mut candidates: Vec<Address> = if is_planck {
+        let candidates: Vec<Address> = if is_planck {
             let inturn_addr = snap.inturn_validator();
             if snap.sign_recently(inturn_addr) {
                 delay = 0;
@@ -501,7 +541,6 @@ impl Parlia {
         let mut rng = RngSource::new(seed);
         let mut back_off_steps: Vec<u64> = (0..candidates.len() as u64).collect();
         back_off_steps.shuffle(&mut rng);
-        let _ = &mut candidates;
 
         for (idx, addr) in candidates.iter().copied().enumerate() {
             if addr == validator {

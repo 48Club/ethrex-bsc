@@ -117,13 +117,28 @@ impl VotesPacket {
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, RLPDecodeError> {
-        if let Ok(dec) = Decoder::new(payload)
-            && let Ok((votes, rest_dec)) = dec.decode_field::<Vec<VoteEnvelope>>("votes")
+        const MAX_VOTES_PER_PACKET: usize = 256;
+        let list_rlp = if let Ok(dec) = Decoder::new(payload)
+            && let Ok((inner, _)) = dec.get_encoded_item_ref()
+            && inner.first().is_some_and(|&b| b >= 0xc0)
         {
-            let _ = rest_dec.finish_unchecked();
-            return Ok(Self { votes });
+            inner
+        } else {
+            payload
+        };
+        let mut dec = Decoder::new(list_rlp)?;
+        let mut votes = Vec::new();
+        while !dec.is_done() {
+            if votes.len() >= MAX_VOTES_PER_PACKET {
+                return Err(RLPDecodeError::Custom(format!(
+                    "VotesPacket exceeded max votes ({MAX_VOTES_PER_PACKET})"
+                )));
+            }
+            let (vote, next): (VoteEnvelope, _) = dec.decode_field("vote")?;
+            votes.push(vote);
+            dec = next;
         }
-        let votes = Vec::<VoteEnvelope>::decode(payload)?;
+        let _ = dec.finish_unchecked();
         Ok(Self { votes })
     }
 }
@@ -250,17 +265,17 @@ impl BlocksByRangePacket {
             }
             let (item_rlp, next_dec) = list_dec.get_encoded_item_ref()?;
             list_dec = next_dec;
-            let (blk, opt_sidecars) = decode_bsc_range_block_item_with_sidecars(item_rlp)?;
-            if blk.body.transactions.iter().any(|tx| tx.tx_type().is_l2_only()) {
-                return Err(RLPDecodeError::Custom(
-                    "BlocksByRange contains disallowed L2-only transaction type".to_string(),
-                ));
-            }
             decoded_tx_bytes = decoded_tx_bytes.saturating_add(item_rlp.len());
             if decoded_tx_bytes > MAX_RANGE_TX_BYTES {
                 return Err(RLPDecodeError::Custom(format!(
                     "BlocksByRange exceeded max decoded bytes ({decoded_tx_bytes} > {MAX_RANGE_TX_BYTES})"
                 )));
+            }
+            let (blk, opt_sidecars) = decode_bsc_range_block_item_with_sidecars(item_rlp)?;
+            if blk.body.transactions.iter().any(|tx| tx.tx_type().is_l2_only()) {
+                return Err(RLPDecodeError::Custom(
+                    "BlocksByRange contains disallowed L2-only transaction type".to_string(),
+                ));
             }
             if let Some(sc) = opt_sidecars {
                 sidecars.push((blk.header.number, blk.header.hash(), sc));
@@ -334,19 +349,7 @@ pub fn decode_bsc_range_block_item_with_sidecars(
     let opt_sidecars = if !dec.is_done() {
         let (sidecars_rlp, next_dec) = dec.get_encoded_item_ref()?;
         dec = next_dec;
-        let mut sc_dec = Decoder::new(sidecars_rlp)?;
-        let mut sc_list = Vec::new();
-        while !sc_dec.is_done() {
-            if sc_list.len() >= crate::rpc::blob_sidecars::MAX_BLOBS_PER_BLOCK {
-                return Err(RLPDecodeError::Custom(format!(
-                    "block sidecar list exceeded max {}",
-                    crate::rpc::blob_sidecars::MAX_BLOBS_PER_BLOCK
-                )));
-            }
-            let (sc_item, next_sc) = sc_dec.get_encoded_item_ref()?;
-            sc_dec = next_sc;
-            sc_list.push(crate::rpc::blob_sidecars::BscBlobSidecar::decode(sc_item)?);
-        }
+        let sc_list = crate::rpc::blob_sidecars::decode_bounded_blob_sidecars(sidecars_rlp)?;
         (!sc_list.is_empty()).then_some(sc_list)
     } else {
         None
@@ -380,9 +383,15 @@ pub fn decode_bsc_range_block_item(item_rlp: &[u8]) -> Result<Block, RLPDecodeEr
 }
 
 fn decode_tx_list_items(txs_rlp: &[u8]) -> Result<Vec<Transaction>, RLPDecodeError> {
+    const MAX_TXS_PER_WIRE_BLOCK: usize = 32_768;
     let mut dec = Decoder::new(txs_rlp)?;
     let mut txs = Vec::new();
     while !dec.is_done() {
+        if txs.len() >= MAX_TXS_PER_WIRE_BLOCK {
+            return Err(RLPDecodeError::Custom(format!(
+                "block transaction list exceeded max {MAX_TXS_PER_WIRE_BLOCK}"
+            )));
+        }
         let (item, next_dec) = dec.get_encoded_item_ref()?;
         dec = next_dec;
         // In `BlocksByRange` / `NewBlock`, typed EIP-2718 transactions are encoded as RLP byte

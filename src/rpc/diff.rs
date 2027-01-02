@@ -107,7 +107,6 @@ fn need_to_replay(
         receive.insert(acc, U256::zero());
     }
 
-    let base_fee = U256::from(block.header.base_fee_per_gas.unwrap_or(0));
     let mut prev_cum_gas = 0u64;
     for (tx, receipt) in block.body.transactions.iter().zip(receipts.iter()) {
         let gas_used = receipt.cumulative_gas_used.saturating_sub(prev_cum_gas);
@@ -117,10 +116,9 @@ fn need_to_replay(
             .sender(&NativeCrypto)
             .map_err(|e| RpcErr::Internal(format!("get sender for tx failed: {e}")))?;
         if account_set.contains(&from) {
-            let eff_price = match (tx.max_fee_per_gas(), tx.max_priority_fee()) {
-                (Some(max_fee), Some(tip)) => max_fee.min(base_fee.saturating_add(tip)),
-                _ => tx.gas_price(),
-            };
+            let eff_price = tx
+                .effective_gas_price(block.header.base_fee_per_gas)
+                .unwrap_or_else(|| tx.gas_price());
             let gas_cost = U256::from(gas_used).saturating_mul(eff_price);
             let s = spend.entry(from).or_default();
             *s = s.saturating_add(gas_cost);
@@ -291,7 +289,7 @@ pub fn try_handle_diff_cached_raw(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let hit = bsc_ctx.diff_manager.get(&bsc_ctx.store, block_hash)?;
+        let hit = bsc_ctx.diff_manager.get_cached(block_hash)?;
         Some(format_dirty_accounts_raw(&hit))
     } else {
         if params.len() != 2 {
@@ -317,7 +315,7 @@ pub fn try_handle_diff_cached_raw(
                 "too many accounts (max {MAX_DIFF_SCOPE_ACCOUNTS})"
             ))));
         }
-        let hit = bsc_ctx.diff_manager.get(&bsc_ctx.store, block_hash)?;
+        let hit = bsc_ctx.diff_manager.get_cached(block_hash)?;
         Some(format_diff_accounts_in_block_raw(&hit, &accounts))
     }
 }

@@ -1,9 +1,8 @@
 //! BSC-specific `eth_*` and `admin_*` JSON-RPC extensions:
-//! - `eth_coinbase`, `eth_health`, `eth_config` (EIP-7910 BSC fork & precompile schedule)
+//! - `eth_coinbase`, `eth_config` (EIP-7910 BSC fork & precompile schedule)
 //! - `eth_getFinalizedBlock`, `eth_getFinalizedHeader`
-//! - `eth_getHeaderByNumber`, `eth_getHeaderByHash`
-//! - `milliTimestamp` enrichment on `eth_getBlockByNumber`, `eth_getBlockByHash`,
-//!   `eth_getHeaderByNumber`, and `eth_getHeaderByHash`
+//! - `eth_getCAS20TokenInfo`, `eth_getCAS20TokenInfoBatch`
+//! - `eth_getUncleByBlockNumberAndIndex`, `eth_getUncleByBlockHashAndIndex`
 //! - `admin_nodeInfo` `protocols.bsc` enrichment
 
 use std::{
@@ -28,7 +27,7 @@ use crate::{
         active_eth_config_precompiles,
         cas20::{
             VARIANT_ASSET, VARIANT_STABLECOIN,
-            info::{InfoError, StateViewHost, TokenInfo, token_info_at},
+            info::{InfoError, StateViewHost, token_info_at},
             is_cas20_address,
         },
     },
@@ -132,34 +131,7 @@ pub async fn handle_bsc_eth_or_admin_rpc(
             }
             Some(Ok(json!(format!("{eb:#x}"))))
         }
-        "eth_health" => {
-            if let Some(params) = req.params.as_deref()
-                && !params.is_empty()
-            {
-                return Some(Err(RpcErr::BadParams(format!(
-                    "Expected no params and {} were provided",
-                    params.len()
-                ))));
-            }
-            Some(Ok(json!(true)))
-        }
         "eth_config" => Some(handle_eth_config(req, bsc_ctx)),
-        "eth_getCAS20TokenInfo" => {
-            let cache = Cas20InfoCache::new();
-            Some(
-                handle_get_cas20_token_info_raw(req, bsc_ctx, &cache).and_then(|raw| {
-                    serde_json::from_slice(&raw).map_err(|e| RpcErr::Internal(e.to_string()))
-                }),
-            )
-        }
-        "eth_getCAS20TokenInfoBatch" => {
-            let cache = Cas20InfoCache::new();
-            Some(
-                handle_get_cas20_token_info_batch_raw(req, bsc_ctx, &cache).and_then(|raw| {
-                    serde_json::from_slice(&raw).map_err(|e| RpcErr::Internal(e.to_string()))
-                }),
-            )
-        }
         "eth_getFinalizedHeader" => Some(handle_get_finalized_header(req, api_ctx, bsc_ctx).await),
         "eth_getFinalizedBlock" => Some(handle_get_finalized_block(req, api_ctx, bsc_ctx).await),
         "admin_nodeInfo" => Some(enrich_admin_node_info(req, api_ctx, bsc_ctx).await),
@@ -379,9 +351,6 @@ fn read_cas20_token_infos_raw(
     Ok(out)
 }
 
-#[allow(dead_code)]
-fn _assert_token_info_type_used(_: Option<TokenInfo>) {}
-
 /// Returns `null` for `eth_getUncleByBlockNumberAndIndex` / `eth_getUncleByBlockHashAndIndex`
 /// after validating parameters (PoSA BSC blocks never carry ommers).
 pub fn handle_get_uncle_null_raw(
@@ -463,7 +432,12 @@ async fn handle_get_finalized_header(
         )));
     }
     let verified_num = parse_verified_num_param(req, 0)?;
-    let finalized_num = get_finalized_number_bsc(verified_num, bsc_ctx)?;
+    let ctx_clone = bsc_ctx.clone();
+    let finalized_num = tokio::task::spawn_blocking(move || {
+        get_finalized_number_bsc(verified_num, &ctx_clone)
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("finalized header task join error: {e}")))??;
     let num_raw = RawValue::from_string(format!("\"0x{finalized_num:x}\"")).unwrap();
     let sub_req = RpcRequest {
         id: req.id.clone(),
@@ -491,7 +465,12 @@ async fn handle_get_finalized_block(
             .map_err(|e| RpcErr::BadParams(e.to_string()))?,
         None => return Err(RpcErr::BadParams("missing fullTx parameter".into())),
     };
-    let finalized_num = get_finalized_number_bsc(verified_num, bsc_ctx)?;
+    let ctx_clone = bsc_ctx.clone();
+    let finalized_num = tokio::task::spawn_blocking(move || {
+        get_finalized_number_bsc(verified_num, &ctx_clone)
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("finalized block task join error: {e}")))??;
     let num_raw = RawValue::from_string(format!("\"0x{finalized_num:x}\"")).unwrap();
     let full_raw = RawValue::from_string(full_tx.to_string()).unwrap();
     let sub_req = RpcRequest {
@@ -568,12 +547,18 @@ pub fn get_finalized_number_bsc(
     verified_validator_num: i64,
     bsc_ctx: &BscNodeContext,
 ) -> Result<u64, RpcErr> {
-    let head_hash = latest_canonical_hash(bsc_ctx)?;
-    let latest_hdr = bsc_ctx
-        .store
-        .get_block_header_by_hash(head_hash)
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .ok_or_else(|| RpcErr::Internal("missing head header".into()))?;
+    let latest_hdr = match bsc_ctx.store.try_get_latest_block_header() {
+        Ok(h) => (*h).clone(),
+        Err(_) => {
+            let head_hash = latest_canonical_hash(bsc_ctx)?;
+            bsc_ctx
+                .store
+                .get_block_header_by_hash(head_hash)
+                .map_err(|e| RpcErr::Internal(e.to_string()))?
+                .ok_or_else(|| RpcErr::Internal("missing head header".into()))?
+        }
+    };
+    let head_hash = latest_hdr.hash();
 
     let snap = bsc_ctx
         .snapshot_provider
@@ -597,10 +582,8 @@ pub fn get_finalized_number_bsc(
         }
     };
 
-    let fast_finalized_num = bsc_ctx
-        .effective_fast_finalized_block()
-        .map(|(n, _)| n)
-        .unwrap_or_else(|| snap.get_finalized_number());
+    let (fast_finalized_num, _) =
+        bsc_ctx.effective_fast_finalized_block_with_head(&latest_hdr, head_hash, &snap);
     let min_walk_floor = fast_finalized_num.max(1);
 
     let mut last_hdr = latest_hdr;

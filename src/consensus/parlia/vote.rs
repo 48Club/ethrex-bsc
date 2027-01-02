@@ -352,6 +352,14 @@ impl VoteAttestation {
                 pks.push(pk);
             }
         }
+        // Match `go-bsc` `parlia.go:563`: quorum must be satisfied by ACTUAL matched validators
+        // (`0..val_count`), not by out-of-range high bits counted in `vote_address_set.count_ones()`.
+        if pks.len() < quorum {
+            return Err(ParliaConsensusError::InvalidAttestation(format!(
+                "insufficient valid validator BLS votes: got {}, need >= {quorum} of {val_count}",
+                pks.len()
+            )));
+        }
         let pk_refs: Vec<&blst::min_pk::PublicKey> = pks.iter().collect();
         let sig = blst::min_pk::Signature::from_bytes(self.agg_signature.as_slice()).map_err(
             |e| ParliaConsensusError::InvalidAttestation(format!("invalid agg BLS sig: {e:?}")),
@@ -463,7 +471,8 @@ mod tests {
         };
         assert!(under_quorum.verify_against_validators(&[va0, va1, va2]).is_err());
 
-        // [C-02] High bit >= validator count is ignored as long as popcount <= validator count.
+        // [C-02] High bit >= validator count is ignored as long as popcount <= validator count
+        // AND the matched in-range validators still meet quorum.
         let with_high_bit = VoteAttestation {
             vote_address_set: (1 << 0) | (1 << 2) | (1 << 10),
             agg_signature: VoteSignature(agg.to_bytes()),
@@ -473,7 +482,23 @@ mod tests {
         assert_eq!(with_high_bit.vote_address_set.count_ones(), 3);
         with_high_bit
             .verify_against_validators(&[va0, va1, va2])
-            .expect("high bit ignored when popcount <= val_count");
+            .expect("high bit ignored when popcount <= val_count and matched pks meet quorum");
+
+        // Regression test [RB-01]: 1 real validator + 1 out-of-range high bit has popcount == 2
+        // (>= quorum 2) but only 1 matched validator key (< 2), so it MUST be rejected.
+        let forged_quorum = VoteAttestation {
+            vote_address_set: (1 << 0) | (1 << 10),
+            agg_signature: VoteSignature(sig0.to_bytes()),
+            data,
+            extra: Bytes::new(),
+        };
+        assert_eq!(forged_quorum.vote_address_set.count_ones(), 2);
+        assert!(
+            forged_quorum
+                .verify_against_validators(&[va0, va1, va2])
+                .is_err(),
+            "single validator with dummy high bit must not forge quorum"
+        );
 
         // Popcount > validator count must still be rejected.
         let over_popcount = VoteAttestation {

@@ -120,38 +120,12 @@ impl DbSnapshotProvider {
         header: &BlockHeader,
         parent_snap: &Snapshot,
     ) -> Result<Option<EpochTransitionData>, ParliaConsensusError> {
-        let check_len = parent_snap.miner_history_check_len();
-        if header.number == 0 || header.number % parent_snap.epoch_num != check_len {
-            return Ok(None);
-        }
-        // Walk back `check_len` blocks from `header` (= `check_len - 1` steps from `header.parent_hash`,
-        // or `header` itself if `check_len == 0`).
-        let checkpoint_header = if check_len == 0 {
-            header.clone()
-        } else {
-            self.ancestor_header(header.parent_hash, check_len - 1)
-                .ok_or(ParliaConsensusError::MissingParentSnapshot(
-                    header.parent_hash,
-                ))?
-        };
-        let spec = self.parlia.chain_spec();
-        let is_luban = spec.is_luban_active_at_block(checkpoint_header.number);
-        let is_bohr = spec
-            .is_bohr_active_at_timestamp(checkpoint_header.number, checkpoint_header.timestamp);
-        let (validators, vote_addrs) = self
-            .parlia
-            .parse_validators_from_header(&checkpoint_header, parent_snap.epoch_num)?;
-        let turn_length = if is_bohr {
-            self.parlia
-                .get_turn_length_from_header(&checkpoint_header, parent_snap.epoch_num)?
-        } else {
-            None
-        };
-        Ok(Some(EpochTransitionData {
-            validators,
-            vote_addrs: is_luban.then_some(vote_addrs),
-            turn_length,
-        }))
+        self.parlia.resolve_epoch_transition_with(
+            header,
+            parent_snap,
+            parent_snap.epoch_num,
+            |parent_hash, steps| self.ancestor_header(parent_hash, steps),
+        )
     }
 
     /// Returns the active Parlia epoch length (`200`, `500`, or `1000`) at `(number, timestamp)`,
