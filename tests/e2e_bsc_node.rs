@@ -727,5 +727,273 @@ async fn e2e_ethrexdb_persistent_posa_restart_and_continue() {
     reopened.shutdown().await;
 }
 
+#[cfg(feature = "ethrexdb")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ethrexdb_pruned_history_snap_pivot_publication_and_live_import() {
+    use ethrex_storage::api::{BulkSlotIter, FlatStateSlotOpener};
+    use ethrex_storage::error::StoreError;
+
+    struct SourceStoreSlots<'a> {
+        store: &'a ethrex_storage::Store,
+        state_root: H256,
+    }
+    impl FlatStateSlotOpener for SourceStoreSlots<'_> {
+        fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+            let mut slots: Vec<(H256, U256)> = match self.store.iter_storage(self.state_root, account_hash)? {
+                Some(it) => it.collect(),
+                None => Vec::new(),
+            };
+            slots.sort_unstable_by_key(|(k, _)| *k);
+            Ok(Box::new(
+                slots
+                    .into_iter()
+                    .filter(|(_, v)| !v.is_zero())
+                    .map(|(k, v)| Ok((k, v))),
+            ))
+        }
+    }
+
+    let signer = MinerSigner::dev_signer();
+    let val_addr = signer.address();
+    let mut funded = BTreeMap::new();
+    funded.insert(
+        val_addr,
+        U256::from_dec_str("1000000000000000000000000").unwrap(),
+    );
+    // Use Parlia epoch = 4 so blocks #4, #8, #12 are epoch boundaries!
+    let spec = Arc::new(BscChainSpec::local_devnet(714, &[val_addr], funded, 1, 4));
+    let base_ts_ms = (spec.genesis.timestamp + 2) * 1_000;
+
+    // 1. Producer node (`node_a`, InMemory) mines 17 real Parlia blocks `#1 ..= #17`.
+    let cfg_a = BscNodeConfig::in_memory_dev(spec.clone(), Some(signer.clone()));
+    let node_a = BscNodeHandle::init_core(&cfg_a).await.expect("init node_a");
+    let miner_a = node_a.miner.as_ref().unwrap();
+    let mut blocks = Vec::with_capacity(17);
+    for i in 0..17u64 {
+        let blk = miner_a
+            .mine_one_block(Some(base_ts_ms + i * 1_000))
+            .await
+            .expect("mine block");
+        blocks.push(blk);
+    }
+    assert_eq!(blocks.last().unwrap().header.number, 17);
+
+    // 2. Cold-start target node (`node_b`, persistent on-disk `EthrexDbPureRust`) starts at `#0`.
+    //    Simulate BEP-312 pruned peers: blocks `#1, #2, #3` are COMPLETELY ABSENT!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg_b = BscNodeConfig::in_memory_dev(spec.clone(), None);
+    cfg_b.in_memory = false;
+    cfg_b.datadir = dir.path().to_path_buf();
+
+    {
+        let node_b = BscNodeHandle::init_core(&cfg_b).await.expect("init cold EthrexDB node_b");
+        assert_eq!(node_b.ctx.store.get_latest_block_number().unwrap(), 0);
+
+        // Seed `[#4 ..= #12]` headers (`e_prev2 = #4`, `e_base = #8`, `e_anchor = #12`, 2 full epochs)
+        // and verify Parlia 2-epoch anchor bootstrap succeeds with `#1..=#3` completely absent!
+        let seed_headers: Vec<_> = blocks[3..12].iter().map(|b| b.header.clone()).collect();
+        node_b
+            .ctx
+            .store
+            .add_block_headers(seed_headers)
+            .await
+            .expect("seed anchor headers");
+        let anchor_hdr = &blocks[11].header; // block #12
+        assert_eq!(anchor_hdr.number, 12);
+        let snap = node_b
+            .ctx
+            .snapshot_provider
+            .snapshot(anchor_hdr.hash())
+            .expect("snapshot query")
+            .expect("Parlia 2-epoch snapshot at #12");
+        assert_eq!(snap.validators, vec![val_addr]);
+
+        // Set the trusted pruned-history Snap anchor + checkpoint WITHOUT premature FCU!
+        {
+            let fcu_guard = node_b.ctx.store.lock_fcu().await;
+            node_b
+                .ctx
+                .store
+                .set_snap_trusted_anchor_and_checkpoint_locked(
+                    fcu_guard,
+                    anchor_hdr.number,
+                    anchor_hdr.hash(),
+                )
+                .await
+                .expect("set trusted snap anchor");
+        }
+        assert_eq!(
+            node_b.ctx.store.get_latest_block_number().unwrap(),
+            0,
+            "LatestBlockNumber must stay 0 until pivot state is materialized in EthrexDB"
+        );
+
+        // Download forward headers `#13, #14, #15` up to Snap pivot `#15`.
+        let forward_headers: Vec<_> = blocks[12..15].iter().map(|b| b.header.clone()).collect();
+        node_b
+            .ctx
+            .store
+            .add_block_headers(forward_headers.clone())
+            .await
+            .expect("store forward headers");
+
+        let pivot_block = &blocks[14]; // block #15
+        assert_eq!(pivot_block.header.number, 15);
+
+        // Copy all contract bytecodes referenced at pivot `#15` into `node_b`'s CodeSlab,
+        // stash pivot `#15` body, and stage pivot `#15` state into Format v6 EthrexDB!
+        let mut sorted_accounts: Vec<_> = node_a
+            .ctx
+            .store
+            .iter_accounts(pivot_block.header.state_root)
+            .expect("iter_accounts")
+            .collect();
+        sorted_accounts.sort_unstable_by_key(|(h, _)| *h);
+        for (_, acct) in &sorted_accounts {
+            if acct.code_hash != *ethrex_common::constants::EMPTY_KECCAK_HASH
+                && let Some(code) = node_a
+                    .ctx
+                    .store
+                    .get_account_code(acct.code_hash)
+                    .expect("get code")
+            {
+                node_b
+                    .ctx
+                    .store
+                    .add_account_code(code)
+                    .await
+                    .expect("store code");
+            }
+        }
+        node_b.ctx.store.flush_code_slab().expect("flush code slab");
+        node_b
+            .ctx
+            .store
+            .stash_accepted_block(pivot_block.clone())
+            .await
+            .expect("stash pivot block");
+        node_b.ctx.store.flush_all_cfs().expect("flush cfs");
+
+        let opener = SourceStoreSlots {
+            store: &node_a.ctx.store,
+            state_root: pivot_block.header.state_root,
+        };
+        let computed_root = node_b
+            .ctx
+            .store
+            .bulk_load_inline_merkle_v2_staged_pivot(
+                pivot_block.header.number,
+                pivot_block.header.hash(),
+                Some(pivot_block.header.state_root),
+                true,
+                Box::new(sorted_accounts.into_iter().map(Ok)),
+                &opener,
+            )
+            .expect("stage EthrexDB v6 pivot at #15");
+        assert_eq!(computed_root, pivot_block.header.state_root);
+
+        // Validate contiguous canonical chain `#12 ..= #15` and publish atomically via Snap FCU!
+        let hint_hashes: Vec<H256> = forward_headers.iter().map(|h| h.hash()).collect();
+        let validated = node_b
+            .ctx
+            .store
+            .validate_canonical_chain_contiguous(&pivot_block.header, hint_hashes)
+            .await
+            .expect("validate chain")
+            .expect("chain anchored at trusted #12");
+        assert_eq!(validated.start_number(), 12);
+        assert_eq!(validated.anchor_height(), 12);
+        assert_eq!(validated.head_number(), 15);
+
+        {
+            let fcu_guard = node_b.ctx.store.lock_fcu().await;
+            node_b
+                .ctx
+                .store
+                .forkchoice_update_from_snap_contiguous_locked_with_callback(
+                    fcu_guard,
+                    validated,
+                    None,
+                    None,
+                )
+                .await
+                .expect("publish EthrexDB snap pivot #15");
+        }
+        node_b
+            .ctx
+            .store
+            .complete_pivot_installation(
+                pivot_block.header.number,
+                pivot_block.header.hash(),
+                pivot_block.header.state_root,
+            )
+            .expect("complete pivot installation");
+
+        // Verify post-publication invariants:
+        assert_eq!(node_b.ctx.store.get_latest_block_number().unwrap(), 15);
+        assert!(
+            node_b
+                .ctx
+                .store
+                .get_header_download_checkpoint()
+                .await
+                .unwrap()
+                .is_none(),
+            "HeaderDownloadCheckpoint must be retired atomically on pivot publication"
+        );
+        assert!(
+            node_b
+                .ctx
+                .store
+                .get_snap_trusted_anchor_sync()
+                .unwrap()
+                .is_none(),
+            "PrunedHistoryTrustedAnchor must be retired atomically on pivot publication"
+        );
+        for pruned_num in 1..=11 {
+            assert_eq!(
+                node_b.ctx.store.get_canonical_block_hash_sync(pruned_num).unwrap(),
+                None,
+                "pre-anchor block #{pruned_num} must remain non-canonical"
+            );
+        }
+        for canon_num in 12..=15 {
+            assert_eq!(
+                node_b.ctx.store.get_canonical_block_hash_sync(canon_num).unwrap(),
+                Some(blocks[(canon_num - 1) as usize].header.hash()),
+                "post-anchor block #{canon_num} must be canonical"
+            );
+        }
+
+        // 3. Transition to FullSync: execute and import live Parlia Epoch Block `#16` on top of `#15`!
+        node_b
+            .importer
+            .import_block(blocks[15].clone(), None)
+            .await
+            .expect("import live block #16 after pruned-history SnapSync");
+        assert_eq!(node_b.ctx.store.get_latest_block_number().unwrap(), 16);
+        let hdr16 = node_b.ctx.store.get_block_header(16).unwrap().unwrap();
+        assert_eq!(hdr16.state_root, blocks[15].header.state_root);
+
+        node_b.shutdown().await;
+    }
+
+    // 4. Reopen `node_b` from disk (`regenerate_head_state_on_startup` replays `#15 -> #16`) and import `#17`!
+    let reopened_b = BscNodeHandle::init_core(&cfg_b)
+        .await
+        .expect("reopen pruned-history snap-synced EthrexDB node");
+    assert_eq!(reopened_b.ctx.store.get_latest_block_number().unwrap(), 16);
+    reopened_b
+        .importer
+        .import_block(blocks[16].clone(), None)
+        .await
+        .expect("import live block #17 after restart");
+    assert_eq!(reopened_b.ctx.store.get_latest_block_number().unwrap(), 17);
+    let hdr17 = reopened_b.ctx.store.get_block_header(17).unwrap().unwrap();
+    assert_eq!(hdr17.state_root, blocks[16].header.state_root);
+    reopened_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
 #[allow(dead_code)]
 fn _keep_tx_import(_: Transaction) {}

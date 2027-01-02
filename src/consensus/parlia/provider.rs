@@ -310,7 +310,7 @@ impl SnapshotProvider for DbSnapshotProvider {
 
             let epoch_here = self.epoch_length_at(hdr.number, hdr.timestamp);
             if hdr.number.is_multiple_of(epoch_here)
-                && headers_to_apply.len() as u64 >= epoch_here + 256
+                && headers_to_apply.len() as u64 >= epoch_here + epoch_here.min(256)
                 && let Some((boot_snap, trimmed_desc)) =
                     self.try_bootstrap_from_epoch_checkpoints(&headers_to_apply, &hdr)?
             {

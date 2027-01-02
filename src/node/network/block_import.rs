@@ -280,7 +280,8 @@ impl BscBlockImporter {
 
         if snap_pending
             && local_num == 0
-            && self.ctx.store.get_header_download_checkpoint().await?.is_none()
+            && (self.ctx.store.get_header_download_checkpoint().await?.is_none()
+                || self.ctx.store.get_snap_trusted_anchor_sync()?.is_none())
         {
             tracing::info!(
                 "[bsc_sync] bootstrapping Parlia 2-epoch SnapSync anchor from peer={peer_id:?} target={target_hash:?}"
@@ -380,20 +381,6 @@ impl BscBlockImporter {
                             )
                         })?;
 
-                    {
-                        let fcu_guard = self.ctx.store.lock_fcu().await;
-                        self.ctx
-                            .store
-                            .forkchoice_update_from_sync_locked(
-                                fcu_guard,
-                                vec![(anchor_hdr.number, anchor_hash)],
-                                anchor_hdr.number,
-                                anchor_hash,
-                                None,
-                                None,
-                            )
-                            .await?;
-                    }
                     if let Some(td) = hint_td {
                         let gap = tip_hdr.number.saturating_sub(anchor_hdr.number);
                         let approx_anchor_td = td.saturating_sub(U256::from(gap * 2));
@@ -406,7 +393,11 @@ impl BscBlockImporter {
                         let fcu_guard = self.ctx.store.lock_fcu().await;
                         self.ctx
                             .store
-                            .set_header_download_checkpoint_locked(fcu_guard, anchor_hash)
+                            .set_snap_trusted_anchor_and_checkpoint_locked(
+                                fcu_guard,
+                                anchor_hdr.number,
+                                anchor_hash,
+                            )
                             .await?;
                     }
 
