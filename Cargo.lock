@@ -911,7 +911,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "regex",
@@ -2298,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "ethrex-blockchain"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "arc-swap",
  "bytes 1.12.2",
@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "crc32fast",
@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
@@ -2386,7 +2386,7 @@ dependencies = [
 [[package]]
 name = "ethrex-guest-program"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2409,7 +2409,7 @@ dependencies = [
 [[package]]
 name = "ethrex-l2-common"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2427,7 +2427,7 @@ dependencies = [
 [[package]]
 name = "ethrex-levm"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",
@@ -2446,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "ethrex-metrics"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "axum",
  "ethrex-common",
@@ -2462,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "ethrex-p2p"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2507,7 +2507,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "ethereum-types",
@@ -2517,7 +2517,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rpc"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2563,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "ethrex-storage"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2590,7 +2590,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "anyhow",
  "bytes 1.12.2",
@@ -2610,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "ethrex-vm"
 version = "35.0.0"
-source = "git+https://github.com/48Club/ethrex.git?branch=bsc#855b894afebb737648b382e07bd774e4b9c2b295"
+source = "git+https://github.com/du5/ethrex.git?branch=antigravity%2Falign_with_v1.8.3#6b7d3d2448265cf83c0a80595a142c46cd505c06"
 dependencies = [
  "bytes 1.12.2",
  "derive_more 1.0.0",
@@ -5327,7 +5327,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81bddcdb20abf9501610992b6759a4c888aef7d1a7247ef75e2404275ac24af1"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5340,7 +5340,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7882,7 +7882,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

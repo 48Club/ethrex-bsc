@@ -363,7 +363,7 @@ impl BscBlockExecutor {
 
     /// Applies pre-Feynman (at block start) or post-Feynman (at block end) built-in system contract
     /// bytecode upgrades, Prague `HISTORY_STORAGE_ADDRESS` deployment, and Jenner CAS20 registry sentinels.
-    fn apply_builtin_contract_upgrades(
+    pub(crate) fn apply_builtin_contract_upgrades(
         &self,
         header: &BlockHeader,
         parent_header: &BlockHeader,
@@ -1363,18 +1363,31 @@ impl ChainExtension for BscChainExtension {
 
     fn configure_evm(&self, evm: &mut Evm, store: &Store) {
         let latest_num = store.get_latest_block_number().unwrap_or(0);
-        let (ts, ms) = store
-            .get_block_header(latest_num)
-            .ok()
-            .flatten()
-            .map(|h| (h.timestamp, calculate_millisecond_timestamp(&h)))
-            .unwrap_or((self.executor.chain_spec().genesis.timestamp, 0));
+        if let Some(header) = store.get_block_header(latest_num).ok().flatten() {
+            self.configure_evm_for_header(evm, store, &header);
+            return;
+        }
+        let ts = self.executor.chain_spec().genesis.timestamp;
         evm.db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
             self.executor.chain_spec(),
             latest_num,
             ts,
+            0,
+        )));
+    }
+
+    fn configure_evm_for_header(&self, evm: &mut Evm, _store: &Store, header: &BlockHeader) {
+        let spec = self.executor.chain_spec();
+        let ms = calculate_millisecond_timestamp(header);
+        evm.db.custom_precompiles = Some(Arc::new(BscCustomPrecompiles::for_block(
+            spec,
+            header.number,
+            header.timestamp,
             ms,
         )));
+        evm.db.prev_randao_override = Some(bsc_opcode_44_prev_randao(header.difficulty));
+        let (_cfg, base_blob_fee) = evm_config_for_bsc_header(spec, header);
+        evm.db.base_blob_fee_override = base_blob_fee;
     }
 }
 

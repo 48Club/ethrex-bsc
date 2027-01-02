@@ -866,6 +866,62 @@ impl BscBlockImporter {
         .await
         .map_err(|e| eyre::eyre!("apply_fork_choice failed at #{block_number}: {e:?}"))?;
 
+        self.ctx.events.emit_head(block.header.clone());
+        if let Ok(Some(fin_header)) = self.ctx.store.get_block_header_by_hash(finalized_hash) {
+            self.ctx.events.emit_finalized_if_changed(fin_header);
+        }
+        if !block.body.transactions.is_empty()
+            && self.ctx.events.block_receipts.receiver_count() > 0
+            && let Ok(receipts) = self.ctx.store.get_receipts_for_block(&block_hash).await
+        {
+            let mut items = Vec::with_capacity(receipts.len());
+            let mut log_index: u64 = 0;
+            let mut prev_cumulative_gas: u64 = 0;
+            let block_info = ethrex_rpc::types::receipt::RpcReceiptBlockInfo::from_block_header(
+                block.header.clone(),
+            );
+            for (tx_idx, (tx, receipt)) in block
+                .body
+                .transactions
+                .iter()
+                .zip(receipts.iter())
+                .enumerate()
+            {
+                let tx_gas_used = receipt
+                    .cumulative_gas_used
+                    .saturating_sub(prev_cumulative_gas);
+                prev_cumulative_gas = receipt.cumulative_gas_used;
+                let tx_hash = tx.hash(&ethrex_crypto::NativeCrypto);
+                if let Ok(tx_info) =
+                    ethrex_rpc::types::receipt::RpcReceiptTxInfo::from_transaction_with_hash(
+                        tx.clone(),
+                        tx_hash,
+                        tx_idx as u64,
+                        tx_gas_used,
+                        None,
+                        block.header.base_fee_per_gas,
+                    )
+                {
+                    let logs_len = receipt.logs.len() as u64;
+                    let rpc_receipt = ethrex_rpc::types::receipt::RpcReceipt::new(
+                        receipt.clone(),
+                        tx_info,
+                        ethrex_rpc::types::receipt::RpcReceiptBlockInfo {
+                            block_hash: block_info.block_hash,
+                            block_number: block_info.block_number,
+                        },
+                        log_index,
+                        block.header.timestamp,
+                    );
+                    log_index = log_index.saturating_add(logs_len);
+                    if let Ok(json) = serde_json::to_string(&rpc_receipt) {
+                        items.push((tx_hash, json));
+                    }
+                }
+            }
+            self.ctx.events.emit_block_receipts(items);
+        }
+
         self.ctx.blockchain.set_synced();
         let maybe_sync = self.p2p_sync.read().unwrap().clone();
         if let Some(handle) = maybe_sync {

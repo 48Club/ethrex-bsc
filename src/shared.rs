@@ -12,6 +12,7 @@ use std::{
 use bytes::Bytes;
 use ethereum_types::{Address, H256, U256};
 use ethrex_blockchain::Blockchain;
+use ethrex_common::types::BlockHeader;
 use ethrex_storage::Store;
 use parking_lot::RwLock;
 
@@ -25,7 +26,7 @@ use crate::{
 #[derive(Debug)]
 pub struct MiningControl {
     enabled: AtomicBool,
-    etherbase: RwLock<Address>,
+    etherbase: RwLock<Option<Address>>,
     extra_data: RwLock<Bytes>,
     min_gas_price: RwLock<U256>,
     target_gas_limit: RwLock<u64>,
@@ -34,7 +35,7 @@ pub struct MiningControl {
 impl MiningControl {
     pub fn new(
         enabled: bool,
-        etherbase: Address,
+        etherbase: Option<Address>,
         extra_data: Bytes,
         min_gas_price: U256,
         target_gas_limit: u64,
@@ -56,12 +57,12 @@ impl MiningControl {
         self.enabled.store(active, Ordering::Relaxed);
     }
 
-    pub fn etherbase(&self) -> Address {
+    pub fn etherbase(&self) -> Option<Address> {
         *self.etherbase.read()
     }
 
     pub fn set_etherbase(&self, addr: Address) {
-        *self.etherbase.write() = addr;
+        *self.etherbase.write() = Some(addr);
     }
 
     pub fn extra_data(&self) -> Bytes {
@@ -134,6 +135,53 @@ impl EvnConfig {
     }
 }
 
+/// Lightweight broadcast event bus wiring canonical head updates, newly finalized headers,
+/// and block receipts from `BscBlockImporter` to WebSocket `SubscriptionManager` and RPC filters.
+#[derive(Debug, Clone)]
+pub struct BscEventBus {
+    pub new_heads: tokio::sync::broadcast::Sender<BlockHeader>,
+    pub finalized_headers: tokio::sync::broadcast::Sender<BlockHeader>,
+    pub block_receipts: tokio::sync::broadcast::Sender<Vec<(H256, String)>>,
+    last_finalized_hash: Arc<RwLock<Option<H256>>>,
+}
+
+impl Default for BscEventBus {
+    fn default() -> Self {
+        let (new_heads, _) = tokio::sync::broadcast::channel(512);
+        let (finalized_headers, _) = tokio::sync::broadcast::channel(256);
+        let (block_receipts, _) = tokio::sync::broadcast::channel(256);
+        Self {
+            new_heads,
+            finalized_headers,
+            block_receipts,
+            last_finalized_hash: Arc::new(RwLock::new(None)),
+        }
+    }
+}
+
+impl BscEventBus {
+    pub fn emit_head(&self, header: BlockHeader) {
+        let _ = self.new_heads.send(header);
+    }
+
+    pub fn emit_finalized_if_changed(&self, header: BlockHeader) {
+        let hash = header.hash();
+        let mut last = self.last_finalized_hash.write();
+        if *last == Some(hash) {
+            return;
+        }
+        *last = Some(hash);
+        drop(last);
+        let _ = self.finalized_headers.send(header);
+    }
+
+    pub fn emit_block_receipts(&self, receipts: Vec<(H256, String)>) {
+        if !receipts.is_empty() {
+            let _ = self.block_receipts.send(receipts);
+        }
+    }
+}
+
 /// Central shared context for a running `ethrex-bsc` node instance.
 #[derive(Debug, Clone)]
 pub struct BscNodeContext {
@@ -148,6 +196,9 @@ pub struct BscNodeContext {
     pub bls_signer: Option<Arc<BlsSigner>>,
     pub mining: Arc<MiningControl>,
     pub evn: Arc<EvnConfig>,
+    pub events: BscEventBus,
+    pub diff_block: bool,
+    pub diff_accounts_cache: Arc<parking_lot::Mutex<lru::LruCache<H256, Arc<Vec<Address>>>>>,
     /// Global async mutex serializing fork-choice updates (`apply_fork_choice`) across P2P import and local miner.
     pub forkchoice_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -179,6 +230,11 @@ impl BscNodeContext {
             bls_signer,
             mining,
             evn,
+            events: BscEventBus::default(),
+            diff_block: false,
+            diff_accounts_cache: Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(512).unwrap(),
+            ))),
             forkchoice_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }

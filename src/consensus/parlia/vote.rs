@@ -248,6 +248,22 @@ impl VoteEnvelope {
         H256::from_slice(&Keccak256::digest(&buf))
     }
 
+    /// Serializes this vote envelope matching `go-bsc` `types.VoteEnvelope` JSON:
+    /// `VoteAddress` and `Signature` as integer arrays (`[u8; 48]` / `[u8; 96]`),
+    /// and `Data` with PascalCase fields.
+    pub fn to_go_bsc_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "VoteAddress": self.vote_address.0.as_slice(),
+            "Signature": self.signature.0.as_slice(),
+            "Data": {
+                "SourceNumber": self.data.source_number,
+                "SourceHash": format!("{:#x}", self.data.source_hash),
+                "TargetNumber": self.data.target_number,
+                "TargetHash": format!("{:#x}", self.data.target_hash),
+            }
+        })
+    }
+
     /// Verifies this single BLS vote against `self.vote_address` and `self.data.hash()`.
     pub fn verify(&self) -> Result<(), ParliaConsensusError> {
         let pk = blst::min_pk::PublicKey::key_validate(self.vote_address.as_slice())
